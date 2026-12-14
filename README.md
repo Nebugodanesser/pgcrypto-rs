@@ -31,6 +31,21 @@ idealised spec: `strtoint()` saturation on `rounds=` (a `NOTICE`, not an error),
 the raw salt prefix fed to sha-crypt's digest B, DES lenient salt decoding and
 eight-byte password truncation, and the bcrypt `$2x$` sign-extension bug.
 
+Milestone M3 is complete — raw symmetric encryption:
+
+- `encrypt(data, key, type)` and `decrypt(data, key, type)`
+- `encrypt_iv(data, key, iv, type)` and `decrypt_iv(data, key, iv, type)`
+- AES-128/192/256, Blowfish, DES, 3DES and CAST5
+- CBC, ECB and CFB modes; `/pad:pkcs` (default) and `/pad:none`
+- contrib's cipher aliases: `aes`, `rijndael`, `blowfish`, `bf`, `des`,
+  `3des`, `cast5`, plus `-cbc`/`-ecb`/`-cfb` forms
+
+The key and IV rules follow contrib exactly: keys are truncated to the
+algorithm maximum and zero-padded (AES picks 128/192/256 bits from the input
+length, DES/3DES use 8/24 bytes, CAST5 pads short keys, Blowfish cycles short
+keys), IVs are truncated or zero-padded to the block size, and the CFB modes
+ignore the padding option because OpenSSL treats them as stream ciphers.
+
 Supported digest and HMAC algorithms:
 
 `md5`, `sha1`, `sha224`, `sha256`, `sha384`, `sha512`,
@@ -48,13 +63,14 @@ The following names are rejected on purpose: `md4`, `whirlpool`, `mdc2`,
 `whirlpool` without the legacy provider either, so contrib cannot use them
 there; the remaining ones are not part of contrib's working set.
 
-Raw ciphers (`encrypt`/`decrypt`), password hashes (`crypt`/`gen_salt`),
-armor, the OpenPGP stack and elliptic-curve keys are the next milestones.
+Armor (`pgp_armor`/`pgp_dearmor`), the OpenPGP stack and elliptic-curve keys
+are the next milestones.
 
 ### Compatibility with contrib
 
-The M1 surface has been verified against contrib `pgcrypto` 1.4 running on the
-same server (installed under an alias, see `scripts/contrib-alias.sh`):
+The implemented surface has been verified against contrib `pgcrypto` 1.4
+running on the same server (installed under an alias, see
+`scripts/contrib-alias.sh`):
 
 - identical output for every algorithm over a byte corpus (0 bytes to 1 MiB)
   and text inputs including Unicode;
@@ -65,7 +81,18 @@ same server (installed under an alias, see `scripts/contrib-alias.sh`):
   exactly as contrib declares them;
 - identical errors: unknown algorithm → SQLSTATE `22023`
   `Cannot use "<name>": No such hash algorithm`; out-of-range
-  `gen_random_bytes` length → SQLSTATE `39001` `Length not in range`.
+  `gen_random_bytes` length → SQLSTATE `39001` `Length not in range`;
+- identical ciphertext and plaintext for every cipher, mode and padding over
+  key lengths 0–57 bytes and data lengths 0–100 bytes, including short-key
+  schedules, IV truncation and zero-padding, and partial-block/padding errors
+  (SQLSTATE `39000` with the `encrypt`/`encrypt_iv`/`decrypt`/`decrypt_iv`
+  prefixes).
+
+Blowfish, DES and CAST5 are still compiled into contrib on stock OpenSSL 3,
+but the provider refuses to initialise them without the legacy provider. This
+implementation always supports them, so it is a strict superset there as well;
+the differential harness skips the legacy ciphers with a notice unless the
+server is started with a legacy-enabled `openssl.cnf`.
 
 `ripemd160` is supported here although stock OpenSSL 3 refuses it without the
 legacy provider, so this extension is a strict superset in that case.
@@ -126,7 +153,13 @@ scripts/differential.sh           # compare output, catalog and errors
 ```
 
 This needs a superuser connection (`sudo -u postgres psql` by default) and
-leaves both implementations installed side by side on one server.
+leaves both implementations installed side by side on one server. `PGHOST` and
+`PGPORT` are honoured, which is how the full cipher matrix is checked against a
+throwaway cluster started with the OpenSSL legacy provider enabled:
+
+```sh
+PGHOST=/tmp/pglegacy/sock PGPORT=5498 scripts/differential.sh
+```
 
 ## Testing policy
 

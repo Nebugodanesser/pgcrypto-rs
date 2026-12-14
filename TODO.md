@@ -110,7 +110,7 @@ where contrib supports the same feature.
       (differential corpus 0…1 MiB)
 - [x] Binary/text inputs, Unicode text, empty/oversized HMAC keys
 - [x] Unknown algorithm, uppercase names, aliases, NULL arguments
-- [x] `cargo pgrx test pg19`: 16/16 green
+- [x] `cargo pgrx test pg19`: 16/16 green (M1 scope)
 
 ### Password hashes (M2) — done
 
@@ -123,18 +123,23 @@ where contrib supports the same feature.
 - [x] contrib quirks: `$5$$CCCC` raw-salt digest-B quirk, `rounds=` printed only
       when supplied, `strtoint()` saturation with NOTICE on clamped rounds
 - [x] `crypt`/`gen_salt` rely on `pg_strong_random` via `gen_random_bytes`
-- [x] `cargo pgrx test pg19`: 41/41 green
+- [x] `cargo pgrx test pg19`: 41/41 green (M2 scope)
 - [x] `cargo pgrx test pg17`: 41/41 green (PostgreSQL 17.12)
 
-### Raw ciphers (M3)
+### Raw ciphers (M3) — done
 
-- [ ] AES-128/192/256: CBC, ECB, CFB
-- [ ] Blowfish: CBC, ECB, CFB; key lengths 1…56 bytes
-- [ ] DES: CBC, ECB; 3DES: CBC, ECB
-- [ ] CAST5: CBC, ECB
-- [ ] Padding `pkcs` and `none`; non-block-aligned data; IV truncation/padding
-- [ ] Key truncation/padding parity with contrib
-- [ ] NIST/RFC KAT vectors + byte-for-byte differential against OpenSSL-backed contrib
+- [x] AES-128/192/256: CBC, ECB, CFB
+- [x] Blowfish: CBC, ECB, CFB; key lengths 1…56 bytes
+- [x] DES: CBC, ECB; 3DES: CBC, ECB
+- [x] CAST5: CBC, ECB
+- [x] Padding `pkcs` and `none`; non-block-aligned data; IV truncation/padding
+- [x] Key truncation/padding parity with contrib
+- [x] KAT vectors (contrib-generated) + byte-for-byte differential against
+      OpenSSL-backed contrib: 22 464 cases on a legacy-provider server,
+      9 360 on stock OpenSSL (legacy ciphers skipped with a notice), 0 mismatches
+- [x] Error parity: SQLSTATE `39000`, `encrypt_iv`/`decrypt_iv` message prefixes
+- [x] `cargo pgrx test pg19`: 55/55 green
+- [x] `cargo pgrx test pg17`: 55/55 green
 
 ### PGP symmetric (M5)
 
@@ -178,6 +183,7 @@ implementations coexist on one server and one PG version:
 - [x] Guard: refuse to run against a leftover `cargo pgrx test` SQL script
 - [ ] `pg_regress` expected outputs in CI
 - [ ] CI runs the harness against distro contrib builds on PG 15–19
+      (the cipher part needs the OpenSSL legacy provider for BF/DES/CAST5)
 
 ## Docs and 0.1.0 release
 
@@ -197,7 +203,7 @@ implementations coexist on one server and one PG version:
 ## Next milestones
 
 - [x] M2: `crypt()` / `gen_salt()` — des, xdes, md5, bf, sha256crypt, sha512crypt
-- [ ] M3: raw `encrypt` / `decrypt` — aes/bf/des/3des/cast5, cbc/ecb/cfb, pad pkcs/none
+- [x] M3: raw `encrypt` / `decrypt` — aes/bf/des/3des/cast5, cbc/ecb/cfb, pad pkcs/none
 - [ ] M4: `armor` / `dearmor`
 - [ ] M5: PGP stack via rPGP (symmetric and public-key)
 - [ ] M6: modern curves / ECDH / ECDSA; brainpool after `bp512`; ElGamal decrypt-only later

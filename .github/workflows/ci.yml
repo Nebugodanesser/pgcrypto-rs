@@ -62,6 +62,13 @@ jobs:
       - name: Initialise pgrx for PostgreSQL ${{ matrix.pg }}
         run: cargo pgrx init --pg${{ matrix.pg }} /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
 
+      # pgrx installs the extension into the system directories while running
+      # the test suite; the PGDG packages leave those owned by root.
+      - name: Make the PostgreSQL directories writable
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" /usr/share/postgresql/${{ matrix.pg }}/extension
+          sudo chown -R "$(id -u):$(id -g)" /usr/lib/postgresql/${{ matrix.pg }}/lib
+
       - name: Check formatting
         run: cargo fmt --check
 

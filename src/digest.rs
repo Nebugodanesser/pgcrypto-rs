@@ -3,21 +3,7 @@ use digest::consts::{U16, U32, U36, U64, U136, U168};
 use digest::{Digest, FixedOutput, HashMarker, Output, OutputSizeUser, Update};
 
 use crate::error;
-
-/// Contrib lowercases digest names with `downcase_truncate_identifier()`, which
-/// folds ASCII to lower case and truncates to `NAMEDATALEN - 1` bytes.
-pub(crate) fn normalize(name: &str) -> String {
-    let lowered = name.to_ascii_lowercase();
-    if lowered.len() <= 63 {
-        return lowered;
-    }
-
-    let mut end = 63;
-    while !lowered.is_char_boundary(end) {
-        end -= 1;
-    }
-    lowered[..end].to_string()
-}
+use crate::name::normalize;
 
 /// OpenSSL registers digests under several aliases. To stay close to
 /// contrib's name lookup, strip the common `rsa-` prefix and the

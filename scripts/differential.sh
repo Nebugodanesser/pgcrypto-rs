@@ -17,6 +17,10 @@ set -euo pipefail
 
 db=${1:-pgcrypto_differential}
 psql=(sudo -u postgres psql -X -v ON_ERROR_STOP=1)
+# Honour PGHOST/PGPORT so the script can target a throwaway cluster (for
+# example one started with the OpenSSL legacy provider enabled).
+[[ -n ${PGHOST:-} ]] && psql+=(-h "$PGHOST")
+[[ -n ${PGPORT:-} ]] && psql+=(-p "$PGPORT")
 
 # `cargo pgrx test` installs a build with the `pg_test` feature, which writes the
 # test functions into `pgcrypto--2.0.sql`. Creating the extension from such a
@@ -100,7 +104,8 @@ WITH ours AS (
     FROM pg_proc
     WHERE pronamespace = 'public'::regnamespace
       AND proname IN ('digest','hmac','gen_random_bytes','gen_random_uuid','fips_mode',
-                      'crypt','gen_salt')
+                      'crypt','gen_salt',
+                      'encrypt','decrypt','encrypt_iv','decrypt_iv')
 ), contrib_catalog AS (
     SELECT proname,
            pg_get_function_identity_arguments(oid) AS args,
@@ -109,7 +114,8 @@ WITH ours AS (
     FROM pg_proc
     WHERE pronamespace = 'ref'::regnamespace
       AND proname IN ('digest','hmac','gen_random_bytes','gen_random_uuid','fips_mode',
-                      'crypt','gen_salt')
+                      'crypt','gen_salt',
+                      'encrypt','decrypt','encrypt_iv','decrypt_iv')
 )
 SELECT coalesce(o.proname, c.proname) AS name,
        coalesce(o.args, c.args) AS args,
@@ -423,6 +429,171 @@ BEGIN
 
     IF bad > 0 THEN
         RAISE EXCEPTION '% gen_salt mismatches', bad;
+    END IF;
+END
+$$;
+
+
+-- encrypt()/decrypt(): byte-for-byte parity where the local OpenSSL build can
+-- initialise the cipher. Blowfish, DES and CAST5 are only available when the
+-- OpenSSL legacy provider is loaded, so those specs are skipped (with a
+-- notice) on a stock Ubuntu server instead of failing the run.
+CREATE TEMP TABLE cipher_specs(spec text);
+INSERT INTO cipher_specs VALUES
+    ('aes-cbc/pad:pkcs'), ('aes-cbc/pad:none'),
+    ('aes-ecb/pad:pkcs'), ('aes-ecb/pad:none'),
+    ('aes-cfb/pad:pkcs'), ('aes-cfb/pad:none'),
+    ('bf-cbc/pad:pkcs'), ('bf-cbc/pad:none'),
+    ('bf-ecb/pad:pkcs'), ('bf-ecb/pad:none'),
+    ('bf-cfb/pad:pkcs'), ('bf-cfb/pad:none'),
+    ('des-cbc/pad:pkcs'), ('des-cbc/pad:none'),
+    ('des-ecb/pad:pkcs'), ('des-ecb/pad:none'),
+    ('des3-cbc/pad:pkcs'), ('des3-cbc/pad:none'),
+    ('des3-ecb/pad:pkcs'), ('des3-ecb/pad:none'),
+    ('cast5-cbc/pad:pkcs'), ('cast5-cbc/pad:none'),
+    ('cast5-ecb/pad:pkcs'), ('cast5-ecb/pad:none');
+
+DO $$
+DECLARE
+    s record;
+    key_len integer;
+    data_len integer;
+    iv_len integer;
+    key_b bytea;
+    data_b bytea;
+    iv_b bytea;
+    ours bytea; theirs bytea;
+    ours_dec bytea; theirs_dec bytea;
+    ours_state text; ours_msg text;
+    theirs_state text; theirs_msg text;
+    bad integer := 0;
+    cases integer := 0;
+    supported boolean;
+BEGIN
+    FOR s IN SELECT spec FROM cipher_specs ORDER BY spec LOOP
+        BEGIN
+            PERFORM ref.encrypt(decode(repeat('00', 16), 'hex'),
+                                decode(repeat('00', 16), 'hex'), s.spec);
+            supported := true;
+        EXCEPTION WHEN OTHERS THEN
+            supported := false;
+        END;
+        IF NOT supported THEN
+            RAISE NOTICE 'cipher differential: skipping % (contrib cannot initialise it)', s.spec;
+            CONTINUE;
+        END IF;
+
+        FOREACH key_len IN ARRAY ARRAY[0,1,4,5,8,16,17,24,32,40,56,57] LOOP
+            key_b := substring(decode(repeat('00112233445566778899aabbccddeeff60718293', 8), 'hex') FROM 1 FOR key_len);
+            FOREACH data_len IN ARRAY ARRAY[0,1,7,8,15,16,17,32,43,64,65] LOOP
+                data_b := substring(decode(repeat('414243444546474849505152535455565758595a6162636465666768696a6b6c6d6e6f', 8), 'hex') FROM 1 FOR data_len);
+                FOREACH iv_len IN ARRAY ARRAY[-1,0,1,3,8,16,20] LOOP
+                    iv_b := NULL;
+                    IF iv_len >= 0 THEN
+                        iv_b := substring(decode(repeat('f0e1d2c3b4a5968778695a4b3c2d1e0f', 4), 'hex') FROM 1 FOR iv_len);
+                    END IF;
+
+                    ours := NULL; theirs := NULL;
+                    ours_state := NULL; ours_msg := NULL;
+                    theirs_state := NULL; theirs_msg := NULL;
+
+                    BEGIN
+                        IF iv_b IS NULL THEN
+                            ours := public.encrypt(data_b, key_b, s.spec);
+                        ELSE
+                            ours := public.encrypt_iv(data_b, key_b, iv_b, s.spec);
+                        END IF;
+                    EXCEPTION WHEN OTHERS THEN
+                        GET STACKED DIAGNOSTICS ours_state = RETURNED_SQLSTATE, ours_msg = MESSAGE_TEXT;
+                    END;
+                    BEGIN
+                        IF iv_b IS NULL THEN
+                            theirs := ref.encrypt(data_b, key_b, s.spec);
+                        ELSE
+                            theirs := ref.encrypt_iv(data_b, key_b, iv_b, s.spec);
+                        END IF;
+                    EXCEPTION WHEN OTHERS THEN
+                        GET STACKED DIAGNOSTICS theirs_state = RETURNED_SQLSTATE, theirs_msg = MESSAGE_TEXT;
+                    END;
+
+                    cases := cases + 1;
+                    IF ours IS DISTINCT FROM theirs
+                       OR ours_state IS DISTINCT FROM theirs_state
+                       OR ours_msg IS DISTINCT FROM theirs_msg THEN
+                        bad := bad + 1;
+                        RAISE WARNING 'encrypt mismatch spec=% key_len=% data_len=% iv_len=% ours=(%/%/%) contrib=(%/%/%)',
+                            s.spec, key_len, data_len, iv_len,
+                            encode(ours, 'hex'), ours_state, ours_msg,
+                            encode(theirs, 'hex'), theirs_state, theirs_msg;
+                    ELSIF theirs IS NOT NULL THEN
+                        -- Both produced the same ciphertext: decrypting it
+                        -- must also agree, including padding validation.
+                        ours_dec := NULL; theirs_dec := NULL;
+                        ours_state := NULL; ours_msg := NULL;
+                        theirs_state := NULL; theirs_msg := NULL;
+                        BEGIN
+                            IF iv_b IS NULL THEN
+                                ours_dec := public.decrypt(theirs, key_b, s.spec);
+                            ELSE
+                                ours_dec := public.decrypt_iv(theirs, key_b, iv_b, s.spec);
+                            END IF;
+                        EXCEPTION WHEN OTHERS THEN
+                            GET STACKED DIAGNOSTICS ours_state = RETURNED_SQLSTATE, ours_msg = MESSAGE_TEXT;
+                        END;
+                        BEGIN
+                            IF iv_b IS NULL THEN
+                                theirs_dec := ref.decrypt(theirs, key_b, s.spec);
+                            ELSE
+                                theirs_dec := ref.decrypt_iv(theirs, key_b, iv_b, s.spec);
+                            END IF;
+                        EXCEPTION WHEN OTHERS THEN
+                            GET STACKED DIAGNOSTICS theirs_state = RETURNED_SQLSTATE, theirs_msg = MESSAGE_TEXT;
+                        END;
+                        IF ours_dec IS DISTINCT FROM theirs_dec
+                           OR ours_state IS DISTINCT FROM theirs_state
+                           OR ours_msg IS DISTINCT FROM theirs_msg THEN
+                            bad := bad + 1;
+                            RAISE WARNING 'decrypt mismatch spec=% key_len=% data_len=% iv_len=% ours=(%/%/%) contrib=(%/%/%)',
+                                s.spec, key_len, data_len, iv_len,
+                                encode(ours_dec, 'hex'), ours_state, ours_msg,
+                                encode(theirs_dec, 'hex'), theirs_state, theirs_msg;
+                        END IF;
+                    END IF;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+
+        -- Invalid or truncated ciphertexts exercise the padding checks.
+        FOREACH data_len IN ARRAY ARRAY[0,1,7,8,9,15,16,17,31,32,33,48] LOOP
+            data_b := substring(decode(repeat('00', 64), 'hex') FROM 1 FOR data_len);
+            ours := NULL; theirs := NULL;
+            ours_state := NULL; ours_msg := NULL;
+            theirs_state := NULL; theirs_msg := NULL;
+            BEGIN
+                ours := public.decrypt(data_b, decode(repeat('4b', 16), 'hex'), s.spec);
+            EXCEPTION WHEN OTHERS THEN
+                GET STACKED DIAGNOSTICS ours_state = RETURNED_SQLSTATE, ours_msg = MESSAGE_TEXT;
+            END;
+            BEGIN
+                theirs := ref.decrypt(data_b, decode(repeat('4b', 16), 'hex'), s.spec);
+            EXCEPTION WHEN OTHERS THEN
+                GET STACKED DIAGNOSTICS theirs_state = RETURNED_SQLSTATE, theirs_msg = MESSAGE_TEXT;
+            END;
+            cases := cases + 1;
+            IF ours IS DISTINCT FROM theirs
+               OR ours_state IS DISTINCT FROM theirs_state
+               OR ours_msg IS DISTINCT FROM theirs_msg THEN
+                bad := bad + 1;
+                RAISE WARNING 'decrypt-garbage mismatch spec=% data_len=% ours=(%/%/%) contrib=(%/%/%)',
+                    s.spec, data_len, encode(ours, 'hex'), ours_state, ours_msg,
+                    encode(theirs, 'hex'), theirs_state, theirs_msg;
+            END IF;
+        END LOOP;
+    END LOOP;
+
+    RAISE NOTICE 'cipher differential: % cases, % mismatches', cases, bad;
+    IF bad > 0 THEN
+        RAISE EXCEPTION '% cipher mismatches', bad;
     END IF;
 END
 $$;

@@ -30,6 +30,58 @@ pub(crate) fn random_failure() -> ! {
     );
 }
 
+// -- encrypt() / decrypt() --------------------------------------------------
+
+/// `find_provider()` for an unknown cipher name or an unknown `/pad:` value.
+pub(crate) fn unknown_cipher(spec: &str) -> ! {
+    ereport!(
+        ERROR,
+        PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
+        format!("Cannot use \"{spec}\": No such cipher algorithm")
+    );
+}
+
+/// `parse_cipher_name()` rejected an option other than `pad`.
+pub(crate) fn cipher_bad_option(spec: &str) -> ! {
+    ereport!(
+        ERROR,
+        PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
+        format!("Cannot use \"{spec}\": Unknown option")
+    );
+}
+
+/// `parse_cipher_name()` found an option without a colon.
+pub(crate) fn cipher_bad_format(spec: &str) -> ! {
+    ereport!(
+        ERROR,
+        PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
+        format!("Cannot use \"{spec}\": Badly formatted type")
+    );
+}
+
+/// `px_encrypt()` reports `PXE_ENCRYPT_FAILED`: the data length is not a
+/// multiple of the block size and padding is disabled. The `encrypt_iv()`
+/// variant uses its own message prefix.
+pub(crate) fn encrypt_failed(iv: bool) -> ! {
+    let function = if iv { "encrypt_iv" } else { "encrypt" };
+    ereport!(
+        ERROR,
+        PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+        format!("{function} error: Encryption failed")
+    );
+}
+
+/// `px_decrypt()` reports `PXE_DECRYPT_FAILED`: a partial block or invalid
+/// PKCS#7 padding.
+pub(crate) fn decrypt_failed(iv: bool) -> ! {
+    let function = if iv { "decrypt_iv" } else { "decrypt" };
+    ereport!(
+        ERROR,
+        PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+        format!("{function} error: Decryption failed")
+    );
+}
+
 // -- crypt() / gen_salt() ---------------------------------------------------
 
 /// `crypt(3) returned NULL`: the salt prefix was recognized but the specific

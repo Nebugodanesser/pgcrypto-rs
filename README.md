@@ -1,5 +1,7 @@
 # pgcrypto (Rust)
 
+[![CI](https://github.com/Nebugodanesser/pgcrypto-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/Nebugodanesser/pgcrypto-rs/actions/workflows/ci.yml)
+
 A pure-Rust, drop-in replacement for PostgreSQL's contrib `pgcrypto` extension.
 
 The extension is deliberately named **`pgcrypto`**: `CREATE EXTENSION pgcrypto`,
@@ -16,6 +18,18 @@ Milestone M1 is complete:
 - `gen_random_bytes(int4)`
 - `gen_random_uuid()`
 - `fips_mode()` (always `false`)
+
+Milestone M2 is complete — the password-hashing family:
+
+- `crypt(password, salt)` for traditional DES, extended DES (`_`), md5-crypt
+  (`$1$`), bcrypt (`$2a$` and `$2x$`) and sha-crypt (`$5$`, `$6$`)
+- `gen_salt(type)` and `gen_salt(type, rounds)` for `des`, `xdes`, `md5`, `bf`,
+  `sha256crypt` and `sha512crypt`
+
+The implementation reproduces the observable quirks of contrib rather than an
+idealised spec: `strtoint()` saturation on `rounds=` (a `NOTICE`, not an error),
+the raw salt prefix fed to sha-crypt's digest B, DES lenient salt decoding and
+eight-byte password truncation, and the bcrypt `$2x$` sign-extension bug.
 
 Supported digest and HMAC algorithms:
 
@@ -95,8 +109,13 @@ For another supported major version, replace `pg19` with `pg15` … `pg18` and
 select the matching feature, for example:
 
 ```sh
+cargo pgrx init --pg17 /usr/lib/postgresql/17/bin/pg_config
 cargo pgrx test pg17
 ```
+
+CI runs the same suite for every major version from 15 to 19
+(`.github/workflows/ci.yml`); `pgcrypto` is built and tested against each
+server's headers rather than only the newest one.
 
 ### Differential testing against contrib
 
@@ -126,6 +145,15 @@ resolution, `NULL` propagation through `STRICT`, invalid algorithm names,
 `gen_random_bytes` bounds, UUID version/variant, and catalog checks. The
 differential script adds a deterministic byte corpus up to 1 MiB, HMAC key
 lengths up to 1000 bytes, `pg_proc` comparison and error-code comparison.
+
+For M2 the pg_test suite covers every `crypt` scheme (DES, xdes, md5-crypt,
+bcrypt `$2a$`/`$2x$`, sha-256-crypt, sha-512-crypt) with contrib-generated
+known-answer vectors, password/salt truncation limits, 8-bit passwords,
+invalid-format and invalid-character salts, and round-count clamping.
+`scripts/differential.sh` additionally compares `crypt`/`gen_salt` against
+contrib in both directions: identical hashes, identical SQLSTATE and message
+for every rejected salt, and cross-checks that each side hashes the other
+side's generated salts identically.
 
 The full matrix will include all raw cipher and mode combinations, all OpenPGP
 symmetric ciphers, RSA/ElGamal, and every supported elliptic curve. Brainpool

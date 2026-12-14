@@ -64,12 +64,12 @@ fn des_extended(password: &[u8], salt: &str) -> String {
     }
 
     let mut count = 0u32;
-    for i in 1..5 {
-        count |= util::ascii_to_bin(bytes[i]) << ((i - 1) * 6);
+    for (i, &byte) in bytes[1..5].iter().enumerate() {
+        count |= util::ascii_to_bin(byte) << (i * 6);
     }
     let mut salt_value = 0u32;
-    for i in 5..9 {
-        salt_value |= util::ascii_to_bin(bytes[i]) << ((i - 5) * 6);
+    for (i, &byte) in bytes[5..9].iter().enumerate() {
+        salt_value |= util::ascii_to_bin(byte) << (i * 6);
     }
 
     // `do_des()` fails on a zero round count, which surfaces as a NULL result.

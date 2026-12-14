@@ -75,7 +75,7 @@ fn sign_extended_key(password: &[u8]) -> Vec<u8> {
     }
 
     let mut key = Vec::with_capacity(72);
-    for word in effective.chunks_exact(4) {
+    for word in effective.as_chunks::<4>().0 {
         let mut value = 0u32;
         for &byte in word {
             let extended = if byte >= 0x80 {

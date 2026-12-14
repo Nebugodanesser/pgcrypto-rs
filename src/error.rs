@@ -1,6 +1,6 @@
-use pgrx::prelude::*;
-
 // Error messages and SQLSTATEs mirrored from contrib `pgcrypto`.
+
+use pgrx::prelude::*;
 
 /// `find_provider()` in contrib replaces the digest name with its lowercased,
 /// truncated form and reports `ERRCODE_INVALID_PARAMETER_VALUE`.
@@ -28,4 +28,117 @@ pub(crate) fn random_failure() -> ! {
         PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
         "could not generate a random number"
     );
+}
+
+// -- crypt() / gen_salt() ---------------------------------------------------
+
+/// `crypt(3) returned NULL`: the salt prefix was recognized but the specific
+/// algorithm rejected it (currently only the bare `$2$` prefix).
+pub(crate) fn crypt_null() -> ! {
+    ereport!(
+        ERROR,
+        PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+        "crypt(3) returned NULL"
+    );
+}
+
+/// Raised by the DES, bcrypt and sha-crypt paths when the salt is malformed.
+pub(crate) fn invalid_salt() -> ! {
+    ereport!(
+        ERROR,
+        PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
+        "invalid salt"
+    );
+}
+
+/// sha-crypt magic bytes must be `$5$` or `$6$`.
+pub(crate) fn invalid_salt_format() -> ! {
+    ereport!(
+        ERROR,
+        PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
+        "invalid format of salt"
+    );
+}
+
+/// sha-crypt only accepts characters from the crypt base64 alphabet.
+pub(crate) fn invalid_salt_character(ch: &str) -> ! {
+    ereport!(
+        ERROR,
+        PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
+        format!("invalid character in salt string: \"{ch}\"")
+    );
+}
+
+pub(crate) fn could_not_parse_salt_options() -> ! {
+    ereport!(
+        ERROR,
+        PgSqlErrorCode::ERRCODE_SYNTAX_ERROR,
+        "could not parse salt options"
+    );
+}
+
+/// `elog(ERROR, ...)` in contrib, i.e. an internal error.
+pub(crate) fn bogus_magic_in_salt() -> ! {
+    ereport!(
+        ERROR,
+        PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+        "bogus magic byte found in salt string"
+    );
+}
+
+pub(crate) fn rounds_option_in_salt() -> ! {
+    ereport!(
+        ERROR,
+        PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+        "invalid rounds option specified in salt string"
+    );
+}
+
+pub(crate) fn unknown_crypt_identifier(ident: char) -> ! {
+    ereport!(
+        ERROR,
+        PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+        format!("unknown crypt identifier \"{ident}\"")
+    );
+}
+
+pub(crate) fn gen_salt_unknown_algorithm() -> ! {
+    ereport!(
+        ERROR,
+        PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
+        "gen_salt: Unknown salt algorithm"
+    );
+}
+
+pub(crate) fn gen_salt_bad_rounds() -> ! {
+    ereport!(
+        ERROR,
+        PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
+        "gen_salt: Incorrect number of rounds"
+    );
+}
+
+pub(crate) fn gen_salt_random_failure() -> ! {
+    ereport!(
+        ERROR,
+        PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
+        "gen_salt: Failed to generate strong random bits"
+    );
+}
+
+/// `rounds=N` outside the supported range. contrib uses `strtoint()`, which
+/// saturates at `INT_MIN`/`INT_MAX` without diagnostics, and then compares the
+/// saturated value against the supported bounds, so `rounds=3000000000`
+/// reports `rounds=2147483647 exceeds ...`.
+pub(crate) fn rounds_clamped(got: i64, used: u32, too_high: bool) {
+    let message = if too_high {
+        format!("rounds={got} exceeds maximum supported value ({used}), using {used} instead")
+    } else {
+        format!("rounds={got} is below supported value ({used}), using {used} instead")
+    };
+    ereport!(
+        NOTICE,
+        PgSqlErrorCode::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+        message
+    )
 }

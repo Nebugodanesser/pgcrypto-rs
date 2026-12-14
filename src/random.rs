@@ -6,27 +6,46 @@ use crate::error;
 const MIN_RANDOM_BYTES: i32 = 1;
 const MAX_RANDOM_BYTES: i32 = 1024;
 
+/// Fill a buffer with `pg_strong_random`, returning `None` on failure. Callers
+/// choose the error message contrib uses for their SQL function.
+pub(crate) fn try_strong_random(len: usize) -> Option<Vec<u8>> {
+    let mut out = vec![0u8; len];
+    // SAFETY: `out` is a valid writable buffer of `out.len()` bytes.
+    if unsafe { !pgrx::pg_sys::pg_strong_random(out.as_mut_ptr().cast(), out.len()) } {
+        return None;
+    }
+    Some(out)
+}
+
+/// Strong random bytes for functions that report `could not generate a random
+/// number` on failure.
+pub(crate) fn strong_random(len: usize) -> Vec<u8> {
+    match try_strong_random(len) {
+        Some(bytes) => bytes,
+        None => error::random_failure(),
+    }
+}
+
+/// Strong random bytes for `gen_salt()`, which reports a failure with its own
+/// `gen_salt: ...` message and SQLSTATE.
+pub(crate) fn strong_random_for_salt(len: usize) -> Vec<u8> {
+    match try_strong_random(len) {
+        Some(bytes) => bytes,
+        None => error::gen_salt_random_failure(),
+    }
+}
+
 #[pg_extern(volatile, strict, parallel_safe)]
 fn gen_random_bytes(len: i32) -> Vec<u8> {
     if !(MIN_RANDOM_BYTES..=MAX_RANDOM_BYTES).contains(&len) {
         error::invalid_random_length();
     }
-
-    let mut out = vec![0u8; len as usize];
-    // SAFETY: `out` is a valid writable buffer of `out.len()` bytes.
-    if unsafe { !pgrx::pg_sys::pg_strong_random(out.as_mut_ptr().cast(), out.len()) } {
-        error::random_failure();
-    }
-    out
+    strong_random(len as usize)
 }
 
 #[pg_extern(volatile, parallel_safe)]
 fn gen_random_uuid() -> Uuid {
-    let mut bytes = [0u8; 16];
-    // SAFETY: `bytes` is a valid writable buffer of 16 bytes.
-    if unsafe { !pgrx::pg_sys::pg_strong_random(bytes.as_mut_ptr().cast(), bytes.len()) } {
-        error::random_failure();
-    }
+    let mut bytes: [u8; 16] = strong_random(16).try_into().expect("16 bytes");
 
     // RFC 4122 version 4 and variant 10xxxxxx.
     bytes[6] = (bytes[6] & 0x0f) | 0x40;

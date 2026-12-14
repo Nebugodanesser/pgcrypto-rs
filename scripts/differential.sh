@@ -99,7 +99,8 @@ WITH ours AS (
            proargnames, prorettype
     FROM pg_proc
     WHERE pronamespace = 'public'::regnamespace
-      AND proname IN ('digest','hmac','gen_random_bytes','gen_random_uuid','fips_mode')
+      AND proname IN ('digest','hmac','gen_random_bytes','gen_random_uuid','fips_mode',
+                      'crypt','gen_salt')
 ), contrib_catalog AS (
     SELECT proname,
            pg_get_function_identity_arguments(oid) AS args,
@@ -107,7 +108,8 @@ WITH ours AS (
            proargnames, prorettype
     FROM pg_proc
     WHERE pronamespace = 'ref'::regnamespace
-      AND proname IN ('digest','hmac','gen_random_bytes','gen_random_uuid','fips_mode')
+      AND proname IN ('digest','hmac','gen_random_bytes','gen_random_uuid','fips_mode',
+                      'crypt','gen_salt')
 )
 SELECT coalesce(o.proname, c.proname) AS name,
        coalesce(o.args, c.args) AS args,
@@ -167,6 +169,260 @@ BEGIN
     IF ours_state IS DISTINCT FROM ref_state OR ours_msg IS DISTINCT FROM ref_msg THEN
         RAISE EXCEPTION 'random-length error differs: ours=(% %) contrib=(% %)',
             ours_state, ours_msg, ref_state, ref_msg;
+    END IF;
+END
+$$;
+
+-- crypt(): identical output for every (password, salt) pair, and identical
+-- SQLSTATE/message when a salt is rejected.
+CREATE TEMP TABLE crypt_cases(password text, salt text);
+INSERT INTO crypt_cases VALUES
+    ('', 'ab'),
+    ('a', 'ab'),
+    ('password', 'ab'),
+    ('password', 'aZ'),
+    ('password', '..'),
+    ('password', 'a'),
+    ('password', '_J9..CCCC'),
+    ('password', '_J9..CCC!'),
+    ('password', '_J9..CCCCabc'),
+    ('password', '_J9..CC'),
+    ('password', '_....CCCC'),
+    ('password', '$1$J9..CCCC'),
+    ('password', '$1$J9..CCCC$ignored'),
+    ('password', '$1$'),
+    ('password', '$1$ab$cd'),
+    ('password', '$1$abcdefghij'),
+    ('password', '$2a$04$CCCCCCCCCCCCCCCCCCCCCC'),
+    ('password', '$2a$06$CCCCCCCCCCCCCCCCCCCCCC'),
+    ('password', '$2a$03$CCCCCCCCCCCCCCCCCCCCCC'),
+    ('password', '$2a$06$CCCCCCCCCCCCCCCCCCCCC!'),
+    ('password', '$2a$06$CCCCCCCCCCCCCCCCCCCCC0'),
+    ('password', '$2x$04$CCCCCCCCCCCCCCCCCCCCCC'),
+    ('password', '$2x$06$CCCCCCCCCCCCCCCCCCCCCC'),
+    ('password', '$2b$04$CCCCCCCCCCCCCCCCCCCCC'),
+    ('password', '$2$06$CCCCCCCCCCCCCCCCCCCCC'),
+    ('password', '$2a$06$short'),
+    ('password', '$9$x'),
+    ('password', '$3$x'),
+    ('password', '$5$CCCCCCCCCCCCCCCC'),
+    ('password', '$5$rounds=1000$CCCCCCCCCCCCCCCC'),
+    ('password', '$5$rounds=999$CCCCCCCCCCCCCCCC'),
+    ('password', '$5$rounds=-1$CCCCCCCCCCCCCCCC'),
+    ('password', '$5$rounds=5000$CCCCCCCCCCCCCCCC'),
+    -- `strtoint()` saturation: the NOTICE reports INT_MAX before the (cheap)
+    -- error on the invalid salt character, so the clamp is visible without
+    -- hashing 999999999 rounds.
+    ('password', '$5$rounds=3000000000$bad!salt'),
+    ('password', '$5$rounds=-3000000000$CCCC'),
+    ('password', '$5$rounds=1000$CCCCCCCCCCCCCCCC$deadbeef'),
+    ('password', '$5$bad!salt'),
+    ('password', '$5$CCCCCCCCCCCCCCCC$5$x'),
+    ('password', '$5$CCCCCCCCCCCCCCCCrounds=2'),
+    ('password', '$5$abcdefghijklmnopq'),
+    ('password', '$5$'),
+    ('password', '$5$$CCCC'),
+    ('password', '$5$rounds=1000$$CCCC'),
+    ('password', '$5$$$$CCCC'),
+    ('password', '$6$$CCCC'),
+    ('password', '$6$rounds=1000$$CCCC'),
+    ('password', '$6$CCCCCCCCCCCCCCCC'),
+    ('password', '$6$rounds=1000$CCCCCCCCCCCCCCCC'),
+    ('password', '$6$rounds=999$CCCCCCCCCCCCCCCC'),
+    ('password', '$6$short'),
+    ('password', '$6$abcdefghijklmnopq'),
+    ('correct horse battery staple', '$2a$05$CCCCCCCCCCCCCCCCCCCCCC'),
+    ('correct horse battery staple', '$5$rounds=1000$CCCCCCCCCCCCCCCC'),
+    (repeat('x', 7), '_J9..CCCC'),
+    (repeat('x', 8), '_J9..CCCC'),
+    (repeat('x', 9), '_J9..CCCC'),
+    (repeat('x', 16), '_J9..CCCC'),
+    (repeat('x', 17), '_J9..CCCC'),
+    (repeat('x', 72), '_J9..CCCC'),
+    (repeat('x', 73), '_J9..CCCC'),
+    (repeat('x', 7), '$1$J9..CCCC'),
+    (repeat('x', 8), '$1$J9..CCCC'),
+    (repeat('x', 9), '$1$J9..CCCC'),
+    (repeat('x', 72), '$2a$05$CCCCCCCCCCCCCCCCCCCCCC'),
+    (repeat('x', 73), '$2a$05$CCCCCCCCCCCCCCCCCCCCCC'),
+    (repeat('x', 100), '$2x$05$CCCCCCCCCCCCCCCCCCCCCC'),
+    (repeat('x', 8), '$5$CCCCCCCCCCCCCCCC'),
+    (repeat('x', 9), '$5$CCCCCCCCCCCCCCCC'),
+    (repeat('x', 100), '$5$CCCCCCCCCCCCCCCC'),
+    (repeat('x', 100), '$6$CCCCCCCCCCCCCCCC'),
+    ('пароль', '$1$J9..CCCC'),
+    ('пароль', '$2a$05$CCCCCCCCCCCCCCCCCCCCCC'),
+    ('пароль', '$2x$05$CCCCCCCCCCCCCCCCCCCCCC'),
+    ('пароль', '$5$CCCCCCCCCCCCCCCC'),
+    ('ä', 'ab'),
+    ('ä', '_J9..CCCC'),
+    ('ÿÿ', '$2a$04$CCCCCCCCCCCCCCCCCCCCCC'),
+    ('ÿÿ', '$2x$04$CCCCCCCCCCCCCCCCCCCCCC');
+
+DO $$
+DECLARE
+    r record;
+    ours text; theirs text;
+    ours_state text; ours_msg text;
+    theirs_state text; theirs_msg text;
+    bad integer := 0;
+BEGIN
+    FOR r IN SELECT * FROM crypt_cases LOOP
+        ours := NULL; theirs := NULL;
+        ours_state := NULL; ours_msg := NULL;
+        theirs_state := NULL; theirs_msg := NULL;
+
+        BEGIN
+            EXECUTE format('SELECT public.crypt(%L, %L)', r.password, r.salt) INTO ours;
+        EXCEPTION WHEN OTHERS THEN
+            GET STACKED DIAGNOSTICS ours_state = RETURNED_SQLSTATE, ours_msg = MESSAGE_TEXT;
+        END;
+
+        BEGIN
+            EXECUTE format('SELECT ref.crypt(%L, %L)', r.password, r.salt) INTO theirs;
+        EXCEPTION WHEN OTHERS THEN
+            GET STACKED DIAGNOSTICS theirs_state = RETURNED_SQLSTATE, theirs_msg = MESSAGE_TEXT;
+        END;
+
+        IF ours IS DISTINCT FROM theirs
+           OR ours_state IS DISTINCT FROM theirs_state
+           OR ours_msg IS DISTINCT FROM theirs_msg THEN
+            bad := bad + 1;
+            RAISE WARNING 'crypt mismatch password=%.20s salt=% ours=(% / % / %) contrib=(% / % / %)',
+                r.password, r.salt, ours, ours_state, ours_msg,
+                theirs, theirs_state, theirs_msg;
+        END IF;
+    END LOOP;
+
+    IF bad > 0 THEN
+        RAISE EXCEPTION '% crypt mismatches', bad;
+    END IF;
+END
+$$;
+
+-- gen_salt(): same accepted types/round counts, the same errors, and salts
+-- that both implementations hash identically (interoperability both ways).
+CREATE TEMP TABLE gen_salt_cases(kind text, rounds integer);
+INSERT INTO gen_salt_cases VALUES
+    ('des', NULL), ('des', 0), ('des', 25), ('des', 24),
+    ('md5', NULL), ('md5', 0), ('md5', 1000), ('md5', 999),
+    ('xdes', NULL), ('xdes', 0), ('xdes', 1), ('xdes', 725), ('xdes', 7250),
+    ('xdes', 2), ('xdes', 16777215), ('xdes', 16777214), ('xdes', 16777216),
+    ('xdes', -1),
+    ('bf', NULL), ('bf', 0), ('bf', 4), ('bf', 31), ('bf', 3), ('bf', 32),
+    ('sha256crypt', NULL), ('sha256crypt', 1000), ('sha256crypt', 5000),
+    ('sha256crypt', 999), ('sha256crypt', 1000000000),
+    ('sha512crypt', NULL), ('sha512crypt', 1000), ('sha512crypt', 999999999),
+    ('Sha512Crypt', 1000), ('DES', NULL), ('BF', 4), ('Md5', 1000),
+    ('sha256', NULL), ('md5crypt', NULL), ('', NULL), ('bf', NULL);
+
+DO $$
+DECLARE
+    r record;
+    ours text; theirs text;
+    ours_state text; ours_msg text;
+    theirs_state text; theirs_msg text;
+    kind_lower text;
+    cheap boolean;
+    expected_rounds integer;
+    bad integer := 0;
+    err text;
+BEGIN
+    FOR r IN SELECT * FROM gen_salt_cases LOOP
+        ours := NULL; theirs := NULL;
+        ours_state := NULL; ours_msg := NULL;
+        theirs_state := NULL; theirs_msg := NULL;
+        kind_lower := lower(r.kind);
+
+        BEGIN
+            IF r.rounds IS NULL THEN
+                EXECUTE format('SELECT public.gen_salt(%L)', r.kind) INTO ours;
+            ELSE
+                EXECUTE format('SELECT public.gen_salt(%L, %s)', r.kind, r.rounds) INTO ours;
+            END IF;
+        EXCEPTION WHEN OTHERS THEN
+            GET STACKED DIAGNOSTICS ours_state = RETURNED_SQLSTATE, ours_msg = MESSAGE_TEXT;
+        END;
+
+        BEGIN
+            IF r.rounds IS NULL THEN
+                EXECUTE format('SELECT ref.gen_salt(%L)', r.kind) INTO theirs;
+            ELSE
+                EXECUTE format('SELECT ref.gen_salt(%L, %s)', r.kind, r.rounds) INTO theirs;
+            END IF;
+        EXCEPTION WHEN OTHERS THEN
+            GET STACKED DIAGNOSTICS theirs_state = RETURNED_SQLSTATE, theirs_msg = MESSAGE_TEXT;
+        END;
+
+        IF ours_state IS NOT NULL OR theirs_state IS NOT NULL THEN
+            IF ours_state IS DISTINCT FROM theirs_state OR ours_msg IS DISTINCT FROM theirs_msg THEN
+                bad := bad + 1;
+                RAISE WARNING 'gen_salt error mismatch kind=% rounds=% ours=(% / %) contrib=(% / %)',
+                    r.kind, r.rounds, ours_state, ours_msg, theirs_state, theirs_msg;
+            END IF;
+            CONTINUE;
+        END IF;
+
+        -- Both succeeded: identical shape.
+        err := NULL;
+        IF kind_lower = 'des' THEN
+            IF ours !~ '^[./0-9A-Za-z]{2}$' THEN err := 'des shape: ' || ours; END IF;
+            expected_rounds := NULL;
+        ELSIF kind_lower = 'md5' THEN
+            IF ours !~ '^\$1\$[./0-9A-Za-z]{8}$' THEN err := 'md5 shape: ' || ours; END IF;
+            expected_rounds := NULL;
+        ELSIF kind_lower = 'xdes' THEN
+            IF ours !~ '^_[./0-9A-Za-z]{8}$' THEN err := 'xdes shape: ' || ours; END IF;
+            IF substr(ours, 2, 4) <> 'J9..' AND coalesce(r.rounds, 725) = 725 THEN
+                err := 'xdes default rounds: ' || ours;
+            END IF;
+            expected_rounds := NULL;
+        ELSIF kind_lower = 'bf' THEN
+            IF ours !~ '^\$2a\$(0[4-9]|[12][0-9]|3[01])\$[./A-Za-z0-9]{22}$' THEN
+                err := 'bf shape: ' || ours;
+            END IF;
+            expected_rounds := coalesce(nullif(r.rounds, 0), 6);
+            IF substr(ours, 5, 2)::integer <> expected_rounds THEN
+                err := format('bf rounds: %s (wanted %s)', ours, expected_rounds);
+            END IF;
+        ELSE
+            IF ours !~ '^\$[56]\$rounds=[0-9]+\$[./0-9A-Za-z]{16}$' THEN
+                err := kind_lower || ' shape: ' || ours;
+            END IF;
+            expected_rounds := coalesce(nullif(r.rounds, 0), 5000);
+            IF substring(ours from 'rounds=([0-9]+)')::integer <> expected_rounds THEN
+                err := format('%s rounds: %s (wanted %s)', kind_lower, ours, expected_rounds);
+            END IF;
+        END IF;
+
+        IF err IS NOT NULL THEN
+            bad := bad + 1;
+            RAISE WARNING 'gen_salt shape mismatch kind=% rounds=% %', r.kind, r.rounds, err;
+            CONTINUE;
+        END IF;
+
+        -- Interoperability: both sides must hash our salt and contrib's salt
+        -- to the same value. Skip the deliberately expensive settings.
+        cheap := NOT (kind_lower = 'bf' AND expected_rounds >= 10)
+             AND NOT (kind_lower LIKE 'sha%' AND expected_rounds > 100000);
+
+        IF cheap AND public.crypt('correct horse', ours)
+                    IS DISTINCT FROM ref.crypt('correct horse', ours) THEN
+            bad := bad + 1;
+            RAISE WARNING 'gen_salt interoperability (ours) kind=% rounds=% salt=%',
+                r.kind, r.rounds, ours;
+        END IF;
+
+        IF cheap AND public.crypt('correct horse', theirs)
+                    IS DISTINCT FROM ref.crypt('correct horse', theirs) THEN
+            bad := bad + 1;
+            RAISE WARNING 'gen_salt interoperability (contrib) kind=% rounds=% salt=%',
+                r.kind, r.rounds, theirs;
+        END IF;
+    END LOOP;
+
+    IF bad > 0 THEN
+        RAISE EXCEPTION '% gen_salt mismatches', bad;
     END IF;
 END
 $$;

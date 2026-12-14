@@ -109,12 +109,18 @@ where contrib supports the same feature.
 - [x] Unknown algorithm, uppercase names, aliases, NULL arguments
 - [x] `cargo pgrx test pg19`: 16/16 green
 
-### Password hashes (M2)
+### Password hashes (M2) — done
 
-- [ ] `crypt`/`gen_salt`: des, xdes, md5, bf, sha256crypt, sha512crypt
-- [ ] xdes round ranges and 725 default; bf cost 4…31; sha-crypt rounds bounds
-- [ ] Salt length/format for every scheme; invalid salt errors
-- [ ] KAT vectors + differential against contrib
+- [x] `crypt`/`gen_salt`: des, xdes, md5, bf, sha256crypt, sha512crypt
+- [x] xdes round ranges and 725 default; bf cost 4…31; sha-crypt rounds bounds
+- [x] Salt length/format for every scheme; invalid salt errors
+- [x] KAT vectors (contrib-generated) + differential against contrib
+- [x] `$2x$` sign-extension bug reproduced (8-bit password test vector)
+- [x] DES eight-byte password truncation, lenient salt decoding (`@@`, `a!`, `$2`)
+- [x] contrib quirks: `$5$$CCCC` raw-salt digest-B quirk, `rounds=` printed only
+      when supplied, `strtoint()` saturation with NOTICE on clamped rounds
+- [x] `crypt`/`gen_salt` rely on `pg_strong_random` via `gen_random_bytes`
+- [x] `cargo pgrx test pg19`: 41/41 green
 
 ### Raw ciphers (M3)
 
@@ -176,9 +182,9 @@ implementations coexist on one server and one PG version:
 - [ ] Benchmarks vs contrib (digest/HMAC throughput)
 - [ ] Tag `0.1.0`, publish crate metadata, optional `.deb`
 
-## Next milestones (after M1)
+## Next milestones
 
-- [ ] M2: `crypt()` / `gen_salt()` — des, xdes, md5, bf, sha256crypt, sha512crypt
+- [x] M2: `crypt()` / `gen_salt()` — des, xdes, md5, bf, sha256crypt, sha512crypt
 - [ ] M3: raw `encrypt` / `decrypt` — aes/bf/des/3des/cast5, cbc/ecb/cfb, pad pkcs/none
 - [ ] M4: `armor` / `dearmor`
 - [ ] M5: PGP stack via rPGP (symmetric and public-key)

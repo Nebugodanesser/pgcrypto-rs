@@ -46,6 +46,22 @@ length, DES/3DES use 8/24 bytes, CAST5 pads short keys, Blowfish cycles short
 keys), IVs are truncated or zero-padded to the block size, and the CFB modes
 ignore the padding option because OpenSSL treats them as stream ciphers.
 
+Milestone M4 is complete — PGP ASCII armor:
+
+- `armor(bytea)` and `armor(bytea, keys text[], values text[])`
+- `dearmor(text)`
+- `pgp_armor_headers(text)` returning `(key, value)` rows
+
+The output is byte-for-byte identical to contrib: the `PGP MESSAGE` guard
+lines, optional `Key: value` headers, Base64 wrapped at 76 columns, and the
+CRC-24 check line. Decoding also mirrors contrib's permissive scanner — it
+accepts CRLF line endings and surrounding text, ignores whitespace inside the
+payload, and rejects a missing blank line, malformed Base64 or a CRC mismatch
+with `Corrupt ascii-armor` (SQLSTATE `39000`). Header arrays are validated
+like contrib: non-ASCII data, embedded newlines, `": "` in a key, NULL
+elements, and mismatched or multidimensional arrays all produce the same
+errors and SQLSTATEs.
+
 Supported digest and HMAC algorithms:
 
 `md5`, `sha1`, `sha224`, `sha256`, `sha384`, `sha512`,
@@ -63,8 +79,7 @@ The following names are rejected on purpose: `md4`, `whirlpool`, `mdc2`,
 `whirlpool` without the legacy provider either, so contrib cannot use them
 there; the remaining ones are not part of contrib's working set.
 
-Armor (`pgp_armor`/`pgp_dearmor`), the OpenPGP stack and elliptic-curve keys
-are the next milestones.
+The OpenPGP stack and elliptic-curve keys are the next milestones.
 
 ### Compatibility with contrib
 
@@ -86,7 +101,11 @@ running on the same server (installed under an alias, see
   key lengths 0–57 bytes and data lengths 0–100 bytes, including short-key
   schedules, IV truncation and zero-padding, and partial-block/padding errors
   (SQLSTATE `39000` with the `encrypt`/`encrypt_iv`/`decrypt`/`decrypt_iv`
-  prefixes).
+  prefixes);
+- identical armor text for 0–200-byte payloads, with and without headers,
+  cross-decoding in both directions, CRLF and surrounding-text tolerance,
+  corrupt-input errors, header validation errors and `pgp_armor_headers`
+  extraction (657 cases).
 
 Blowfish, DES and CAST5 are still compiled into contrib on stock OpenSSL 3,
 but the provider refuses to initialise them without the legacy provider. This

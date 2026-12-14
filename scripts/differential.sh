@@ -100,22 +100,24 @@ WITH ours AS (
     SELECT proname,
            pg_get_function_identity_arguments(oid) AS args,
            provolatile, proisstrict, proparallel, procost,
-           proargnames, prorettype
+           proargnames, proargmodes, proretset, prorettype
     FROM pg_proc
     WHERE pronamespace = 'public'::regnamespace
       AND proname IN ('digest','hmac','gen_random_bytes','gen_random_uuid','fips_mode',
                       'crypt','gen_salt',
-                      'encrypt','decrypt','encrypt_iv','decrypt_iv')
+                      'encrypt','decrypt','encrypt_iv','decrypt_iv',
+                      'armor','dearmor','pgp_armor_headers')
 ), contrib_catalog AS (
     SELECT proname,
            pg_get_function_identity_arguments(oid) AS args,
            provolatile, proisstrict, proparallel, procost,
-           proargnames, prorettype
+           proargnames, proargmodes, proretset, prorettype
     FROM pg_proc
     WHERE pronamespace = 'ref'::regnamespace
       AND proname IN ('digest','hmac','gen_random_bytes','gen_random_uuid','fips_mode',
                       'crypt','gen_salt',
-                      'encrypt','decrypt','encrypt_iv','decrypt_iv')
+                      'encrypt','decrypt','encrypt_iv','decrypt_iv',
+                      'armor','dearmor','pgp_armor_headers')
 )
 SELECT coalesce(o.proname, c.proname) AS name,
        coalesce(o.args, c.args) AS args,
@@ -124,6 +126,8 @@ SELECT coalesce(o.proname, c.proname) AS name,
        o.proparallel AS ours_parallel, c.proparallel AS ref_parallel,
        o.procost AS ours_cost, c.procost AS ref_cost,
        o.proargnames AS ours_argnames, c.proargnames AS ref_argnames,
+       o.proargmodes AS ours_argmodes, c.proargmodes AS ref_argmodes,
+       o.proretset AS ours_retset, c.proretset AS ref_retset,
        o.prorettype AS ours_return, c.prorettype AS ref_return
 FROM ours o
 FULL JOIN contrib_catalog c USING (proname, args)
@@ -133,6 +137,8 @@ WHERE o.proname IS NULL OR c.proname IS NULL
    OR o.proparallel IS DISTINCT FROM c.proparallel
    OR o.procost IS DISTINCT FROM c.procost
    OR o.proargnames IS DISTINCT FROM c.proargnames
+   OR o.proargmodes IS DISTINCT FROM c.proargmodes
+   OR o.proretset IS DISTINCT FROM c.proretset
    OR o.prorettype IS DISTINCT FROM c.prorettype;
 
 SELECT 'digest mismatches', count(*) FROM digest_diff
@@ -594,6 +600,164 @@ BEGIN
     RAISE NOTICE 'cipher differential: % cases, % mismatches', cases, bad;
     IF bad > 0 THEN
         RAISE EXCEPTION '% cipher mismatches', bad;
+    END IF;
+END
+$$;
+
+
+-- armor()/dearmor()/pgp_armor_headers(): compare full text output, decoded
+-- bytes and error messages/state, in both directions.
+CREATE OR REPLACE FUNCTION pg_temp.cap(q text) RETURNS text LANGUAGE plpgsql AS $fn$
+DECLARE
+    r text;
+    s text;
+    m text;
+BEGIN
+    EXECUTE q INTO r;
+    RETURN 'OK:' || coalesce(r, '<null>');
+EXCEPTION WHEN OTHERS THEN
+    GET STACKED DIAGNOSTICS s = RETURNED_SQLSTATE, m = MESSAGE_TEXT;
+    RETURN 'ERR:' || s || ':' || m;
+END
+$fn$;
+
+DO $$
+DECLARE
+    i integer;
+    data_b bytea;
+    data_hex text;
+    ours_armor text;
+    ref_armor text;
+    ours text;
+    theirs text;
+    bad integer := 0;
+    cases integer := 0;
+    corrupt text;
+    corrupt_inputs text[] := ARRAY[
+        '',
+        'junk',
+        '-----BEGIN PGP MESSAGE-----',
+        '-----BEGIN PGP MESSAGE-----' || chr(10) || chr(10) || '!!!!' || chr(10) ||
+            '=AAAA' || chr(10) || '-----END PGP MESSAGE-----' || chr(10),
+        replace('-----BEGIN PGP MESSAGE-----' || chr(10) || chr(10) || 'YWJj' || chr(10) ||
+                '=uhx7' || chr(10) || '-----END PGP MESSAGE-----' || chr(10), 'uhx7', 'uhx8'),
+        replace('-----BEGIN PGP MESSAGE-----' || chr(10) || chr(10) || 'YWJj' || chr(10) ||
+                '=uhx7' || chr(10) || '-----END PGP MESSAGE-----' || chr(10),
+                chr(10) || chr(10), chr(10))
+    ];
+BEGIN
+    FOR i IN 0..200 LOOP
+        data_b := substring(decode(repeat('00112233445566778899aabbccddeeff60718293a4b5c6d7e8f9', 20), 'hex') FROM 1 FOR i);
+        data_hex := encode(data_b, 'hex');
+        ours_armor := public.armor(data_b);
+        ref_armor := ref.armor(data_b);
+
+        cases := cases + 1;
+        IF ours_armor IS DISTINCT FROM ref_armor THEN
+            bad := bad + 1;
+            RAISE WARNING 'armor mismatch len=% ours=% ref=%', i, ours_armor, ref_armor;
+        END IF;
+
+        -- Cross-decoding: each implementation must accept the other's output.
+        ours := pg_temp.cap(format('SELECT encode(public.dearmor(%L), ''hex'')', ref_armor));
+        theirs := pg_temp.cap(format('SELECT encode(ref.dearmor(%L), ''hex'')', ours_armor));
+        cases := cases + 1;
+        IF ours IS DISTINCT FROM ('OK:' || data_hex) OR theirs IS DISTINCT FROM ('OK:' || data_hex) THEN
+            bad := bad + 1;
+            RAISE WARNING 'dearmor round-trip len=% ours=% ref=%', i, ours, theirs;
+        END IF;
+
+        -- CRLF input and surrounding text.
+        ours := pg_temp.cap(format('SELECT encode(public.dearmor(%L), ''hex'')',
+            'junk' || chr(10) || replace(ref_armor, chr(10), chr(13) || chr(10)) || 'junk'));
+        cases := cases + 1;
+        IF ours IS DISTINCT FROM ('OK:' || data_hex) THEN
+            bad := bad + 1;
+            RAISE WARNING 'dearmor CRLF len=% ours=%', i, ours;
+        END IF;
+
+        IF i % 11 = 0 THEN
+            ours := pg_temp.cap(format(
+                'SELECT public.armor(decode(%L, ''hex''), ARRAY[%L,%L,%L], ARRAY[%L,%L,%L])',
+                data_hex, 'Comment', 'Version', 'X-Test', 'hello: world', '1.0', ''));
+            theirs := pg_temp.cap(format(
+                'SELECT ref.armor(decode(%L, ''hex''), ARRAY[%L,%L,%L], ARRAY[%L,%L,%L])',
+                data_hex, 'Comment', 'Version', 'X-Test', 'hello: world', '1.0', ''));
+            cases := cases + 1;
+            IF ours IS DISTINCT FROM theirs THEN
+                bad := bad + 1;
+                RAISE WARNING 'armor headers mismatch len=% ours=% ref=%', i, ours, theirs;
+            END IF;
+
+            ours_armor := public.armor(data_b, ARRAY['Comment', 'Version']::text[], ARRAY['hello', '1.0']::text[]);
+            ours := pg_temp.cap(format(
+                'SELECT string_agg(key || ''='' || value, '';'' ORDER BY key) FROM public.pgp_armor_headers(%L)',
+                ours_armor));
+            theirs := pg_temp.cap(format(
+                'SELECT string_agg(key || ''='' || value, '';'' ORDER BY key) FROM ref.pgp_armor_headers(%L)',
+                ours_armor));
+            cases := cases + 1;
+            IF ours IS DISTINCT FROM theirs THEN
+                bad := bad + 1;
+                RAISE WARNING 'armor_headers mismatch len=% ours=% ref=%', i, ours, theirs;
+            END IF;
+        END IF;
+    END LOOP;
+
+    FOREACH corrupt IN ARRAY corrupt_inputs LOOP
+        ours := pg_temp.cap(format('SELECT encode(public.dearmor(%L), ''hex'')', corrupt));
+        theirs := pg_temp.cap(format('SELECT encode(ref.dearmor(%L), ''hex'')', corrupt));
+        cases := cases + 1;
+        IF ours IS DISTINCT FROM theirs THEN
+            bad := bad + 1;
+            RAISE WARNING 'dearmor corrupt mismatch ours=% ref=%', ours, theirs;
+        END IF;
+
+        ours := pg_temp.cap(format('SELECT count(*)::text FROM public.pgp_armor_headers(%L)', corrupt));
+        theirs := pg_temp.cap(format('SELECT count(*)::text FROM ref.pgp_armor_headers(%L)', corrupt));
+        cases := cases + 1;
+        IF ours IS DISTINCT FROM theirs THEN
+            bad := bad + 1;
+            RAISE WARNING 'armor_headers corrupt mismatch ours=% ref=%', ours, theirs;
+        END IF;
+    END LOOP;
+
+    -- Header validation errors.
+    ours := pg_temp.cap('SELECT public.armor(''abc'', ARRAY[''ke'' || chr(233)], ARRAY[''v''])');
+    theirs := pg_temp.cap('SELECT ref.armor(''abc'', ARRAY[''ke'' || chr(233)], ARRAY[''v''])');
+    cases := cases + 1;
+    IF ours IS DISTINCT FROM theirs THEN
+        bad := bad + 1;
+        RAISE WARNING 'armor non-ascii key mismatch ours=% ref=%', ours, theirs;
+    END IF;
+
+    ours := pg_temp.cap('SELECT public.armor(''abc'', ARRAY[NULL]::text[], ARRAY[''v''])');
+    theirs := pg_temp.cap('SELECT ref.armor(''abc'', ARRAY[NULL]::text[], ARRAY[''v''])');
+    cases := cases + 1;
+    IF ours IS DISTINCT FROM theirs THEN
+        bad := bad + 1;
+        RAISE WARNING 'armor null key mismatch ours=% ref=%', ours, theirs;
+    END IF;
+
+    ours := pg_temp.cap('SELECT public.armor(''abc'', ARRAY[''a'', ''b''], ARRAY[''v''])');
+    theirs := pg_temp.cap('SELECT ref.armor(''abc'', ARRAY[''a'', ''b''], ARRAY[''v''])');
+    cases := cases + 1;
+    IF ours IS DISTINCT FROM theirs THEN
+        bad := bad + 1;
+        RAISE WARNING 'armor count mismatch ours=% ref=%', ours, theirs;
+    END IF;
+
+    ours := pg_temp.cap('SELECT public.armor(''abc'', ARRAY[[''a'', ''b'']], ARRAY[[''v'', ''w'']])');
+    theirs := pg_temp.cap('SELECT ref.armor(''abc'', ARRAY[[''a'', ''b'']], ARRAY[[''v'', ''w'']])');
+    cases := cases + 1;
+    IF ours IS DISTINCT FROM theirs THEN
+        bad := bad + 1;
+        RAISE WARNING 'armor ndim mismatch ours=% ref=%', ours, theirs;
+    END IF;
+
+    RAISE NOTICE 'armor differential: % cases, % mismatches', cases, bad;
+    IF bad > 0 THEN
+        RAISE EXCEPTION '% armor mismatches', bad;
     END IF;
 END
 $$;

@@ -82,6 +82,54 @@ pub(crate) fn decrypt_failed(iv: bool) -> ! {
     );
 }
 
+// -- armor / dearmor --------------------------------------------------------
+
+/// `px_THROW_ERROR(PXE_PGP_CORRUPT_ARMOR)`.
+pub(crate) fn corrupt_armor() -> ! {
+    ereport!(
+        ERROR,
+        PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+        "Corrupt ascii-armor"
+    );
+}
+
+/// `parse_key_value_arrays()` rejects multidimensional or mismatched arrays.
+pub(crate) fn array_subscripts(message: &'static str) -> ! {
+    ereport!(ERROR, PgSqlErrorCode::ERRCODE_ARRAY_ELEMENT_ERROR, message);
+}
+
+pub(crate) fn header_null(what: &str) -> ! {
+    ereport!(
+        ERROR,
+        PgSqlErrorCode::ERRCODE_NULL_VALUE_NOT_ALLOWED,
+        format!("null value not allowed for header {what}")
+    );
+}
+
+pub(crate) fn header_non_ascii(what: &str) -> ! {
+    ereport!(
+        ERROR,
+        PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
+        format!("header {what} must not contain non-ASCII characters")
+    );
+}
+
+pub(crate) fn header_contains(what: &str, needle: &str) -> ! {
+    ereport!(
+        ERROR,
+        PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
+        format!("header {what} must not contain \"{needle}\"")
+    );
+}
+
+pub(crate) fn header_newlines(what: &str) -> ! {
+    ereport!(
+        ERROR,
+        PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
+        format!("header {what} must not contain newlines")
+    );
+}
+
 // -- crypt() / gen_salt() ---------------------------------------------------
 
 /// `crypt(3) returned NULL`: the salt prefix was recognized but the specific

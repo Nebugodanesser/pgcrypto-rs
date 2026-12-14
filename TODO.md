@@ -141,12 +141,24 @@ where contrib supports the same feature.
 - [x] `cargo pgrx test pg19`: 55/55 green
 - [x] `cargo pgrx test pg17`: 55/55 green
 
+### ASCII armor (M4) — done
+
+- [x] `armor(bytea)`, `armor(bytea, text[], text[])`, `dearmor(text)`,
+      `pgp_armor_headers(text)`
+- [x] Base64 with contrib's exact 76-column wrapping and CRC-24 line
+- [x] Header arrays: NULL/non-ASCII/newline/`: ` validation, dimension checks
+- [x] Permissive decode: CRLF, surrounding text, whitespace, error parity
+      (SQLSTATE `39000` `Corrupt ascii-armor`)
+- [x] KAT vectors and round-trips for payload lengths 0–200
+- [x] Differential: 657 cases, 0 mismatches
+- [x] `cargo pgrx test pg19`: 71/71 green
+- [x] `cargo pgrx test pg17`: 71/71 green
+
 ### PGP symmetric (M5)
 
 - [ ] Ciphers: aes128, aes192, aes256, 3des, cast5, blowfish (where enabled)
 - [ ] S2K modes 0, 1, 3; digest choices; s2k-count boundaries
 - [ ] Compression: none, zip, zlib
-- [ ] `armor`/`dearmor`, headers, CRC24, `pgp_armor_headers`
 - [ ] Options: `disable-mdc`, `convert-crlf`, `ignore-cipher-failure`, `ignore-mdc-error`
 - [ ] Differential against contrib for all supported combinations
 
@@ -204,7 +216,7 @@ implementations coexist on one server and one PG version:
 
 - [x] M2: `crypt()` / `gen_salt()` — des, xdes, md5, bf, sha256crypt, sha512crypt
 - [x] M3: raw `encrypt` / `decrypt` — aes/bf/des/3des/cast5, cbc/ecb/cfb, pad pkcs/none
-- [ ] M4: `armor` / `dearmor`
+- [x] M4: `armor` / `dearmor` / `pgp_armor_headers`
 - [ ] M5: PGP stack via rPGP (symmetric and public-key)
 - [ ] M6: modern curves / ECDH / ECDSA; brainpool after `bp512`; ElGamal decrypt-only later
 - [ ] PG20 support after pgrx adds it (expected 2027)

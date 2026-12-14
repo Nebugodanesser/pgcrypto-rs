@@ -1,0 +1,41 @@
+use pgrx::datum::Uuid;
+use pgrx::prelude::*;
+
+use crate::error;
+
+const MIN_RANDOM_BYTES: i32 = 1;
+const MAX_RANDOM_BYTES: i32 = 1024;
+
+#[pg_extern(volatile, strict, parallel_safe)]
+fn gen_random_bytes(len: i32) -> Vec<u8> {
+    if !(MIN_RANDOM_BYTES..=MAX_RANDOM_BYTES).contains(&len) {
+        error::invalid_random_length();
+    }
+
+    let mut out = vec![0u8; len as usize];
+    // SAFETY: `out` is a valid writable buffer of `out.len()` bytes.
+    if unsafe { !pgrx::pg_sys::pg_strong_random(out.as_mut_ptr().cast(), out.len()) } {
+        error::random_failure();
+    }
+    out
+}
+
+#[pg_extern(volatile, parallel_safe)]
+fn gen_random_uuid() -> Uuid {
+    let mut bytes = [0u8; 16];
+    // SAFETY: `bytes` is a valid writable buffer of 16 bytes.
+    if unsafe { !pgrx::pg_sys::pg_strong_random(bytes.as_mut_ptr().cast(), bytes.len()) } {
+        error::random_failure();
+    }
+
+    // RFC 4122 version 4 and variant 10xxxxxx.
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+
+/// This implementation never runs in FIPS mode; OpenSSL's FIPS provider is not used.
+#[pg_extern(volatile, strict, parallel_safe)]
+fn fips_mode() -> bool {
+    false
+}

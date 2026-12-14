@@ -1,0 +1,51 @@
+[package]
+name = "pgcrypto"
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.99.1"
+license = "MIT"
+description = "Pure-Rust drop-in replacement for the PostgreSQL pgcrypto extension"
+repository = "https://github.com/Nebugodanesser/pgcrypto"
+readme = "README.md"
+keywords = ["postgresql", "pgcrypto", "cryptography", "pgrx"]
+categories = ["database", "cryptography"]
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = ["pg19"]
+pg15 = ["pgrx/pg15", "pgrx-tests/pg15"]
+pg16 = ["pgrx/pg16", "pgrx-tests/pg16"]
+pg17 = ["pgrx/pg17", "pgrx-tests/pg17"]
+pg18 = ["pgrx/pg18", "pgrx-tests/pg18"]
+pg19 = ["pgrx/pg19", "pgrx-tests/pg19"]
+pg_test = []
+
+[dependencies]
+pgrx = "=0.20.1"
+digest = "0.11.3"
+hmac = "0.13.0"
+md-5 = "0.11.0"
+sha1 = "0.11.0"
+sha2 = "0.11.3"
+sha3 = "0.12.0"
+shake = "0.1.0"
+blake2 = "0.11.0"
+sm3 = "0.5.0"
+ripemd = "0.2.0"
+
+[dev-dependencies]
+pgrx-tests = "=0.20.1"
+
+[profile.dev]
+panic = "unwind"
+
+[profile.dev.build-override]
+opt-level = 3
+
+[profile.release]
+panic = "unwind"
+opt-level = 3
+lto = "fat"
+codegen-units = 1

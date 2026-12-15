@@ -87,7 +87,7 @@ jobs:
           curl -fsSL \
             "https://ftp.postgresql.org/pub/source/v${version}/postgresql-${version}.tar.bz2" \
             | tar -xj -C "$RUNNER_TEMP/pgcrypto-regress-input" \
-                --strip-components=2 \
+                --strip-components=3 \
                 "postgresql-${version}/contrib/pgcrypto"
 
       - name: Install the extension for the regression suite

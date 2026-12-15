@@ -41,6 +41,10 @@ blowfish = "0.10.0"
 cast5 = "0.12.0"
 cipher = "0.5.2"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+pgp = { version = "0.22.1", default-features = false }
+rand = "0.8"
+num-bigint = "0.4"
+num-traits = "0.2"
 
 [dev-dependencies]
 pgrx-tests = "=0.20.1"

@@ -166,17 +166,23 @@ where contrib supports the same feature.
 - [x] pg_test coverage: KAT packets, every cipher/digest/mode, compression,
       session keys, text mode, `expect-*`, error paths
 
-### PGP public-key and curves (M5/M6)
+### PGP public-key and curves (M6)
 
-- [ ] RSA 2048/3072/4096: encrypt, decrypt, sign, verify, key ID/fingerprint
-- [ ] ElGamal: decrypt-only against a legacy key corpus (no generation)
-- [ ] ECDH: Curve25519Legacy, NIST P-256, P-384, P-521
-- [ ] ECDSA: NIST P-256, P-384, P-521, secp256k1
-- [ ] EdDSA legacy: Ed25519Legacy
-- [ ] RFC 9580: X25519, X448, Ed25519, Ed448
-- [!] Brainpool P256r1/P384r1/P512r1: vectors prepared, `#[ignore]` until rPGP/bp512 support lands
-- [ ] Key parsing, key ID, fingerprint and armor for every curve above
-- [ ] Every curve test: generate → encrypt → decrypt, plus fixed key vectors
+- [x] Key parsing: V4 public/secret packets, key ID and fingerprint material
+- [x] Secret-key S2K unwrapping (hide types 0, 254, 255), checksum and SHA-1
+- [x] RSA 2048/3072/4096: encrypt and decrypt (the key size is transparent)
+- [x] ElGamal encrypt and decrypt on `num-bigint` (rPGP has no ElGamal)
+- [x] ECDH: Curve25519Legacy, NIST P-256, P-384, P-521
+- [x] `pgp_key_id()` incl. `SYMKEY`, `ANYKEY`, keyrings, V3 and unknown algorithms
+- [x] PKESK v3 framing, session-key checksum, contrib's option and error parity
+- [x] Two-way differential against contrib (`scripts/differential-pgp-pubkey.sh`)
+- [x] pg_test coverage: RSA/ElGamal/ECDH round-trips, protected keys, error paths
+- [ ] ECDSA / EdDSA key parsing is done; signing is out of scope (contrib has
+      no signature functions)
+- [!] Brainpool P256r1/P384r1/P512r1: rPGP reports them as unsupported, so
+      they stay rejected until upstream support lands
+- [ ] RFC 9580 v6 keys (X25519, X448, Ed25519, Ed448): rPGP supports the
+      primitives, but contrib has no v6 keys to be compatible with
 
 ### Differential harness and CI
 
@@ -194,6 +200,8 @@ implementations coexist on one server and one PG version:
 - [x] `scripts/differential.sh` byte-for-byte comparison against contrib
 - [x] `scripts/differential-pgp.sh` two-way symmetric PGP comparison including
       SQLSTATE/message parity for malformed packets and invalid options
+- [x] `scripts/differential-pgp-pubkey.sh` two-way public-key comparison for
+      RSA/ElGamal, catalogue parity and curve round-trips
 - [x] Deterministic corpus: 0…1 MiB binary data, Unicode text, HMAC key sizes 0…1000
 - [x] `gen_random_bytes`: length checks (not byte equality)
 - [x] Catalog diff (`pg_proc` volatility/strict/parallel/cost/arg names/return type)
@@ -223,8 +231,9 @@ implementations coexist on one server and one PG version:
 - [x] M2: `crypt()` / `gen_salt()` — des, xdes, md5, bf, sha256crypt, sha512crypt
 - [x] M3: raw `encrypt` / `decrypt` — aes/bf/des/3des/cast5, cbc/ecb/cfb, pad pkcs/none
 - [x] M4: `armor` / `dearmor` / `pgp_armor_headers`
-- [ ] M5: PGP stack via rPGP (symmetric and public-key)
-- [ ] M6: modern curves / ECDH / ECDSA; brainpool after `bp512`; ElGamal decrypt-only later
+- [x] M5: symmetric PGP (SEIPD/MDC, S2K, compression, options)
+- [x] M6: public-key PGP — RSA, ElGamal, ECDH; key parsing and `pgp_key_id`
+- [ ] M7: SQL upgrade scripts (`pgcrypto--1.3`, `--1.4`, `--1.4--2.0`), docs
 - [ ] PG20 support after pgrx adds it (expected 2027)
 
 ## Upstream / blockers

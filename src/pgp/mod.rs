@@ -8,7 +8,13 @@
 
 mod cipher;
 mod compress;
+mod elgamal;
+mod key;
 mod packet;
+mod pubkey;
+
+pub(crate) use key::key_id;
+pub(crate) use pubkey::{decrypt as pub_decrypt, encrypt as pub_encrypt};
 mod s2k;
 #[cfg(test)]
 mod vectors;
@@ -51,6 +57,30 @@ pub(crate) enum Error {
     Argument,
     /// `PXE_KEY_TOO_BIG`.
     KeyTooBig,
+    /// `PXE_PGP_NOT_V4_KEYPKT`.
+    NotV4Key,
+    /// `PXE_PGP_UNKNOWN_PUBALGO`.
+    UnknownPubAlgo,
+    /// `PXE_PGP_MULTIPLE_KEYS`.
+    MultipleKeys,
+    /// `PXE_PGP_NO_USABLE_KEY`.
+    NoUsableKey,
+    /// `PXE_PGP_MULTIPLE_SUBKEYS`.
+    MultipleSubkeys,
+    /// `PXE_PGP_UNEXPECTED_PKT`.
+    UnexpectedPacket,
+    /// `PXE_PGP_WRONG_KEY`.
+    WrongKey,
+    /// `PXE_PGP_EXPECT_PUBLIC_KEY`.
+    ExpectPublicKey,
+    /// `PXE_PGP_EXPECT_SECRET_KEY`.
+    ExpectSecretKey,
+    /// `PXE_PGP_KEYPKT_CORRUPT`.
+    CorruptKey,
+    /// `PXE_PGP_NEED_SECRET_PSW`.
+    NeedSecretPassword,
+    /// `PXE_PGP_KEY_TOO_BIG`.
+    PgpKeyTooBig,
 }
 
 #[derive(Clone, Debug)]
@@ -315,7 +345,7 @@ pub(crate) fn unicode_mode(options_text: Option<&[u8]>) -> Result<bool, Error> {
 struct Actual {
     cipher: u8,
     s2k_mode: u8,
-    s2k_count: u32,
+    s2k_count: i32,
     s2k_cipher: u8,
     s2k_digest: u8,
     compress: u8,
@@ -345,7 +375,7 @@ impl Expect {
         };
         check("cipher_algo", self.cipher_algo, i32::from(actual.cipher));
         check("s2k_mode", self.s2k_mode, i32::from(actual.s2k_mode));
-        check("s2k_count", self.s2k_count, actual.s2k_count as i32);
+        check("s2k_count", self.s2k_count, actual.s2k_count);
         check(
             "s2k_digest_algo",
             self.s2k_digest_algo,
@@ -497,48 +527,13 @@ fn hash_bytes(hash: Hash, parts: &[&[u8]]) -> Vec<u8> {
     }
 }
 
-/// `pgp_sym_encrypt*()`.
-pub(crate) fn sym_encrypt(
+/// Build the encrypted data packet (tag 18 or, with `disable-mdc`, tag 9).
+fn encrypt_data(
     data: &[u8],
-    passphrase: &[u8],
-    options_text: Option<&[u8]>,
+    session_key: &[u8],
+    options: &Options,
     text_mode: bool,
-) -> Result<Vec<u8>, Error> {
-    let (options, _) = parse_options(options_text)?;
-    if passphrase.is_empty() {
-        return Err(Error::Argument);
-    }
-
-    let s2k_cipher = options.s2k_cipher.unwrap_or(options.cipher);
-    let params = make_s2k(&options);
-
-    let (s2k_key, session_key, use_sess_key) = if options.use_sess_key {
-        let s2k_key = s2k::derive(&params, passphrase, s2k_cipher.key_size());
-        (
-            s2k_key,
-            random::strong_random(options.cipher.key_size()),
-            true,
-        )
-    } else {
-        let key = s2k::derive(&params, passphrase, s2k_cipher.key_size());
-        (key.clone(), key, false)
-    };
-
-    let mut skesk = vec![4, s2k_cipher.code(), params.mode.code(), params.hash.code()];
-    if params.mode != Mode::Simple {
-        skesk.extend_from_slice(&params.salt);
-    }
-    if params.mode == Mode::IteratedAndSalted {
-        skesk.push(params.count);
-    }
-    if use_sess_key {
-        let mut plain = Vec::with_capacity(1 + session_key.len());
-        plain.push(options.cipher.code());
-        plain.extend_from_slice(&session_key);
-        let mut cfb = Cfb::new(s2k_cipher, &s2k_key, false)?;
-        skesk.extend_from_slice(&cfb.encrypt(&plain));
-    }
-
+) -> Result<(u8, Vec<u8>), Error> {
     let literal_type = if !text_mode {
         b'b'
     } else if options.unicode_mode {
@@ -593,11 +588,58 @@ pub(crate) fn sym_encrypt(
         TAG_SEIPD
     };
 
-    let mut cfb = Cfb::new(options.cipher, &session_key, options.disable_mdc)?;
+    let mut cfb = Cfb::new(options.cipher, session_key, options.disable_mdc)?;
     let mut encrypted = cfb.encrypt(&plain);
     if tag == TAG_SEIPD {
         encrypted.insert(0, 1);
     }
+
+    Ok((tag, encrypted))
+}
+
+/// `pgp_sym_encrypt*()`.
+pub(crate) fn sym_encrypt(
+    data: &[u8],
+    passphrase: &[u8],
+    options_text: Option<&[u8]>,
+    text_mode: bool,
+) -> Result<Vec<u8>, Error> {
+    let (options, _) = parse_options(options_text)?;
+    if passphrase.is_empty() {
+        return Err(Error::Argument);
+    }
+
+    let s2k_cipher = options.s2k_cipher.unwrap_or(options.cipher);
+    let params = make_s2k(&options);
+
+    let (s2k_key, session_key, use_sess_key) = if options.use_sess_key {
+        let s2k_key = s2k::derive(&params, passphrase, s2k_cipher.key_size());
+        (
+            s2k_key,
+            random::strong_random(options.cipher.key_size()),
+            true,
+        )
+    } else {
+        let key = s2k::derive(&params, passphrase, s2k_cipher.key_size());
+        (key.clone(), key, false)
+    };
+
+    let mut skesk = vec![4, s2k_cipher.code(), params.mode.code(), params.hash.code()];
+    if params.mode != Mode::Simple {
+        skesk.extend_from_slice(&params.salt);
+    }
+    if params.mode == Mode::IteratedAndSalted {
+        skesk.push(params.count);
+    }
+    if use_sess_key {
+        let mut plain = Vec::with_capacity(1 + session_key.len());
+        plain.push(options.cipher.code());
+        plain.extend_from_slice(&session_key);
+        let mut cfb = Cfb::new(s2k_cipher, &s2k_key, false)?;
+        skesk.extend_from_slice(&cfb.encrypt(&plain));
+    }
+
+    let (tag, encrypted) = encrypt_data(data, &session_key, &options, text_mode)?;
 
     let mut out = Vec::with_capacity(skesk.len() + encrypted.len() + 8);
     packet::write_packet(&mut out, TAG_SKESK, &skesk);
@@ -609,7 +651,7 @@ struct Session {
     cipher: Cipher,
     key: Vec<u8>,
     s2k_mode: u8,
-    s2k_count: u32,
+    s2k_count: i32,
     s2k_cipher: Cipher,
     s2k_digest: u8,
     use_sess_key: bool,
@@ -667,7 +709,7 @@ fn parse_skesk(body: &[u8], passphrase: &[u8]) -> Result<Session, Error> {
         cipher,
         key,
         s2k_mode: params.mode.code(),
-        s2k_count: s2k::decode_count(params.count),
+        s2k_count: s2k::decode_count(params.count) as i32,
         s2k_cipher,
         s2k_digest: params.hash.code(),
         use_sess_key,
@@ -889,6 +931,21 @@ pub(crate) fn sym_decrypt(
         return Err(Error::CorruptData);
     }
 
+    finish_decrypt(&options, &expect, session, result, data_was_sed, notice)
+}
+
+/// Shared tail of the symmetric and public-key decryptors: the `expect-*`
+/// NOTICEs and the post-processing errors contrib reports after the data
+/// packet has been decrypted.
+fn finish_decrypt(
+    options: &Options,
+    expect: &Expect,
+    session: &Session,
+    result: Inner,
+    data_was_sed: bool,
+    notice: &mut dyn FnMut(&str),
+) -> Result<Decrypted, Error> {
+    let _ = options.ignore_cipher_failure;
     expect.check(
         &Actual {
             cipher: session.cipher.code(),
@@ -913,7 +970,6 @@ pub(crate) fn sym_decrypt(
         return Err(Error::NotText);
     }
 
-    let _ = options.ignore_cipher_failure;
     Ok(Decrypted {
         data: result.data,
         unicode: result.unicode,

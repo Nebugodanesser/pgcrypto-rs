@@ -76,6 +76,36 @@ the key verbatim. `expect-*` mismatches raise `NOTICE`, not an error, and the
 iteration count chosen for a fresh `s2k-count=-1` key floats between 65 536
 and 262 144 iterations like contrib's.
 
+Milestone M6 is complete — public-key OpenPGP:
+
+- `pgp_pub_encrypt` / `pgp_pub_decrypt` and their `_bytea` variants, with the
+  same 2/3/4-argument signatures as contrib
+- `pgp_key_id(bytea)`, including `SYMKEY`, `ANYKEY` and the contrib error
+  cases (keyrings, V3 packets, unknown algorithms)
+- V4 key parsing for RSA, ElGamal, DSA, ECDH, ECDSA and EdDSA, both public and
+  secret packets, with the S2K-protected secret forms (clear, checksum and
+  SHA-1 hide types); `pgp_key_id` reports the encryption subkey ID for every
+  supported curve, where contrib only knows RSA and ElGamal
+- RSA and ElGamal PKESK encryption/decryption, plus ECDH as a superset:
+  Curve25519Legacy, NIST P-256, P-384 and P-521
+- rPGP supplies only the public-key primitives and the secret-key parser; the
+  packet framing, options, session-key checksum and error mapping stay ours so
+  the output and the messages match contrib byte for byte
+
+ElGamal is implemented locally on top of `num-bigint` because rPGP does not
+implement it, including EME-PKCS1-v1_5 padding and contrib's
+`decide_k_bits()` rule. Signing and verification are out of scope: contrib's
+`pgcrypto` exposes no signature functions, so there is nothing to be
+compatible with.
+
+The quirks are reproduced here as well: a symmetric session-key packet before
+the public-key one is parsed with the empty passphrase (and therefore fails),
+one after it is skipped without consuming its body, the secret-key checksum
+ignores the algorithm byte, a wrong password surfaces as `Wrong key or corrupt
+data` when the decrypted MPI cannot be parsed and as `Corrupt key packet` when
+it can but the checksum disagrees, and signing-only subkeys are skipped
+silently while two encryption subkeys raise `Several subkeys not supported`.
+
 The output is byte-for-byte identical to contrib: the `PGP MESSAGE` guard
 lines, optional `Key: value` headers, Base64 wrapped at 76 columns, and the
 CRC-24 check line. Decoding also mirrors contrib's permissive scanner — it
@@ -200,6 +230,7 @@ scripts/contrib-alias.sh          # install contrib pgcrypto under an alias
 cargo pgrx install                # clean build without test functions
 scripts/differential.sh           # compare output, catalog and errors
 scripts/differential-pgp.sh       # cross-encrypt symmetric PGP in both directions
+scripts/differential-pgp-pubkey.sh  # cross-encrypt public-key PGP (keys in tests/keys)
 ```
 
 This needs a superuser connection (`sudo -u postgres psql` by default) and
@@ -212,7 +243,7 @@ enabled:
 PGHOST=/tmp/pglegacy/sock PGPORT=5498 PGUSER=user scripts/differential-pgp.sh
 ```
 
-The PGP script needs a server that loads OpenSSL's legacy provider, because
+The PGP scripts need a server that loads OpenSSL's legacy provider, because
 contrib cannot initialise Blowfish, DES or CAST5 without it; the Rust
 implementation does not have that limitation.
 
@@ -252,13 +283,29 @@ corrupt and truncated packets, Twofish, bzip2, empty passphrase, unknown
 option). `scripts/differential-pgp.sh` adds two-way cross-encryption and
 error/SQLSTATE parity against contrib.
 
-The full matrix will include all raw cipher and mode combinations, all OpenPGP
-symmetric ciphers, RSA/ElGamal, and every supported elliptic curve. Brainpool
-curves are tracked as an upstream dependency and their tests are marked ignored
-until support lands.
+For M6 the pg_test suite covers RSA, ElGamal, Curve25519 and NIST P-256/384/521
+round-trips in both text and bytea mode with every cipher and compression
+option, protected keys with and without the right passphrase, and the error
+paths (secret key for encryption, public key for decryption, wrong key,
+missing or wrong password, signing-only keys, keyrings, V3 and unknown-algorithm
+packets). `scripts/differential-pgp-pubkey.sh` cross-encrypts with contrib in
+both directions for RSA and ElGamal, compares the SQLSTATE and message for 25
+malformed key/packet/option cases, checks the 10-function catalogue and
+`pgp_key_id()` on both implementations' output, and round-trips the ECDH curves
+against themselves.
+
+The full matrix covers all raw cipher and mode combinations, all OpenPGP
+symmetric ciphers, RSA and ElGamal in both directions against contrib, and every
+ECDH curve rPGP supports. Brainpool curves are tracked as an upstream
+dependency: rPGP rejects them, so the parser refuses them too rather than
+silently accepting a key it cannot use.
 
 See `TODO.md` for the detailed checklist.
 
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+All dependencies are permissively licensed (MIT or Apache-2.0); the
+cryptographic crates come from RustCrypto and rPGP, and no C or OpenSSL code is
+linked.

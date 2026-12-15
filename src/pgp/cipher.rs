@@ -120,13 +120,29 @@ pub(crate) struct Cfb {
 
 impl Cfb {
     pub(crate) fn new(cipher: Cipher, key: &[u8], resync: bool) -> Result<Self, Error> {
+        Self::new_with_iv(cipher, key, &[], resync)
+    }
+
+    /// The same context with an explicit initialisation vector, as used by the
+    /// S2K-protected secret-key packets.
+    pub(crate) fn new_with_iv(
+        cipher: Cipher,
+        key: &[u8],
+        iv: &[u8],
+        resync: bool,
+    ) -> Result<Self, Error> {
         let cipher = cipher.load(key)?;
         let block_size = cipher.block_size();
+        if !iv.is_empty() && iv.len() != block_size {
+            return Err(Error::CorruptData);
+        }
+        let mut fr = vec![0; block_size];
+        fr[..iv.len()].copy_from_slice(iv);
         Ok(Self {
             cipher,
             block_size,
             resync,
-            fr: vec![0; block_size],
+            fr,
             fre: vec![0; block_size],
             encbuf: vec![0; block_size],
             pos: 0,

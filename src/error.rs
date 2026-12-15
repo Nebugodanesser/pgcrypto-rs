@@ -147,6 +147,18 @@ pub(crate) fn pgp(err: crate::pgp::Error) -> ! {
         Error::BadS2kMode => "Bad S2K mode",
         Error::Argument => "Illegal argument to function",
         Error::KeyTooBig => "Key was too big",
+        Error::NotV4Key => "Only V4 key packets are supported",
+        Error::UnknownPubAlgo => "Unknown public-key encryption algorithm",
+        Error::MultipleKeys => "Several keys given - pgcrypto does not handle keyring",
+        Error::NoUsableKey => "No encryption key found",
+        Error::MultipleSubkeys => "Several subkeys not supported",
+        Error::UnexpectedPacket => "Unexpected packet in key data",
+        Error::WrongKey => "Wrong key",
+        Error::ExpectPublicKey => "Refusing to encrypt with secret key",
+        Error::ExpectSecretKey => "Cannot decrypt with public key",
+        Error::CorruptKey => "Corrupt key packet",
+        Error::NeedSecretPassword => "Need password for secret key",
+        Error::PgpKeyTooBig => "Session key too big",
     };
     ereport!(
         ERROR,

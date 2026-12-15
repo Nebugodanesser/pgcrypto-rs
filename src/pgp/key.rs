@@ -1,0 +1,527 @@
+//! OpenPGP key packets: parsing and key IDs.
+//!
+//! This is a port of the parts of contrib's `pgp-pubkey.c` and `pgp-info.c`
+//! that do not need public-key cryptography: locating the encryption subkey in
+//! a key block, parsing the RSA/ElGamal/DSA public parameters, and computing
+//! the V4 key ID (the low 64 bits of the SHA-1 fingerprint).
+//!
+//! The ECDH/ECDSA/EdDSA key material is parsed too, so that modern keys can be
+//! used as a superset of contrib, which only understands RSA, ElGamal and DSA.
+
+use sha1::{Digest, Sha1};
+
+use super::Error;
+use super::cipher::{Cfb, Cipher};
+use super::packet::{Packet, parse_packets};
+use super::s2k::{self, Hash, Mode};
+
+pub(crate) const TAG_PUBENCRYPTED_SESSKEY: u8 = 1;
+pub(crate) const TAG_SIGNATURE: u8 = 2;
+pub(crate) const TAG_SYMENCRYPTED_SESSKEY: u8 = 3;
+pub(crate) const TAG_SECRET_KEY: u8 = 5;
+pub(crate) const TAG_PUBLIC_KEY: u8 = 6;
+pub(crate) const TAG_SECRET_SUBKEY: u8 = 7;
+pub(crate) const TAG_SYMENCRYPTED_DATA: u8 = 9;
+pub(crate) const TAG_MARKER: u8 = 10;
+pub(crate) const TAG_TRUST: u8 = 12;
+pub(crate) const TAG_USER_ID: u8 = 13;
+pub(crate) const TAG_PUBLIC_SUBKEY: u8 = 14;
+pub(crate) const TAG_USER_ATTR: u8 = 17;
+pub(crate) const TAG_SYMENCRYPTED_DATA_MDC: u8 = 18;
+pub(crate) const TAG_PRIV_61: u8 = 61;
+
+pub(crate) const ALG_RSA_ENCRYPT_SIGN: u8 = 1;
+pub(crate) const ALG_RSA_ENCRYPT: u8 = 2;
+pub(crate) const ALG_RSA_SIGN: u8 = 3;
+pub(crate) const ALG_ELGAMAL_ENCRYPT: u8 = 16;
+pub(crate) const ALG_DSA: u8 = 17;
+pub(crate) const ALG_ECDH: u8 = 18;
+pub(crate) const ALG_ECDSA: u8 = 19;
+pub(crate) const ALG_EDDSA: u8 = 22;
+
+/// Public parameters of an encryption-capable key.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Material {
+    Rsa {
+        n: Vec<u8>,
+        e: Vec<u8>,
+    },
+    Elgamal {
+        p: Vec<u8>,
+        g: Vec<u8>,
+        y: Vec<u8>,
+    },
+    Ecdh {
+        oid: Vec<u8>,
+        point: Vec<u8>,
+        kdf_hash: u8,
+        kdf_cipher: u8,
+    },
+    /// Signing-only material; parsed so that key IDs work, never used to
+    /// encrypt.
+    Dsa {
+        p: Vec<u8>,
+        q: Vec<u8>,
+        g: Vec<u8>,
+        y: Vec<u8>,
+    },
+    Ecdsa {
+        oid: Vec<u8>,
+        point: Vec<u8>,
+    },
+    Eddsa {
+        oid: Vec<u8>,
+        point: Vec<u8>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PublicKey {
+    pub(crate) algorithm: u8,
+    pub(crate) key_id: [u8; 8],
+    pub(crate) can_encrypt: bool,
+    pub(crate) material: Material,
+}
+
+/// The value `pgp_key_id()` reports.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum KeyId {
+    /// A concrete key ID; all zeroes means "any key" and is rendered ANYKEY.
+    Key([u8; 8]),
+    /// The data is encrypted to a symmetric key (SKESK packet).
+    Symmetric,
+}
+
+impl KeyId {
+    /// `print_key()` and the ANYKEY/SYMKEY constants from `pgp-info.c`.
+    pub(crate) fn as_text(self) -> String {
+        match self {
+            Self::Key(bytes) if bytes == [0; 8] => "ANYKEY".to_owned(),
+            Self::Key(bytes) => bytes.iter().map(|b| format!("{b:02X}")).collect(),
+            Self::Symmetric => "SYMKEY".to_owned(),
+        }
+    }
+}
+
+struct Reader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn byte(&mut self) -> Result<u8, Error> {
+        let byte = *self.data.get(self.pos).ok_or(Error::CorruptData)?;
+        self.pos += 1;
+        Ok(byte)
+    }
+
+    fn bytes(&mut self, len: usize) -> Result<&'a [u8], Error> {
+        let end = self.pos.checked_add(len).ok_or(Error::CorruptData)?;
+        let slice = self.data.get(self.pos..end).ok_or(Error::CorruptData)?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    /// `pgp_mpi_read()`: a 2-byte bit count followed by that many bits.
+    fn mpi(&mut self) -> Result<Vec<u8>, Error> {
+        let bits = u16::from_be_bytes(self.bytes(2)?.try_into().expect("2 bytes")) as usize;
+        Ok(self.bytes(bits.div_ceil(8))?.to_vec())
+    }
+
+    fn oid(&mut self) -> Result<Vec<u8>, Error> {
+        let len = self.byte()? as usize;
+        Ok(self.bytes(len)?.to_vec())
+    }
+
+    fn rest(&self) -> &'a [u8] {
+        &self.data[self.pos..]
+    }
+}
+
+/// Parse the public part of a V4 key or subkey packet body.
+///
+/// The secret part, if any, is ignored: the caller only needs the public
+/// parameters and the key ID.
+pub(crate) fn parse_public(body: &[u8]) -> Result<PublicKey, Error> {
+    let mut reader = Reader::new(body);
+
+    if reader.byte()? != 4 {
+        return Err(Error::NotV4Key);
+    }
+    // Creation time; only its bytes matter for the fingerprint.
+    reader.bytes(4)?;
+    let algorithm = reader.byte()?;
+
+    let (material, can_encrypt) = match algorithm {
+        ALG_RSA_ENCRYPT_SIGN | ALG_RSA_ENCRYPT | ALG_RSA_SIGN => {
+            let n = reader.mpi()?;
+            let e = reader.mpi()?;
+            (Material::Rsa { n, e }, algorithm != ALG_RSA_SIGN)
+        }
+        ALG_ELGAMAL_ENCRYPT => {
+            let p = reader.mpi()?;
+            let g = reader.mpi()?;
+            let y = reader.mpi()?;
+            (Material::Elgamal { p, g, y }, true)
+        }
+        ALG_DSA => {
+            let p = reader.mpi()?;
+            let q = reader.mpi()?;
+            let g = reader.mpi()?;
+            let y = reader.mpi()?;
+            (Material::Dsa { p, q, g, y }, false)
+        }
+        ALG_ECDH => {
+            let oid = reader.oid()?;
+            let point = reader.mpi()?;
+            let kdf_len = reader.byte()? as usize;
+            if kdf_len != 3 {
+                return Err(Error::CorruptData);
+            }
+            let kdf = reader.bytes(3)?;
+            if kdf[0] != 1 {
+                return Err(Error::CorruptData);
+            }
+            (
+                Material::Ecdh {
+                    oid,
+                    point,
+                    kdf_hash: kdf[1],
+                    kdf_cipher: kdf[2],
+                },
+                true,
+            )
+        }
+        ALG_ECDSA => {
+            let oid = reader.oid()?;
+            let point = reader.mpi()?;
+            (Material::Ecdsa { oid, point }, false)
+        }
+        ALG_EDDSA => {
+            let oid = reader.oid()?;
+            let point = reader.mpi()?;
+            (Material::Eddsa { oid, point }, false)
+        }
+        _ => return Err(Error::UnknownPubAlgo),
+    };
+
+    Ok(PublicKey {
+        algorithm,
+        key_id: compute_key_id(body, reader.pos),
+        can_encrypt,
+        material,
+    })
+}
+
+/// `calc_key_id()`: V4 fingerprint prefix `0x99 || len16` over the public
+/// packet body, then the last eight bytes of SHA-1.
+fn compute_key_id(body: &[u8], public_len: usize) -> [u8; 8] {
+    let len = public_len as u16;
+    let mut digest = Sha1::new();
+    digest.update([0x99, (len >> 8) as u8, (len & 0xff) as u8]);
+    digest.update(&body[..public_len]);
+    let hash = digest.finalize();
+    let mut key_id = [0u8; 8];
+    key_id.copy_from_slice(&hash[12..20]);
+    key_id
+}
+
+fn read_pubenc_keyid(body: &[u8]) -> Result<[u8; 8], Error> {
+    body.strip_prefix(&[3])
+        .ok_or(Error::CorruptData)?
+        .get(..8)
+        .map(|bytes| bytes.try_into().expect("8 bytes"))
+        .ok_or(Error::CorruptData)
+}
+
+/// `pgp_get_keyid()`: locate a key ID in either a key block or an encrypted
+/// message.
+pub(crate) fn key_id(data: &[u8]) -> Result<KeyId, Error> {
+    let packets = parse_packets(data)?;
+    let mut got_main_key = false;
+    let mut got_pub_key = 0usize;
+    let mut got_pubenc_key = 0usize;
+    let mut got_symenc_key = 0usize;
+    let mut found = None;
+
+    for Packet { tag, body } in packets {
+        match tag {
+            TAG_SECRET_KEY | TAG_PUBLIC_KEY => {
+                if got_main_key {
+                    return Err(Error::MultipleKeys);
+                }
+                got_main_key = true;
+            }
+            TAG_SECRET_SUBKEY | TAG_PUBLIC_SUBKEY => {
+                let key = parse_public(&body)?;
+                if key.can_encrypt {
+                    got_pub_key += 1;
+                    found = Some(KeyId::Key(key.key_id));
+                }
+            }
+            TAG_PUBENCRYPTED_SESSKEY => {
+                got_pubenc_key += 1;
+                found = Some(KeyId::Key(read_pubenc_keyid(&body)?));
+            }
+            TAG_SYMENCRYPTED_SESSKEY => {
+                got_symenc_key += 1;
+            }
+            TAG_SYMENCRYPTED_DATA | TAG_SYMENCRYPTED_DATA_MDC => break,
+            TAG_SIGNATURE | TAG_MARKER | TAG_TRUST | TAG_USER_ID | TAG_USER_ATTR | TAG_PRIV_61 => {}
+            _ => return Err(Error::CorruptData),
+        }
+    }
+
+    if got_pub_key > 0 && got_pubenc_key > 0 {
+        return Err(Error::CorruptData);
+    }
+    if got_pub_key > 1 || got_pubenc_key > 1 {
+        return Err(Error::MultipleKeys);
+    }
+    if got_pubenc_key > 0 || got_pub_key > 0 {
+        return Ok(found.expect("a key was found"));
+    }
+    if got_symenc_key > 0 {
+        return Ok(KeyId::Symmetric);
+    }
+    Err(Error::NoUsableKey)
+}
+
+/// A subkey packet selected for public-key encryption or decryption.
+pub(crate) struct Subkey {
+    pub(crate) body: Vec<u8>,
+    pub(crate) key: PublicKey,
+}
+
+/// `internal_read_key()`: find the single encryption subkey.
+///
+/// `secret` selects the mode contrib uses for `pgp_pub_encrypt` (public
+/// subkeys only) or `pgp_pub_decrypt` (secret subkeys only). The main key is
+/// skipped, matching contrib: it is assumed to be for signing.
+pub(crate) fn encryption_subkey(data: &[u8], secret: bool) -> Result<Subkey, Error> {
+    let packets = parse_packets(data)?;
+    let mut got_main_key = false;
+    let mut found: Option<Subkey> = None;
+
+    for Packet { tag, body } in packets {
+        match tag {
+            TAG_SECRET_KEY | TAG_PUBLIC_KEY => {
+                if got_main_key {
+                    return Err(Error::MultipleKeys);
+                }
+                got_main_key = true;
+                continue;
+            }
+            TAG_PUBLIC_SUBKEY | TAG_SECRET_SUBKEY => {
+                let is_secret = tag == TAG_SECRET_SUBKEY;
+                if is_secret != secret {
+                    return Err(if secret {
+                        Error::ExpectSecretKey
+                    } else {
+                        Error::ExpectPublicKey
+                    });
+                }
+                let key = parse_public(&body)?;
+                if key.can_encrypt {
+                    if found.is_some() {
+                        return Err(Error::MultipleSubkeys);
+                    }
+                    found = Some(Subkey { body, key });
+                }
+            }
+            TAG_SIGNATURE | TAG_MARKER | TAG_TRUST | TAG_USER_ID | TAG_USER_ATTR | TAG_PRIV_61 => {}
+            _ => return Err(Error::UnexpectedPacket),
+        }
+    }
+
+    found.ok_or(Error::NoUsableKey)
+}
+
+/// An unlocked ElGamal secret key.
+pub(crate) struct ElgamalSecret {
+    pub(crate) p: Vec<u8>,
+    pub(crate) x: Vec<u8>,
+}
+
+/// `pgp_mpi_read()` keeping the packet's bit count, which the secret-key
+/// checksums cover verbatim.
+fn mpi_with_bits(reader: &mut Reader) -> Result<(u16, Vec<u8>), Error> {
+    let bits = u16::from_be_bytes(reader.bytes(2)?.try_into().expect("2 bytes"));
+    let bytes = reader.bytes(bits.div_ceil(8) as usize)?.to_vec();
+    Ok((bits, bytes))
+}
+
+/// `pgp_mpi_cksum()`: the two bit-count bytes and the value bytes, all
+/// summed modulo 2^16.
+fn mpi_checksum(bits: u16, value: &[u8]) -> u32 {
+    let mut sum = u32::from(bits >> 8) + u32::from(bits & 0xff);
+    for &byte in value {
+        sum += u32::from(byte);
+    }
+    sum & 0xffff
+}
+
+fn mpi_sha1(bits: u16, value: &[u8]) -> [u8; 20] {
+    let mut digest = Sha1::new();
+    digest.update(bits.to_be_bytes());
+    digest.update(value);
+    digest.finalize().into()
+}
+
+fn verify_secret(
+    hide_type: u8,
+    reader: &mut Reader<'_>,
+    bits: u16,
+    value: &[u8],
+) -> Result<(), Error> {
+    if hide_type == 254 {
+        if reader.bytes(20)? != &mpi_sha1(bits, value)[..] {
+            return Err(Error::CorruptKey);
+        }
+    } else {
+        let got = u16::from_be_bytes(reader.bytes(2)?.try_into().expect("2 bytes"));
+        if got != mpi_checksum(bits, value) as u16 {
+            return Err(Error::CorruptKey);
+        }
+    }
+    if !reader.rest().is_empty() {
+        return Err(Error::CorruptKey);
+    }
+    Ok(())
+}
+
+/// `process_secret_key()` for ElGamal: verify the 16-bit checksum or SHA-1
+/// digest and return the `p` and `x` MPIs. rPGP does not implement ElGamal,
+/// so the secret-key protection is unwrapped here.
+pub(crate) fn elgamal_secret(body: &[u8], password: Option<&[u8]>) -> Result<ElgamalSecret, Error> {
+    let mut reader = Reader::new(body);
+    if reader.byte()? != 4 {
+        return Err(Error::NotV4Key);
+    }
+    reader.bytes(4)?;
+    if reader.byte()? != ALG_ELGAMAL_ENCRYPT {
+        return Err(Error::CorruptKey);
+    }
+    let p = reader.mpi()?;
+    reader.mpi()?; // g
+    reader.mpi()?; // y
+
+    let hide_type = reader.byte()?;
+    match hide_type {
+        0 => {
+            let (bits, x) = mpi_with_bits(&mut reader)?;
+            verify_secret(hide_type, &mut reader, bits, &x)?;
+            Ok(ElgamalSecret { p, x })
+        }
+        254 | 255 => {
+            // contrib checks for the password before parsing the S2K header.
+            let Some(password) = password else {
+                return Err(Error::NeedSecretPassword);
+            };
+            let cipher = Cipher::from_code(reader.byte()?)?;
+            let mode = Mode::from_code(reader.byte()?)?;
+            let hash = Hash::from_code(reader.byte()?)?;
+            let mut salt = [0u8; 8];
+            if mode != Mode::Simple {
+                salt.copy_from_slice(reader.bytes(8)?);
+            }
+            let count = if mode == Mode::IteratedAndSalted {
+                reader.byte()?
+            } else {
+                0
+            };
+
+            let params = s2k::Params {
+                mode,
+                hash,
+                salt,
+                count,
+            };
+            let key = s2k::derive(&params, password, cipher.key_size());
+            let iv = reader.bytes(cipher.block_size())?.to_vec();
+            let mut cfb = Cfb::new_with_iv(cipher, &key, &iv, false)?;
+            let plain = cfb.decrypt(reader.rest());
+
+            let mut plain_reader = Reader::new(&plain);
+            let (bits, x) = mpi_with_bits(&mut plain_reader)?;
+            verify_secret(hide_type, &mut plain_reader, bits, &x)?;
+            Ok(ElgamalSecret { p, x })
+        }
+        _ => Err(Error::CorruptKey),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RSA_PUB: &[u8] = include_bytes!("../../tests/keys/rsa2048.pub.gpg");
+    const RSA_SEC: &[u8] = include_bytes!("../../tests/keys/rsa2048.sec.gpg");
+    const SIGN_ONLY: &[u8] = include_bytes!("../../tests/keys/signonly.pub.gpg");
+    const CV25519: &[u8] = include_bytes!("../../tests/keys/cv25519.pub.gpg");
+    const NISTP256: &[u8] = include_bytes!("../../tests/keys/ecdh-nistp256.pub.gpg");
+    const NISTP384: &[u8] = include_bytes!("../../tests/keys/ecdh-nistp384.pub.gpg");
+    const NISTP521: &[u8] = include_bytes!("../../tests/keys/ecdh-nistp521.pub.gpg");
+    const DSA_PUB: &[u8] = include_bytes!("../../tests/keys/dsa2048.pub.gpg");
+
+    fn id(data: &[u8]) -> String {
+        key_id(data).unwrap().as_text()
+    }
+
+    #[test]
+    fn rsa_key_block_reports_the_encryption_subkey() {
+        // The primary key is signing-only; the encryption subkey's ID comes
+        // from `gpg --list-keys`.
+        assert_eq!(id(RSA_PUB), "80D0F0E1A2F8AC9D");
+        // Secret key blocks produce the same ID from the public part.
+        assert_eq!(id(RSA_SEC), "80D0F0E1A2F8AC9D");
+    }
+
+    #[test]
+    fn dsa_key_block_reports_no_encryption_key() {
+        assert_eq!(key_id(DSA_PUB), Err(Error::NoUsableKey));
+    }
+
+    #[test]
+    fn rsa_sign_only_key_reports_no_encryption_key() {
+        assert_eq!(key_id(SIGN_ONLY), Err(Error::NoUsableKey));
+    }
+
+    #[test]
+    fn curve25519_keys_are_understood_as_a_superset() {
+        assert_eq!(id(CV25519), "E7F7E51628CCC51C");
+    }
+
+    #[test]
+    fn nist_ecdh_keys_are_understood_as_a_superset() {
+        assert_eq!(id(NISTP256), "31E16B9E5015D425");
+        assert_eq!(id(NISTP384), "51B8F8D376B8B784");
+        assert_eq!(id(NISTP521), "15C1EBDA8510CF26");
+    }
+
+    #[test]
+    fn symmetric_packets_report_symkey() {
+        // A bare SKESK packet: tag 3, version 4, AES-128.
+        assert_eq!(key_id(&[0xc3, 2, 4, 7]), Ok(KeyId::Symmetric));
+    }
+
+    #[test]
+    fn multiple_keys_are_rejected() {
+        let mut both = RSA_PUB.to_vec();
+        both.extend_from_slice(RSA_PUB);
+        assert_eq!(key_id(&both), Err(Error::MultipleKeys));
+    }
+
+    #[test]
+    fn garbage_is_corrupt_data() {
+        assert_eq!(key_id(b"\xde\xad\xbe\xef"), Err(Error::CorruptData));
+        assert_eq!(
+            key_id(b"\x99\x00\x01\x01\x04\x00\x00\x00\x00\x01"),
+            Err(Error::CorruptData)
+        );
+    }
+}

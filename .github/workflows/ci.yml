@@ -97,12 +97,15 @@ jobs:
 
       - name: Run contrib's pgcrypto regression suite
         run: |
-          if ! pg_isready -q; then
-            sudo pg_ctlcluster ${{ matrix.pg }} main start
-          fi
-          # Peer authentication maps the runner's OS user to a database role.
-          sudo -u postgres createuser --superuser "$USER" || true
-          ./scripts/regress.sh
+          # A throwaway cluster of the matrix version: the PGDG packages do
+          # not create one in this environment, and pg_regress needs a server.
+          pg_bin=/usr/lib/postgresql/${{ matrix.pg }}/bin
+          data="$RUNNER_TEMP/pgcrypto-regress-data"
+          "$pg_bin/initdb" -D "$data" -A trust -U postgres >/dev/null
+          "$pg_bin/pg_ctl" -D "$data" \
+            -o "-k $RUNNER_TEMP -p 55432 -c listen_addresses=''" \
+            -l "$RUNNER_TEMP/pgcrypto-regress.log" start
+          PGHOST="$RUNNER_TEMP" PGPORT=55432 PGUSER=postgres ./scripts/regress.sh
         env:
           PG_CONFIG: /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
           PGCRYPTO_CONTRIB_DIR: ${{ runner.temp }}/pgcrypto-regress-input

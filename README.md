@@ -98,6 +98,16 @@ implement it, including EME-PKCS1-v1_5 padding and contrib's
 `pgcrypto` exposes no signature functions, so there is nothing to be
 compatible with.
 
+Milestone M7 is complete — install and upgrade scripts:
+
+- `pgcrypto--1.3.sql` and `pgcrypto--1.4.sql` install the same catalogue at the
+  contrib versions, and `pgcrypto--1.3--1.4.sql` adds `fips_mode()`
+- `pgcrypto--1.4--2.0.sql` only records the version bump: 2.0 adds no SQL
+  functions, so a database created at 1.3 or 1.4 upgrades in place and keeps
+  its objects
+- the scripts are generated from the catalogue block in `src/lib.rs` by
+  `scripts/gen-legacy-sql.py`, and a test fails if they drift
+
 The quirks are reproduced here as well: a symmetric session-key packet before
 the public-key one is parsed with the empty passphrase (and therefore fails),
 one after it is skipped without consuming its body, the secret-key checksum
@@ -211,7 +221,9 @@ without contrib `pgcrypto`.
 cargo pgrx init --pg19 "$(command -v pg_config)"
 cargo pgrx test pg19
 # `test` leaves a test-only SQL script installed; reinstall cleanly afterwards.
-cargo pgrx install --pg-config "$(command -v pg_config)"
+# Unlike plain `cargo pgrx install`, this also installs the 1.3 and 1.4 base
+# scripts (pgrx only writes 2.0 and the upgrade scripts from sql/).
+scripts/install.sh --pg-config "$(command -v pg_config)"
 ```
 
 For another supported major version, replace `pg19` with `pg15` … `pg18` and
@@ -225,6 +237,33 @@ cargo pgrx test pg17
 CI runs the same suite for every major version from 15 to 19
 (`.github/workflows/ci.yml`); `pgcrypto` is built and tested against each
 server's headers rather than only the newest one.
+
+### Versions and upgrades
+
+The extension installs as version `2.0`, whose SQL catalogue is identical to
+contrib 1.4's (all 37 functions, same signatures and attributes). The legacy
+scripts let a database pin the old version and upgrade in place:
+
+```sh
+psql -c "CREATE EXTENSION pgcrypto VERSION '1.3'"   # like contrib before 1.4
+psql -c "ALTER EXTENSION pgcrypto UPDATE TO '2.0'"  # runs 1.3->1.4->2.0
+```
+
+`sql/pgcrypto--1.4--2.0.sql` only records the version change: the Rust
+implementation does not add SQL functions, so the new hashes, ciphers, curves
+and key formats are picked at run time. `sql/pgcrypto--1.3--1.4.sql` adds
+`fips_mode()` exactly like contrib's script.
+
+`scripts/gen-legacy-sql.py` derives the 1.3 and 1.4 install scripts from the
+same `contrib_catalog_parity` block that shapes the 2.0 catalogue, and the
+`sql_scripts_match_the_catalog_parity_block` test fails when a checked-in
+script and the Rust definitions drift apart. `scripts/test-upgrade.sh` creates
+a database at 1.3, upgrades it through 1.4 to 2.0, checks the second path from
+1.4, and compares both catalogues with a fresh 2.0 install:
+
+```sh
+PGHOST=/tmp/pglegacy/sock PGPORT=5498 PGUSER=user scripts/test-upgrade.sh
+```
 
 ### Differential testing against contrib
 

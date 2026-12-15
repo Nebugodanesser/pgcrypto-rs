@@ -184,6 +184,20 @@ where contrib supports the same feature.
 - [ ] RFC 9580 v6 keys (X25519, X448, Ed25519, Ed448): rPGP supports the
       primitives, but contrib has no v6 keys to be compatible with
 
+### SQL versions (M7) — done
+
+- [x] `sql/pgcrypto--1.3.sql` and `sql/pgcrypto--1.4.sql`: full catalogue with
+      the contrib signatures, generated from the `contrib_catalog_parity` block
+- [x] `sql/pgcrypto--1.3--1.4.sql` adds `fips_mode()` like contrib;
+      `sql/pgcrypto--1.4--2.0.sql` only records the version bump (2.0 adds no
+      SQL functions)
+- [x] `scripts/gen-legacy-sql.py` regenerates the legacy scripts and
+      `sql_scripts_match_the_catalog_parity_block` fails on drift
+- [x] `scripts/install.sh`: `cargo pgrx install` plus the 1.3/1.4 base scripts,
+      which pgrx does not copy
+- [x] `scripts/test-upgrade.sh`: chained 1.3 -> 1.4 -> 2.0, direct 1.4 -> 2.0,
+      catalogue identical to a fresh 2.0 install (37 functions)
+
 ### Differential harness and CI
 
 Design: install contrib `pgcrypto` a second time under an alias so both
@@ -233,7 +247,7 @@ implementations coexist on one server and one PG version:
 - [x] M4: `armor` / `dearmor` / `pgp_armor_headers`
 - [x] M5: symmetric PGP (SEIPD/MDC, S2K, compression, options)
 - [x] M6: public-key PGP — RSA, ElGamal, ECDH; key parsing and `pgp_key_id`
-- [ ] M7: SQL upgrade scripts (`pgcrypto--1.3`, `--1.4`, `--1.4--2.0`), docs
+- [x] M7: SQL install/upgrade scripts (`pgcrypto--1.3`, `--1.4`, `--1.4--2.0`), docs
 - [ ] PG20 support after pgrx adds it (expected 2027)
 
 ## Upstream / blockers

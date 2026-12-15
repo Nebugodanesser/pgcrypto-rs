@@ -622,6 +622,75 @@ VOLATILE PARALLEL SAFE;
 mod tests {
     use pgrx::prelude::*;
 
+    /// `scripts/gen-legacy-sql.py` derives the 1.3/1.4 install scripts from the
+    /// `contrib_catalog_parity` block; this fails if either side has drifted.
+    #[test]
+    fn sql_scripts_match_the_catalog_parity_block() {
+        fn statements(sql: &str) -> Vec<String> {
+            let mut out = Vec::new();
+            let mut current: Option<String> = None;
+            for line in sql.lines() {
+                if line.starts_with("CREATE ") {
+                    current = Some(String::new());
+                }
+                if let Some(buf) = current.as_mut() {
+                    buf.push_str(line);
+                    buf.push('\n');
+                    if line.trim_end().ends_with(';') {
+                        out.push(
+                            buf.split_whitespace()
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                                .replace("CREATE OR REPLACE FUNCTION", "CREATE FUNCTION"),
+                        );
+                        current = None;
+                    }
+                }
+            }
+            out
+        }
+
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        let lib_rs = std::fs::read_to_string(format!("{manifest}/src/lib.rs")).unwrap();
+        let marker = lib_rs
+            .find("name = \"contrib_catalog_parity\"")
+            .expect("contrib_catalog_parity block");
+        let start = lib_rs[..marker].rfind("r#\"").expect("raw string") + 3;
+        let end = marker + lib_rs[marker..].find("\"#,").expect("\"#,");
+        let block = statements(&lib_rs[start..end]);
+
+        let script = |name: &str| {
+            statements(&std::fs::read_to_string(format!("{manifest}/sql/{name}")).unwrap())
+        };
+        let v13 = script("pgcrypto--1.3.sql");
+        let v14 = script("pgcrypto--1.4.sql");
+
+        assert_eq!(v14, block, "sql/pgcrypto--1.4.sql is stale");
+        assert_eq!(
+            v13,
+            block
+                .iter()
+                .filter(|stmt| !stmt.starts_with("CREATE FUNCTION fips_mode()"))
+                .cloned()
+                .collect::<Vec<_>>(),
+            "sql/pgcrypto--1.3.sql is stale"
+        );
+        assert!(
+            block
+                .iter()
+                .any(|stmt| stmt.starts_with("CREATE FUNCTION fips_mode()")),
+            "the 1.3--1.4 upgrade script needs fips_mode()"
+        );
+        assert!(
+            script("pgcrypto--1.3--1.4.sql").len() == 1,
+            "sql/pgcrypto--1.3--1.4.sql should only add fips_mode()"
+        );
+        assert!(
+            script("pgcrypto--1.4--2.0.sql").is_empty(),
+            "sql/pgcrypto--1.4--2.0.sql should not create anything"
+        );
+    }
+
     fn query_text(sql: &str) -> String {
         Spi::get_one::<String>(sql)
             .expect("SPI query failed")

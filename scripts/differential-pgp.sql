@@ -9,6 +9,12 @@
 --
 -- Expects `pgcrypto` (Rust) in `public` and `pgcrypto_contrib` in `ref`.
 
+-- Both libraries define pgcrypto.builtin_crypto_enabled in _PG_init(), so
+-- load the contrib alias first: the Rust library then keeps contrib's
+-- definition instead of failing with "attempt to redefine parameter".
+LOAD 'pgcrypto_contrib';
+LOAD 'pgcrypto';
+
 CREATE OR REPLACE FUNCTION pg_temp.blob(n int) RETURNS bytea
 LANGUAGE sql IMMUTABLE AS $$
     SELECT decode(

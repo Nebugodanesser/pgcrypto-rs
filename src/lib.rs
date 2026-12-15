@@ -2,10 +2,18 @@ use pgrx::prelude::*;
 
 ::pgrx::pg_module_magic!(name, version);
 
+/// `_PG_init()`: contrib defines `pgcrypto.builtin_crypto_enabled` when the
+/// library is loaded, before any SQL function can consult it.
+#[pg_guard]
+pub extern "C-unwind" fn _PG_init() {
+    guc::init();
+}
+
 mod armor;
 mod crypt;
 mod digest;
 mod error;
+mod guc;
 mod mac;
 mod name;
 mod pgp;
@@ -620,6 +628,7 @@ VOLATILE PARALLEL SAFE;
 #[cfg(any(test, feature = "pg_test"))]
 #[pg_schema]
 mod tests {
+    use crate::pgp;
     use pgrx::prelude::*;
 
     /// `scripts/gen-legacy-sql.py` derives the 1.3/1.4 install scripts from the
@@ -689,6 +698,73 @@ mod tests {
             script("pgcrypto--1.4--2.0.sql").is_empty(),
             "sql/pgcrypto--1.4--2.0.sql should not create anything"
         );
+    }
+
+    /// The `debug=1` NOTICEs contrib's decrypt path emits, captured through
+    /// the module's notice sink. Ciphertexts are dearmored from contrib's
+    /// `sql/pgp-decrypt.sql`; the first two use the wrong passphrase, the last
+    /// is a real BZip2 message.
+    #[test]
+    fn pgp_debug_notices_match_contrib() {
+        fn decode(hex: &str) -> Vec<u8> {
+            (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex"))
+                .collect()
+        }
+
+        fn decrypt(hex: &str, password: &[u8], text: bool) -> (pgp::Error, Vec<String>) {
+            let mut notices = Vec::new();
+            let mut notice = |message: &str| notices.push(message.to_string());
+            let err = pgp::sym_decrypt(&decode(hex), password, Some(b"debug=1"), text, &mut notice)
+                .expect_err("decryption must fail");
+            (err, notices)
+        }
+
+        let (err, notices) = decrypt(
+            "c30d04070302c5ff0f4eb401989765d23701eb2da3a04ec648b291bfbb6b6cdb05e5\
+             9f28bb934848b520df5965547fd2d01db09786efcd98d556cc71a8b48fccd2c0788b\
+             29264e46",
+            b"wrong-key",
+            true,
+        );
+        assert_eq!(err, pgp::Error::CorruptData);
+        assert_eq!(
+            notices,
+            [
+                "dbg: prefix_init: corrupt prefix",
+                "dbg: parse_literal_data: data type=b",
+                "dbg: mdcbuf_finish: bad MDC pkt hdr",
+            ]
+        );
+
+        let (err, notices) = decrypt(
+            "c30d04070302f6b2bf74c905e5996dd23701973010d66418daa61b2986f0f21dc467\
+             9264d0ad88898f7647cd934615b304817ff1c9970cfb4f197b1deb9a18259a772a1c\
+             f4a9fca7",
+            b"wrong-key",
+            true,
+        );
+        assert_eq!(err, pgp::Error::CorruptData);
+        assert_eq!(
+            notices,
+            [
+                "dbg: prefix_init: corrupt prefix",
+                "dbg: parse_compressed_data: bzip2 unsupported",
+                "dbg: mdcbuf_finish: bad MDC pkt hdr",
+            ]
+        );
+
+        let (err, notices) = decrypt(
+            "8c0d0407030246116b00a35c2d5260d263012c91b5702012364ff1ff776dd7327ed9\
+             ea3b8c77e3820dcdeb0a41dd721e402c24589c25046e69cdb3b982eef1b8f40df936\
+             cf27b690dac2f1ddb00786d61bd22def57d44ed741b0fbec94c9de11502000c36251\
+             2084adb511cc7c3a43b99269bd8a",
+            b"key",
+            true,
+        );
+        assert_eq!(err, pgp::Error::UnsupportedCompression);
+        assert_eq!(notices, ["dbg: parse_compressed_data: bzip2 unsupported"]);
     }
 
     fn query_text(sql: &str) -> String {
@@ -1138,6 +1214,36 @@ mod tests {
     #[should_panic(expected = "invalid salt")]
     fn crypt_rejects_bcrypt_salt_with_21_characters() {
         let _ = query_text("SELECT crypt('password', '$2a$06$CCCCCCCCCCCCCCCCCCCCC')");
+    }
+
+    #[pg_test]
+    fn builtin_crypto_is_on_by_default() {
+        assert_eq!(query_text("SHOW pgcrypto.builtin_crypto_enabled"), "on");
+    }
+
+    #[pg_test]
+    fn builtin_crypto_accepts_off_and_fips() {
+        Spi::run("SET pgcrypto.builtin_crypto_enabled = off").unwrap();
+        Spi::run("SET pgcrypto.builtin_crypto_enabled = fips").unwrap();
+        // Without OpenSSL there is no FIPS mode to honour, so `fips` acts
+        // like `on`.
+        assert!(!query_text("SELECT crypt('password', 'CC')").is_empty());
+        Spi::run("RESET pgcrypto.builtin_crypto_enabled").unwrap();
+        assert_eq!(query_text("SHOW pgcrypto.builtin_crypto_enabled"), "on");
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "use of built-in crypto functions is disabled")]
+    fn crypt_rejects_disabled_builtin_crypto() {
+        Spi::run("SET pgcrypto.builtin_crypto_enabled = off").unwrap();
+        let _ = query_text("SELECT crypt('password', 'CC')");
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "use of built-in crypto functions is disabled")]
+    fn gen_salt_rejects_disabled_builtin_crypto() {
+        Spi::run("SET pgcrypto.builtin_crypto_enabled = off").unwrap();
+        let _ = query_text("SELECT gen_salt('des')");
     }
 
     #[pg_test]

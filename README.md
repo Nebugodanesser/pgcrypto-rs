@@ -108,6 +108,27 @@ Milestone M7 is complete — install and upgrade scripts:
 - the scripts are generated from the catalogue block in `src/lib.rs` by
   `scripts/gen-legacy-sql.py`, and a test fails if they drift
 
+Contrib's own regression suite passes in full: all 25 tests in
+`contrib/pgcrypto/sql` on PostgreSQL 19, run by `scripts/regress.sh` and in CI.
+That covers the parts of the C implementation that only the test suite
+exercises:
+
+- the `pgcrypto.builtin_crypto_enabled` GUC (`on`/`off`/`fips`, context
+  `SUSET`, `pgcrypto.` prefix reserved). `crypt()` and `gen_salt()` refuse to
+  run while it is `off`, before any salt is parsed, with contrib's
+  `use of built-in crypto functions is disabled` error. `fips` behaves like
+  `on`, because no OpenSSL FIPS mode can apply to this implementation;
+- the `debug=1` `NOTICE`s on the decrypt path: `prefix_init: corrupt prefix`,
+  `parse_literal_data: data type=…`, `parse_compressed_data: bzip2 unsupported`
+  and `mdcbuf_finish: bad MDC pkt hdr`. They appear in contrib's order: the
+  inner packets are parsed before the trailing MDC header is checked, and a
+  corrupt prefix is reported only after the whole message has been processed;
+- contrib's error for a crafted RSA session key: `Session key too big` rather
+  than `Wrong key`, which is why RSA is decrypted locally instead of through
+  rPGP's PKESK parser (rPGP rejects the wrong key length before contrib's own
+  length check).
+
+
 The quirks are reproduced here as well: a symmetric session-key packet before
 the public-key one is parsed with the empty passphrase (and therefore fails),
 one after it is skipped without consuming its body, the secret-key checksum
@@ -146,7 +167,8 @@ The following names are rejected on purpose: `md4`, `whirlpool`, `mdc2`,
 `whirlpool` without the legacy provider either, so contrib cannot use them
 there; the remaining ones are not part of contrib's working set.
 
-The OpenPGP stack and elliptic-curve keys are the next milestones.
+The OpenPGP stack (symmetric and public-key, including the ECDH curves) is
+implemented on top of these primitives; see the milestone list above.
 
 ### Compatibility with contrib
 
@@ -178,7 +200,13 @@ running on the same server (installed under an alias, see
   Unicode text mode, payloads from 0 bytes to 100 KiB, cross-encrypted in both
   directions, plus identical SQLSTATE and message for wrong keys, truncated,
   doubled or padded packets, Twofish, unknown digests, bad S2K modes, bzip2,
-  empty passphrases and unknown options (434 checks).
+  empty passphrases and unknown options (434 checks);
+- identical public-key PGP data for RSA and ElGamal (plus Curve25519 and NIST
+  P-256/384/521 as a superset), cleartext and password-protected keys, and the
+  same `Wrong key`, `Corrupt key packet`, `Session key too big` and option
+  errors (166 cross-checks and 28 error checks);
+- contrib's own regression suite: 25/25 tests, including the
+  `pgcrypto.builtin_crypto_enabled` GUC and the `debug=1` NOTICEs.
 
 Blowfish, DES and CAST5 are still compiled into contrib on stock OpenSSL 3,
 but the provider refuses to initialise them without the legacy provider. This
@@ -200,6 +228,8 @@ differential script.
   versions `1.3` and `1.4`.
 - Function catalog attributes (volatility, strictness, parallel safety) follow
   contrib unless a difference is documented.
+- `pgcrypto.builtin_crypto_enabled` (`on`/`off`/`fips`, `SUSET`) is present
+  with contrib's semantics; without OpenSSL, `fips` is equivalent to `on`.
 - The implementation does not link OpenSSL. `fips_mode()` therefore always
   returns `false`; this is intentional and documented.
 
@@ -287,7 +317,31 @@ PGHOST=/tmp/pglegacy/sock PGPORT=5498 PGUSER=user scripts/differential-pgp.sh
 
 The PGP scripts need a server that loads OpenSSL's legacy provider, because
 contrib cannot initialise Blowfish, DES or CAST5 without it; the Rust
-implementation does not have that limitation.
+implementation does not have that limitation. The scripts also `LOAD` the
+contrib alias before the Rust library: both define
+`pgcrypto.builtin_crypto_enabled` in `_PG_init()`, and loading contrib first
+lets the Rust library keep contrib's definition instead of raising
+`attempt to redefine parameter`.
+
+### Contrib's regression suite
+
+`scripts/regress.sh` runs contrib's SQL tests against the installed extension.
+The inputs are not part of the binary packages, so point it at a PostgreSQL
+source tree of the same major version:
+
+```sh
+version=$(pg_config --version | awk '{print $2}')
+mkdir -p /tmp/pgcrypto-regress-input
+curl -fsSL "https://ftp.postgresql.org/pub/source/v${version}/postgresql-${version}.tar.bz2" \
+  | tar -xj -C /tmp/pgcrypto-regress-input --strip-components=2 \
+      "postgresql-${version}/contrib/pgcrypto"
+scripts/install.sh
+scripts/regress.sh /tmp/pgcrypto-regress-input
+```
+
+The script drops and recreates the `pgcrypto_regress` database, so point
+`PGHOST`, `PGPORT` and `PGUSER` at a scratch server; `PG_CONFIG` selects the
+major version. CI runs the same suite on PostgreSQL 15–19.
 
 ## Testing policy
 

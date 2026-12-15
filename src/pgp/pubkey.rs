@@ -171,6 +171,17 @@ fn decrypt_session_key(
         return Ok((cipher, key));
     }
 
+    // RSA is decrypted here too: contrib allows any session key up to 32
+    // bytes, while rPGP insists that its length matches the cipher and would
+    // reject a crafted message contrib reports as `Session key too big`.
+    if matches!(algorithm, key::ALG_RSA_ENCRYPT_SIGN | key::ALG_RSA_ENCRYPT) {
+        let secret = key::rsa_secret(&subkey.body, password)?;
+        let (cipher_code, key) = elgamal::decrypt_rsa_pkesk(&secret.n, &secret.d, body)?;
+        let cipher = Cipher::from_code(cipher_code)?;
+        return Ok((cipher, key));
+    }
+
+    // ECDH (algorithm 18) goes through rPGP.
     let header = PacketHeader::new_fixed(Tag::PublicKeyEncryptedSessionKey, body.len() as u32);
     let pkesk = PublicKeyEncryptedSessionKey::try_from_reader(header, body)
         .map_err(|_| Error::CorruptData)?;
@@ -266,6 +277,8 @@ pub(crate) fn decrypt(
                     &packet.body,
                     text_mode,
                     options.convert_crlf,
+                    expect.debug,
+                    notice,
                 )?);
             }
             _ => return Err(Error::CorruptData),

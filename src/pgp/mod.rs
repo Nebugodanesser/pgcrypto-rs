@@ -415,6 +415,14 @@ impl Expect {
     }
 }
 
+/// `px_debug()`: contrib routes it through `show_debug()`, which prefixes the
+/// message with `dbg: ` and is installed only when `debug=1` is given.
+fn debug(enabled: bool, notice: &mut dyn FnMut(&str), message: &str) {
+    if enabled {
+        notice(&format!("dbg: {message}"));
+    }
+}
+
 /// Text-mode CRLF conversion applied before encryption (`crlf_process()`).
 fn crlf_encode(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
@@ -722,7 +730,13 @@ struct Literal {
     unexpected_binary: bool,
 }
 
-fn parse_literal(body: &[u8], text_mode: bool, convert_crlf: bool) -> Result<Literal, Error> {
+fn parse_literal(
+    body: &[u8],
+    text_mode: bool,
+    convert_crlf: bool,
+    debug_enabled: bool,
+    notice: &mut dyn FnMut(&str),
+) -> Result<Literal, Error> {
     let mut cursor = Cursor::new(body);
     let kind = cursor.byte()?;
     let name_len = usize::from(cursor.byte()?);
@@ -731,6 +745,13 @@ fn parse_literal(body: &[u8], text_mode: bool, convert_crlf: bool) -> Result<Lit
     let payload = cursor.rest();
 
     let unexpected_binary = text_mode && kind != b't' && kind != b'u';
+    if unexpected_binary {
+        debug(
+            debug_enabled,
+            notice,
+            &format!("parse_literal_data: data type={}", kind as char),
+        );
+    }
     let data = if text_mode && convert_crlf {
         crlf_decode(payload)
     } else {
@@ -757,6 +778,8 @@ fn process_inner(
     text_mode: bool,
     convert_crlf: bool,
     allow_compression: bool,
+    debug_enabled: bool,
+    notice: &mut dyn FnMut(&str),
 ) -> Result<Inner, Error> {
     let packets = packet::parse_inner_packets(body)?;
     let mut result = Inner::default();
@@ -766,7 +789,8 @@ fn process_inner(
         match packet.tag {
             TAG_LITERAL => {
                 got_data = true;
-                let literal = parse_literal(&packet.body, text_mode, convert_crlf)?;
+                let literal =
+                    parse_literal(&packet.body, text_mode, convert_crlf, debug_enabled, notice)?;
                 result.data.extend_from_slice(&literal.data);
                 result.unicode = literal.unicode;
                 result.unexpected_binary |= literal.unexpected_binary;
@@ -781,19 +805,38 @@ fn process_inner(
                 result.compressed_algo = Some(algo.code());
                 match algo {
                     Compression::None => {
-                        let inner = process_inner(cursor.rest(), text_mode, convert_crlf, false)?;
+                        let inner = process_inner(
+                            cursor.rest(),
+                            text_mode,
+                            convert_crlf,
+                            false,
+                            debug_enabled,
+                            notice,
+                        )?;
                         result.data.extend_from_slice(&inner.data);
                         result.unicode = inner.unicode;
                         result.unexpected_binary |= inner.unexpected_binary;
                     }
                     Compression::Zip | Compression::Zlib => {
                         let decompressed = compress::decompress(algo, cursor.rest())?;
-                        let inner = process_inner(&decompressed, text_mode, convert_crlf, false)?;
+                        let inner = process_inner(
+                            &decompressed,
+                            text_mode,
+                            convert_crlf,
+                            false,
+                            debug_enabled,
+                            notice,
+                        )?;
                         result.data.extend_from_slice(&inner.data);
                         result.unicode = inner.unicode;
                         result.unexpected_binary |= inner.unexpected_binary;
                     }
                     Compression::Bzip2 => {
+                        debug(
+                            debug_enabled,
+                            notice,
+                            "parse_compressed_data: bzip2 unsupported",
+                        );
                         result.unsupported_compression = true;
                     }
                 }
@@ -817,6 +860,8 @@ fn decrypt_data(
     body: &[u8],
     text_mode: bool,
     convert_crlf: bool,
+    debug_enabled: bool,
+    notice: &mut dyn FnMut(&str),
 ) -> Result<Inner, Error> {
     let block_size = session.cipher.block_size();
     let (plain, need_mdc) = if tag == TAG_SEIPD {
@@ -832,40 +877,59 @@ fn decrypt_data(
     };
 
     if plain.len() < block_size + 2 {
+        debug(debug_enabled, notice, "prefix_init: short read");
         return Err(Error::CorruptData);
     }
+    let mut corrupt_prefix = false;
     if plain[block_size - 2..block_size] != plain[block_size..block_size + 2] {
-        return Err(Error::CorruptData);
+        debug(debug_enabled, notice, "prefix_init: corrupt prefix");
+        corrupt_prefix = true;
     }
 
     let inner_end = if need_mdc {
         if plain.len() < block_size + 2 + 22 {
             return Err(Error::CorruptData);
         }
-        let end = plain.len() - 22;
-        if plain[end] != 0xd3 || plain[end + 1] != 0x14 {
-            return Err(Error::CorruptData);
-        }
-        let expected = &plain[end + 2..];
-        let actual = hash_bytes(Hash::Sha1, &[&plain[..end + 2]]);
-        if actual != expected {
-            return Err(Error::CorruptData);
-        }
-        end
+        plain.len() - 22
     } else {
         plain.len()
     };
 
-    process_inner(
+    // contrib parses the inner packets before looking at the trailing MDC
+    // packet, so a parse failure there wins over a bad MDC header.
+    let inner = process_inner(
         &plain[block_size + 2..inner_end],
         text_mode,
         convert_crlf,
         true,
-    )
+        debug_enabled,
+        notice,
+    )?;
+
+    if need_mdc {
+        if plain[inner_end] != 0xd3 || plain[inner_end + 1] != 0x14 {
+            debug(debug_enabled, notice, "mdcbuf_finish: bad MDC pkt hdr");
+            return Err(Error::CorruptData);
+        }
+        let expected = &plain[inner_end + 2..];
+        let actual = hash_bytes(Hash::Sha1, &[&plain[..inner_end + 2]]);
+        if actual != expected {
+            debug(debug_enabled, notice, "mdcbuf_finish: MDC does not match");
+            return Err(Error::CorruptData);
+        }
+    }
+
+    // `prefix_init()`'s quick check is reported only after the rest of the
+    // message has been processed, to blunt timing attacks.
+    if corrupt_prefix {
+        return Err(Error::CorruptData);
+    }
+    Ok(inner)
 }
 
 /// The result of `pgp_sym_decrypt*()`: the plaintext and whether the literal
 /// packet identified itself as UTF-8 text.
+#[derive(Debug)]
 pub(crate) struct Decrypted {
     pub(crate) data: Vec<u8>,
     pub(crate) unicode: bool,
@@ -915,6 +979,8 @@ pub(crate) fn sym_decrypt(
                     &packet.body,
                     text_mode,
                     options.convert_crlf,
+                    expect.debug,
+                    notice,
                 )?);
             }
             _ => return Err(Error::CorruptData),

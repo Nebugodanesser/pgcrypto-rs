@@ -347,6 +347,28 @@ pub(crate) struct ElgamalSecret {
     pub(crate) x: Vec<u8>,
 }
 
+/// An unlocked RSA secret key.
+pub(crate) struct RsaSecret {
+    pub(crate) n: Vec<u8>,
+    pub(crate) d: Vec<u8>,
+}
+
+/// The secret-key bytes after the hide-type byte: borrowed from the packet for
+/// clear keys, decrypted into a fresh buffer for S2K-protected keys.
+enum SecretPlain<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Vec<u8>),
+}
+
+impl AsRef<[u8]> for SecretPlain<'_> {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Owned(bytes) => bytes,
+        }
+    }
+}
+
 /// `pgp_mpi_read()` keeping the packet's bit count, which the secret-key
 /// checksums cover verbatim.
 fn mpi_with_bits(reader: &mut Reader) -> Result<(u16, Vec<u8>), Error> {
@@ -365,58 +387,37 @@ fn mpi_checksum(bits: u16, value: &[u8]) -> u32 {
     sum & 0xffff
 }
 
-fn mpi_sha1(bits: u16, value: &[u8]) -> [u8; 20] {
-    let mut digest = Sha1::new();
-    digest.update(bits.to_be_bytes());
-    digest.update(value);
-    digest.finalize().into()
-}
-
-fn verify_secret(
+/// A V4 secret key packet with its protection removed.
+struct UnwrappedSecret<'a> {
+    algorithm: u8,
     hide_type: u8,
-    reader: &mut Reader<'_>,
-    bits: u16,
-    value: &[u8],
-) -> Result<(), Error> {
-    if hide_type == 254 {
-        if reader.bytes(20)? != &mpi_sha1(bits, value)[..] {
-            return Err(Error::CorruptKey);
-        }
-    } else {
-        let got = u16::from_be_bytes(reader.bytes(2)?.try_into().expect("2 bytes"));
-        if got != mpi_checksum(bits, value) as u16 {
-            return Err(Error::CorruptKey);
-        }
-    }
-    if !reader.rest().is_empty() {
-        return Err(Error::CorruptKey);
-    }
-    Ok(())
+    public: Vec<Vec<u8>>,
+    secret: SecretPlain<'a>,
 }
 
-/// `process_secret_key()` for ElGamal: verify the 16-bit checksum or SHA-1
-/// digest and return the `p` and `x` MPIs. rPGP does not implement ElGamal,
-/// so the secret-key protection is unwrapped here.
-pub(crate) fn elgamal_secret(body: &[u8], password: Option<&[u8]>) -> Result<ElgamalSecret, Error> {
+/// Skip the public part of a V4 secret key packet, then unwrap its protection.
+fn unwrap_secret<'a>(
+    body: &'a [u8],
+    password: Option<&[u8]>,
+) -> Result<UnwrappedSecret<'a>, Error> {
     let mut reader = Reader::new(body);
     if reader.byte()? != 4 {
         return Err(Error::NotV4Key);
     }
     reader.bytes(4)?;
-    if reader.byte()? != ALG_ELGAMAL_ENCRYPT {
-        return Err(Error::CorruptKey);
-    }
-    let p = reader.mpi()?;
-    reader.mpi()?; // g
-    reader.mpi()?; // y
+    let algorithm = reader.byte()?;
+    let public_mpis = match algorithm {
+        ALG_RSA_ENCRYPT_SIGN | ALG_RSA_ENCRYPT | ALG_RSA_SIGN => 2,
+        ALG_ELGAMAL_ENCRYPT => 3,
+        _ => return Err(Error::CorruptKey),
+    };
+    let public = (0..public_mpis)
+        .map(|_| reader.mpi())
+        .collect::<Result<Vec<_>, _>>()?;
 
     let hide_type = reader.byte()?;
-    match hide_type {
-        0 => {
-            let (bits, x) = mpi_with_bits(&mut reader)?;
-            verify_secret(hide_type, &mut reader, bits, &x)?;
-            Ok(ElgamalSecret { p, x })
-        }
+    let secret = match hide_type {
+        0 => SecretPlain::Borrowed(reader.rest()),
         254 | 255 => {
             // contrib checks for the password before parsing the S2K header.
             let Some(password) = password else {
@@ -444,15 +445,94 @@ pub(crate) fn elgamal_secret(body: &[u8], password: Option<&[u8]>) -> Result<Elg
             let key = s2k::derive(&params, password, cipher.key_size());
             let iv = reader.bytes(cipher.block_size())?.to_vec();
             let mut cfb = Cfb::new_with_iv(cipher, &key, &iv, false)?;
-            let plain = cfb.decrypt(reader.rest());
-
-            let mut plain_reader = Reader::new(&plain);
-            let (bits, x) = mpi_with_bits(&mut plain_reader)?;
-            verify_secret(hide_type, &mut plain_reader, bits, &x)?;
-            Ok(ElgamalSecret { p, x })
+            SecretPlain::Owned(cfb.decrypt(reader.rest()))
         }
-        _ => Err(Error::CorruptKey),
+        _ => return Err(Error::CorruptKey),
+    };
+    Ok(UnwrappedSecret {
+        algorithm,
+        hide_type,
+        public,
+        secret,
+    })
+}
+
+fn read_secret_mpis(reader: &mut Reader<'_>, count: usize) -> Result<Vec<(u16, Vec<u8>)>, Error> {
+    (0..count).map(|_| mpi_with_bits(reader)).collect()
+}
+
+/// `check_key_cksum()` / `check_key_sha1()`: the digest or 16-bit checksum
+/// covers every secret MPI's bit count and value, in packet order.
+fn verify_secret(
+    hide_type: u8,
+    reader: &mut Reader<'_>,
+    mpis: &[(u16, Vec<u8>)],
+) -> Result<(), Error> {
+    if hide_type == 254 {
+        let mut digest = Sha1::new();
+        for (bits, value) in mpis {
+            digest.update(bits.to_be_bytes());
+            digest.update(value);
+        }
+        let expected: [u8; 20] = digest.finalize().into();
+        if reader.bytes(20)? != expected {
+            return Err(Error::CorruptKey);
+        }
+    } else {
+        let sum: u32 = mpis
+            .iter()
+            .map(|&(bits, ref value)| mpi_checksum(bits, value))
+            .sum();
+        let got = u16::from_be_bytes(reader.bytes(2)?.try_into().expect("2 bytes"));
+        if got != (sum & 0xffff) as u16 {
+            return Err(Error::CorruptKey);
+        }
     }
+    if !reader.rest().is_empty() {
+        return Err(Error::CorruptKey);
+    }
+    Ok(())
+}
+
+/// `process_secret_key()` for ElGamal: verify the checksum or SHA-1 digest and
+/// return the `p` and `x` MPIs. rPGP does not implement ElGamal, so the
+/// secret-key protection is unwrapped here.
+pub(crate) fn elgamal_secret(body: &[u8], password: Option<&[u8]>) -> Result<ElgamalSecret, Error> {
+    let unwrapped = unwrap_secret(body, password)?;
+    if unwrapped.algorithm != ALG_ELGAMAL_ENCRYPT {
+        return Err(Error::CorruptKey);
+    }
+    let mut reader = Reader::new(unwrapped.secret.as_ref());
+    let mpis = read_secret_mpis(&mut reader, 1)?;
+    verify_secret(unwrapped.hide_type, &mut reader, &mpis)?;
+    Ok(ElgamalSecret {
+        p: unwrapped.public[0].clone(),
+        x: mpis[0].1.clone(),
+    })
+}
+
+/// `process_secret_key()` for RSA: return the modulus and private exponent.
+///
+/// contrib performs the raw modular exponentiation and checks the session key
+/// itself, while rPGP rejects any session key whose length does not match the
+/// symmetric cipher. A crafted message with a valid checksum and a too-long
+/// key must still fail with contrib's `Session key too big`, so RSA is
+/// unwrapped and decrypted here rather than through rPGP's PKESK parser.
+pub(crate) fn rsa_secret(body: &[u8], password: Option<&[u8]>) -> Result<RsaSecret, Error> {
+    let unwrapped = unwrap_secret(body, password)?;
+    if !matches!(
+        unwrapped.algorithm,
+        ALG_RSA_ENCRYPT_SIGN | ALG_RSA_ENCRYPT | ALG_RSA_SIGN
+    ) {
+        return Err(Error::CorruptKey);
+    }
+    let mut reader = Reader::new(unwrapped.secret.as_ref());
+    let mpis = read_secret_mpis(&mut reader, 4)?;
+    verify_secret(unwrapped.hide_type, &mut reader, &mpis)?;
+    Ok(RsaSecret {
+        n: unwrapped.public[0].clone(),
+        d: mpis[0].1.clone(),
+    })
 }
 
 #[cfg(test)]

@@ -10,6 +10,12 @@
 -- Expects `pgcrypto` (Rust) in `public`, `pgcrypto_contrib` in `ref`, and the
 -- key material passed in as psql variables by `differential-pgp-pubkey.sh`.
 
+-- Both libraries define pgcrypto.builtin_crypto_enabled in _PG_init(), so
+-- load the contrib alias first: the Rust library then keeps contrib's
+-- definition instead of failing with "attempt to redefine parameter".
+LOAD 'pgcrypto_contrib';
+LOAD 'pgcrypto';
+
 CREATE TEMP TABLE keys(name text PRIMARY KEY, pub bytea, sec bytea, psw text);
 INSERT INTO keys VALUES
     ('rsa',          decode(:'rsa_pub', 'hex'),          decode(:'rsa_sec', 'hex'),          ''),

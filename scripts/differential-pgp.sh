@@ -37,6 +37,11 @@ fi
 "${psql[@]}" -d postgres -c "CREATE DATABASE \"$db\"" >/dev/null
 
 "${psql[@]}" -d "$db" -q <<'SQL'
+-- Both libraries define pgcrypto.builtin_crypto_enabled in _PG_init(), so
+-- load the contrib alias first: the Rust library then keeps contrib's
+-- definition instead of failing with "attempt to redefine parameter".
+LOAD 'pgcrypto_contrib';
+LOAD 'pgcrypto';
 CREATE SCHEMA ref;
 CREATE EXTENSION pgcrypto_contrib SCHEMA ref VERSION '1.4';
 CREATE EXTENSION pgcrypto;

@@ -77,3 +77,32 @@ jobs:
 
       - name: Run the pg_test suite
         run: cargo pgrx test pg${{ matrix.pg }}
+
+      # The regression inputs live in the PostgreSQL source tree, which the
+      # binary packages do not ship.
+      - name: Fetch contrib's pgcrypto regression inputs
+        run: |
+          version=$(pg_config --version | awk '{print $2}')
+          mkdir -p "$RUNNER_TEMP/pgcrypto-regress-input"
+          curl -fsSL \
+            "https://ftp.postgresql.org/pub/source/v${version}/postgresql-${version}.tar.bz2" \
+            | tar -xj -C "$RUNNER_TEMP/pgcrypto-regress-input" \
+                --strip-components=2 \
+                "postgresql-${version}/contrib/pgcrypto"
+
+      - name: Install the extension for the regression suite
+        run: ./scripts/install.sh
+        env:
+          PG_CONFIG: /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
+
+      - name: Run contrib's pgcrypto regression suite
+        run: |
+          if ! pg_isready -q; then
+            sudo pg_ctlcluster ${{ matrix.pg }} main start
+          fi
+          # Peer authentication maps the runner's OS user to a database role.
+          sudo -u postgres createuser --superuser "$USER" || true
+          ./scripts/regress.sh
+        env:
+          PG_CONFIG: /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
+          PGCRYPTO_CONTRIB_DIR: ${{ runner.temp }}/pgcrypto-regress-input

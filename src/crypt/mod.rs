@@ -11,6 +11,7 @@ mod shacrypt;
 mod util;
 
 use crate::error;
+use crate::guc;
 use crate::random;
 
 const XDES_DEFAULT_ROUNDS: i32 = 725;
@@ -25,6 +26,7 @@ const SHACRYPT_SALT_LEN: usize = 16;
 /// `crypt(text, text)`. Dispatch order and prefix matching follow
 /// `px_crypt()` in `px-crypt.c`.
 pub(crate) fn crypt(password: &str, salt: &str) -> String {
+    guc::check_builtin_crypto();
     let bytes = salt.as_bytes();
     if bytes.starts_with(b"$2a$") || bytes.starts_with(b"$2x$") {
         bcrypt::bcrypt_crypt(password.as_bytes(), salt)
@@ -85,6 +87,7 @@ fn des_extended(password: &[u8], salt: &str) -> String {
 /// `gen_salt(text [, integer])`. `rounds == 0` selects the per-algorithm
 /// default, exactly like `px_gen_salt()`.
 pub(crate) fn gen_salt(kind: &str, rounds: i32) -> String {
+    guc::check_builtin_crypto();
     // The C implementation copies the type name through a 128-byte buffer.
     let kind = util::truncate_prefix(kind, 128);
 

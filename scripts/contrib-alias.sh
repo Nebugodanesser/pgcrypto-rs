@@ -13,6 +13,11 @@
 # After `install`, run once per test database:
 #   CREATE SCHEMA pgcrypto_contrib;
 #   CREATE EXTENSION pgcrypto_contrib SCHEMA pgcrypto_contrib VERSION '1.4';
+#
+# Load the alias library before the Rust one in any session that uses both
+# (`LOAD 'pgcrypto_contrib'; LOAD 'pgcrypto';`): each `_PG_init()` defines
+# `pgcrypto.builtin_crypto_enabled`, and loading contrib first lets the Rust
+# library keep its definition instead of failing to redefine the parameter.
 set -euo pipefail
 
 action=${1:-}

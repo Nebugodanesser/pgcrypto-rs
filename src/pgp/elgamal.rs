@@ -138,6 +138,33 @@ fn unpad_pkcs1(data: &[u8]) -> Result<&[u8], Error> {
     Ok(&data[index + 1..])
 }
 
+/// contrib's post-unpadding checks, shared by RSA and ElGamal: the checksum
+/// covers the session key but not the algorithm byte, and the PKESK must end
+/// right after the MPIs.
+fn finish_pkesk(plain: &[u8], cursor: &Cursor<'_>) -> Result<(u8, Vec<u8>), Error> {
+    if plain.len() < 3 {
+        return Err(Error::WrongKey);
+    }
+    let checksum: u32 = plain[1..plain.len() - 2]
+        .iter()
+        .map(|&b| u32::from(b))
+        .sum();
+    let got = u16::from_be_bytes([plain[plain.len() - 2], plain[plain.len() - 1]]);
+    if checksum as u16 != got {
+        return Err(Error::WrongKey);
+    }
+
+    let key_len = plain.len() - 3;
+    if key_len > 32 {
+        return Err(Error::PgpKeyTooBig);
+    }
+    // contrib checks the packet ends here, after the padding and checksum.
+    if !cursor.rest().is_empty() {
+        return Err(Error::CorruptData);
+    }
+    Ok((plain[0], plain[1..1 + key_len].to_vec()))
+}
+
 /// Decrypt a PKESK body (`[3][key id][16][MPI c1][MPI c2]`) with the ElGamal
 /// secret exponent `x`, returning the symmetric algorithm and session key.
 pub(super) fn decrypt_pkesk(p: &[u8], x: &[u8], body: &[u8]) -> Result<(u8, Vec<u8>), Error> {
@@ -161,28 +188,31 @@ pub(super) fn decrypt_pkesk(p: &[u8], x: &[u8], body: &[u8]) -> Result<(u8, Vec<
     let message = (c2 * shared.modpow(&(&p_int - 2u8), &p_int)) % &p_int;
     let bytes = message.to_bytes_be();
     let plain = unpad_pkcs1(&bytes)?;
+    finish_pkesk(plain, &cursor)
+}
 
-    if plain.len() < 3 {
-        return Err(Error::WrongKey);
-    }
-    let checksum: u32 = plain[1..plain.len() - 2]
-        .iter()
-        .map(|&b| u32::from(b))
-        .sum();
-    let got = u16::from_be_bytes([plain[plain.len() - 2], plain[plain.len() - 1]]);
-    if checksum as u16 != got {
-        return Err(Error::WrongKey);
-    }
-
-    let key_len = plain.len() - 3;
-    if key_len > 32 {
-        return Err(Error::PgpKeyTooBig);
-    }
-    // contrib checks the packet ends here, after the padding and checksum.
-    if !cursor.rest().is_empty() {
+/// Decrypt an RSA PKESK body with contrib's raw modular exponentiation and
+/// EME-PKCS1-v1_5 handling. The ciphertext MPI is decrypted as `c^d mod n`;
+/// its big-endian value loses leading zero bytes exactly like `bn_to_mpi()`.
+pub(super) fn decrypt_rsa_pkesk(n: &[u8], d: &[u8], body: &[u8]) -> Result<(u8, Vec<u8>), Error> {
+    let mut cursor = Cursor::new(body);
+    if cursor.byte()? != 3 {
         return Err(Error::CorruptData);
     }
-    Ok((plain[0], plain[1..1 + key_len].to_vec()))
+    cursor.bytes(8)?;
+    if !matches!(
+        cursor.byte()?,
+        super::key::ALG_RSA_ENCRYPT_SIGN | super::key::ALG_RSA_ENCRYPT
+    ) {
+        return Err(Error::CorruptData);
+    }
+    let c = read_mpi(&mut cursor)?;
+
+    let modulus = BigUint::from_bytes_be(n);
+    let message = c.modpow(&BigUint::from_bytes_be(d), &modulus);
+    let bytes = message.to_bytes_be();
+    let plain = unpad_pkcs1(&bytes)?;
+    finish_pkesk(plain, &cursor)
 }
 
 #[cfg(test)]

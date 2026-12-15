@@ -53,7 +53,7 @@ hex() {
 LOAD 'pgcrypto_contrib';
 LOAD 'pgcrypto';
 CREATE SCHEMA ref;
-CREATE EXTENSION pgcrypto_contrib SCHEMA ref VERSION '1.4';
+CREATE EXTENSION pgcrypto_contrib SCHEMA ref;
 CREATE EXTENSION pgcrypto;
 SQL
 

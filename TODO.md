@@ -36,7 +36,8 @@ Legend: `[x]` done, `[~]` in progress, `[ ]` pending, `[!]` blocked upstream.
 - [x] CI: GitHub Actions build + test matrix PG 15–19 (`.github/workflows/ci.yml`)
       — fmt, clippy `-D warnings`, `cargo pgrx test` per major; first remote run
       pending for 15/16/18
-- [ ] Packaging: verify installed library is `pgcrypto.so`; optional `.deb`
+- [x] Packaging: library is installed as `pgcrypto.so`; `.deb` and `.rpm`
+      built by `scripts/package.sh` (`cargo pgrx package`, metadata in `Cargo.toml`)
 - [x] Document `dpkg-divert` coexistence story in README
 
 ## M1 — core API (complete)
@@ -218,11 +219,14 @@ Design: install contrib `pgcrypto` a second time under an alias so both
 implementations coexist on one server and one PG version:
 
 - copy `pgcrypto.so` → `pgcrypto_contrib.so`
-- copy `pgcrypto.control` → `pgcrypto_contrib.control` with
-  `module_pathname = '$libdir/pgcrypto_contrib'`
-- copy `pgcrypto--1.3.sql` + `pgcrypto--1.3--1.4.sql` to `pgcrypto_contrib--*.sql`
-- `CREATE EXTENSION pgcrypto_contrib SCHEMA pgcrypto_contrib VERSION '1.4'`
-- compare `public.digest(...)` with `pgcrypto_contrib.digest(...)` byte-for-byte
+- copy contrib's `pgcrypto.control` → `pgcrypto_contrib.control` with
+  `module_pathname = '$libdir/pgcrypto_contrib'`; its `default_version` is
+  preserved (`1.3` on PostgreSQL 15–17, `1.4` on 18–19)
+- copy every contrib `pgcrypto--*.sql` script to `pgcrypto_contrib--*.sql`
+  (from the installed files, or from an extracted distro package via
+  `PGCRYPTO_CONTRIB_ROOT` once the Rust extension has overwritten them)
+- `CREATE EXTENSION pgcrypto_contrib SCHEMA ref` (no hard-coded version)
+- compare `public.digest(...)` with `ref.digest(...)` byte-for-byte
 
 - [x] `scripts/contrib-alias.sh` prepares/removes the `pgcrypto_contrib` alias
 - [x] `scripts/differential.sh` byte-for-byte comparison against contrib
@@ -230,6 +234,9 @@ implementations coexist on one server and one PG version:
       SQLSTATE/message parity for malformed packets and invalid options
 - [x] `scripts/differential-pgp-pubkey.sh` two-way public-key comparison for
       RSA/ElGamal, catalogue parity and curve round-trips
+- [x] Reference version follows contrib's control file; PostgreSQL 15–17
+      (contrib 1.3) lacks `fips_mode()`, sha-crypt and raw CFB, so the harness
+      skips those comparisons while the Rust extension keeps them as a superset
 - [x] Deterministic corpus: 0…1 MiB binary data, Unicode text, HMAC key sizes 0…1000
 - [x] `gen_random_bytes`: length checks (not byte equality)
 - [x] Catalog diff (`pg_proc` volatility/strict/parallel/cost/arg names/return type)
@@ -241,12 +248,16 @@ implementations coexist on one server and one PG version:
 - [ ] CI runs the differential harness itself against distro contrib builds
       (the cipher part needs the OpenSSL legacy provider for BF/DES/CAST5)
 
-## Docs and 0.1.0 release
+## Docs and 1.0.0 release
 
 - [x] README: install, compatibility levels, M1 verification summary, security notes
-- [x] `SECURITY.md`, `CONTRIBUTING.md`
-- [ ] Benchmarks vs contrib (digest/HMAC throughput)
-- [ ] Tag `0.1.0`, publish crate metadata, optional `.deb`
+- [x] `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`
+- [x] Benchmarks vs contrib (`scripts/benchmark.sh`, `BENCHMARKS.md`)
+- [x] Distribution packages for PostgreSQL 17 and 19: `.deb` and `.rpm`
+      built with `scripts/package.sh`; `.deb` installed and verified on the
+      local PG17/PG19 clusters, `.rpm` contents verified with an rpm root
+- [x] Release `1.0.0` (Cargo/package version; extension SQL version remains
+      `2.0`), repository URL and package metadata
 
 ## Cross-version verification
 
@@ -254,7 +265,10 @@ implementations coexist on one server and one PG version:
 - [x] CI workflow for PG 15, 16, 17, 18, 19
 - [x] Clippy clean with `-D warnings`
 - [x] First green CI run on GitHub for all five majors
-- [ ] Differential run against contrib on PG 17
+- [x] Differential run against contrib on PG 17: `differential.sh`
+      (20,592 cipher cases + all other checks), `differential-pgp.sh`
+      (434 cross-checks) and `differential-pgp-pubkey.sh` (166 cross-checks +
+      28 error checks) all pass
 
 ## Next milestones
 

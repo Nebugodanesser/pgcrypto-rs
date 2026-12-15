@@ -51,6 +51,11 @@ a superuser, read the server memory or the WAL can read keys and plaintext.
   enabled. Prefer parameterised queries and review your logging configuration.
 - **Signing is out of scope.** contrib `pgcrypto` has no signature functions and
   neither does this extension; it is an encryption and hashing extension.
+- **Legacy public-key operations are not constant-time.** RSA and ElGamal
+  PKESK decryption use `num-bigint` modular exponentiation (`BigUint::modpow`),
+  which makes no constant-time guarantee; contrib's raw `BN_mod_exp` calls
+  have the same caveat. ElGamal is an old OpenPGP algorithm (key algorithm 16)
+  kept for contrib compatibility — prefer RSA or ECDH for new keys.
 - **Randomness** comes from PostgreSQL's `pg_strong_random()`, the same source
   contrib uses.
 

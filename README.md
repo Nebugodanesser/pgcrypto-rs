@@ -11,6 +11,10 @@ including modern hash names and elliptic curves.
 
 ## Status
 
+Current release: **1.0.0**, extension SQL version **2.0** (same SQL catalogue
+as contrib 1.4, plus the newer algorithms and curves selected at run time). See
+[CHANGELOG.md](CHANGELOG.md) for the release summary.
+
 Milestone M1 is complete:
 
 - `digest(text, text)` and `digest(bytea, text)`
@@ -93,10 +97,16 @@ Milestone M6 is complete — public-key OpenPGP:
   the output and the messages match contrib byte for byte
 
 ElGamal is implemented locally on top of `num-bigint` because rPGP does not
-implement it, including EME-PKCS1-v1_5 padding and contrib's
-`decide_k_bits()` rule. Signing and verification are out of scope: contrib's
-`pgcrypto` exposes no signature functions, so there is nothing to be
-compatible with.
+implement it: V4 ElGamal encryption keys (algorithm 16), the secret-key
+protection unwrapping, EME-PKCS1-v1_5 padding and contrib's `decide_k_bits()`
+rule are all in `src/pgp/elgamal.rs` and `src/pgp/key.rs`. Encryption computes
+`c1 = g^k mod p` and `c2 = m·y^k mod p`; decryption recovers
+`m = c2·(c1^x)^(p-2) mod p`, rejects a zero shared value, verifies the session
+key checksum and length (`Session key too big` above 32 bytes), and requires
+the PKESK to end after the second MPI. The secret key's checksum/SHA-1
+protection is verified locally with the same failures as contrib. Signing and
+verification are out of scope: contrib's `pgcrypto` exposes no signature
+functions, so there is nothing to be compatible with.
 
 Milestone M7 is complete — install and upgrade scripts:
 
@@ -208,6 +218,13 @@ running on the same server (installed under an alias, see
 - contrib's own regression suite: 25/25 tests, including the
   `pgcrypto.builtin_crypto_enabled` GUC and the `debug=1` NOTICEs.
 
+The same differential scripts pass on PostgreSQL 17 against contrib 1.3.
+Contrib 1.3 predates the PostgreSQL 18 pgcrypto additions
+(`sha256crypt`/`sha512crypt`, raw CFB, `fips_mode()` and the GUC); the Rust
+extension provides all of them on every supported PostgreSQL major, and the
+harness skips sha-crypt/CFB comparisons and the absent `fips_mode()` catalog
+entry when the local contrib does not implement them.
+
 Blowfish, DES and CAST5 are still compiled into contrib on stock OpenSSL 3,
 but the provider refuses to initialise them without the legacy provider. This
 implementation always supports them, so it is a strict superset there as well;
@@ -236,7 +253,30 @@ differential script.
 Because the extension occupies the same files as contrib `pgcrypto`, the two
 cannot be installed side by side. On Debian/Ubuntu, use `dpkg-divert` for
 `pgcrypto.so`, `pgcrypto.control` and the SQL scripts, or build PostgreSQL
-without contrib `pgcrypto`.
+without contrib `pgcrypto`. The distribution packages take over those file
+names for the selected PostgreSQL major; see
+[Distribution packages](#distribution-packages) below.
+
+### Known limitations and upstream blockers
+
+- **Brainpool PGP ECDH curves** (P256r1, P384r1, P512r1): rPGP reports them as
+  unsupported, so keys using them are rejected rather than accepted and then
+  failing at use time. This does not affect contrib parity, because contrib
+  only knows RSA and ElGamal; the Rust extension's ECDH superset covers
+  Curve25519Legacy and NIST P-256/384/521. Unblocked when rPGP gains
+  brainpool support.
+- **`bp512` crate** (`elliptic-curves#1914`): no pure-Rust brainpool-512
+  provider is used by the stack; tracked together with the rPGP blocker and
+  not needed for M1.
+- **RFC 9580 v6 keys** (X25519, X448, Ed25519, Ed448): deliberately out of
+  scope for 1.0, because contrib has no v6 compatibility surface and the
+  SQL-visible functions do not sign. The primitives exist in rPGP if v6
+  becomes a compatibility requirement.
+- **FIPS mode**: impossible by design without OpenSSL. `fips_mode()` returns
+  `false` and the `fips` GUC setting behaves like `on`; this is documented
+  behaviour rather than a bug.
+- **PostgreSQL 20**: will be supported when pgrx adds that major version;
+  CI currently covers 15–19.
 
 ## Requirements
 
@@ -253,6 +293,7 @@ cargo pgrx test pg19
 # `test` leaves a test-only SQL script installed; reinstall cleanly afterwards.
 # Unlike plain `cargo pgrx install`, this also installs the 1.3 and 1.4 base
 # scripts (pgrx only writes 2.0 and the upgrade scripts from sql/).
+# Add `--release` before `--pg-config` for an optimised build (benchmarks).
 scripts/install.sh --pg-config "$(command -v pg_config)"
 ```
 
@@ -267,6 +308,40 @@ cargo pgrx test pg17
 CI runs the same suite for every major version from 15 to 19
 (`.github/workflows/ci.yml`); `pgcrypto` is built and tested against each
 server's headers rather than only the newest one.
+
+### Distribution packages
+
+`scripts/package.sh` builds both a `.deb` and an `.rpm` for the PostgreSQL
+major selected by `pg_config`, using `cargo pgrx package`'s built-in packaging
+and a release build with fat LTO:
+
+```sh
+scripts/package.sh --pg-config /usr/lib/postgresql/19/bin/pg_config
+# dist/postgresql-19-pgcrypto_1.0.0_amd64.deb
+# dist/pgcrypto_19-1.0.0-1.x86_64.rpm
+```
+
+The metadata lives in `[package.metadata.deb]` and `[package.metadata.rpm]`
+in `Cargo.toml`:
+
+- Debian/Ubuntu layout: `postgresql-<major>-pgcrypto`, depending on
+  `postgresql-<major>`, installing `/usr/lib/postgresql/<major>/lib/pgcrypto.so`
+  and the extension SQL scripts under `/usr/share/postgresql/<major>/extension/`
+  (including the base 1.3 and 1.4 scripts, which pgrx does not copy by itself).
+  `Replaces: postgresql-<major>` lets the package take over the contrib
+  `pgcrypto` files from the server package; other contrib extensions are not
+  touched.
+- RPM/PGDG layout: `pgcrypto_<major>-1.0.0-1`, depending on
+  `postgresql<major>-server`, installing under `/usr/pgsql-<major>/lib` and
+  `/usr/pgsql-<major>/share/extension`. If `postgresql<major>-contrib` is
+  installed it owns the same `pgcrypto` files; remove it or install with
+  `rpm --replacefiles` when switching that one extension.
+
+The extension SQL version stays `2.0` in both packages; `1.0.0` is the project
+release / package version. Packages are unsigned and are built for the host's
+architecture and libc, so for a distribution release run `scripts/package.sh`
+on the target distribution (or a matching container). The RPM layout follows
+the PGDG `/usr/pgsql-<major>` convention.
 
 ### Versions and upgrades
 
@@ -299,10 +374,23 @@ PGHOST=/tmp/pglegacy/sock PGPORT=5498 PGUSER=user scripts/test-upgrade.sh
 
 ```sh
 scripts/contrib-alias.sh          # install contrib pgcrypto under an alias
-cargo pgrx install                # clean build without test functions
+scripts/install.sh                # clean build without test functions
 scripts/differential.sh           # compare output, catalog and errors
 scripts/differential-pgp.sh       # cross-encrypt symmetric PGP in both directions
 scripts/differential-pgp-pubkey.sh  # cross-encrypt public-key PGP (keys in tests/keys)
+```
+
+If the Rust extension already overwrote contrib's files (the usual case after
+`scripts/install.sh`), extract the distro package and point the alias script at
+it; the alias's default version follows the package (`1.3` on PostgreSQL
+15–17, `1.4` on 18–19):
+
+```sh
+mkdir -p /tmp/pgcrypto-contrib
+apt-get download "postgresql-${major?}"
+dpkg-deb -x postgresql-"${major}"_*.deb /tmp/pgcrypto-contrib
+PGCRYPTO_CONTRIB_ROOT=/tmp/pgcrypto-contrib \
+  scripts/contrib-alias.sh install "$(command -v pg_config)"
 ```
 
 This needs a superuser connection (`sudo -u postgres psql` by default) and
@@ -321,7 +409,21 @@ implementation does not have that limitation. The scripts also `LOAD` the
 contrib alias before the Rust library: both define
 `pgcrypto.builtin_crypto_enabled` in `_PG_init()`, and loading contrib first
 lets the Rust library keep contrib's definition instead of raising
-`attempt to redefine parameter`.
+`attempt to redefine parameter`. The differential suite is verified on both
+PostgreSQL 17 (against contrib 1.3) and PostgreSQL 19 (against contrib 1.4).
+
+### Benchmarks
+
+`scripts/benchmark.sh` measures digest and HMAC throughput of the Rust
+implementation against the contrib alias on the same server, using a 1 MiB
+payload for throughput and 32 bytes to include per-call overhead:
+
+```sh
+scripts/install.sh --release
+scripts/benchmark.sh
+```
+
+The measured results and methodology are in [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Contrib's regression suite
 
@@ -333,7 +435,7 @@ source tree of the same major version:
 version=$(pg_config --version | awk '{print $2}')
 mkdir -p /tmp/pgcrypto-regress-input
 curl -fsSL "https://ftp.postgresql.org/pub/source/v${version}/postgresql-${version}.tar.bz2" \
-  | tar -xj -C /tmp/pgcrypto-regress-input --strip-components=2 \
+  | tar -xj -C /tmp/pgcrypto-regress-input --strip-components=3 \
       "postgresql-${version}/contrib/pgcrypto"
 scripts/install.sh
 scripts/regress.sh /tmp/pgcrypto-regress-input

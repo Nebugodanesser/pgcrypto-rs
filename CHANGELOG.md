@@ -1,0 +1,64 @@
+# Changelog
+
+## [1.0.0] - 2026-12-15
+
+First public release. The PostgreSQL extension SQL version is `2.0`; the Cargo
+package version / project release is `1.0.0`.
+
+### Compatibility
+
+- Drop-in `pgcrypto` replacement for PostgreSQL 15–19, with the same extension
+  name, control file, shared library, SQL scripts and 37-function catalogue as
+  contrib 1.4 (identical signatures, volatility, strictness, parallel safety,
+  cost and unnamed arguments).
+- Install and upgrade scripts for extension versions `1.3`, `1.4` and `2.0`
+  (`1.3 -> 1.4 -> 2.0`, including the direct `1.4 -> 2.0` path).
+- Contrib's own regression suite passes in full (25/25 tests) on PostgreSQL
+  15–19 in CI through `scripts/regress.sh`.
+- `pgcrypto.builtin_crypto_enabled` GUC (`on`/`off`/`fips`, `SUSET`) and the
+  `debug=1` decrypt-path `NOTICE`s match contrib. Without OpenSSL, `fips`
+  behaves like `on` and `fips_mode()` returns `false`.
+- Error messages and SQLSTATEs match contrib, including `Session key too big`
+  for crafted RSA session keys, `Corrupt key packet`, `Wrong key`, `No
+  encryption key found` and the PGP option errors.
+
+### Cryptographic surface
+
+- Digests and HMAC: MD5, SHA-1, SHA-2 (224/256/384/512, 512/224, 512/256),
+  SHA-3 (224/256/384/512), SHAKE128/256, BLAKE2b-512, BLAKE2s-256, SM3,
+  RIPEMD-160 and MD5-SHA1, with OpenSSL alias lookup.
+- Password hashing: traditional DES, extended DES, md5-crypt, bcrypt (`$2a$`
+  and the `$2x$` sign-extension quirk), sha-256-crypt and sha-512-crypt.
+- Raw symmetric ciphers: AES-128/192/256, Blowfish, DES, 3DES and CAST5 in
+  CBC, ECB and CFB modes with PKCS or no padding.
+- PGP ASCII armor and symmetric OpenPGP: SEIPD with MDC and pre-MDC CFB, S2K
+  modes 0/1/3, ZIP/ZLIB compression, every cipher/digest combination and
+  contrib's options.
+- Public-key OpenPGP: RSA and ElGamal (ElGamal implemented locally on
+  `num-bigint` because rPGP does not implement it), cleartext and
+  S2K-protected secret keys, plus ECDH on Curve25519Legacy, NIST P-256,
+  P-384 and P-521 as a superset.
+- Pure Rust: no C or OpenSSL code is linked; dependencies are MIT/Apache-2.0.
+
+### Testing and tooling
+
+- `cargo pgrx test` suite (143 tests) on PostgreSQL 17 and 19; CI matrix for
+  PostgreSQL 15–19 runs formatting, clippy and the full suite.
+- Differential harness against contrib: digest/HMAC/crypt/ciphers/armor,
+  symmetric PGP and public-key PGP, including two-way cross-encryption and
+  error parity; verified on PostgreSQL 17 (contrib 1.3) and PostgreSQL 19
+  (contrib 1.4).
+- Benchmarks of digest/HMAC throughput against contrib (`scripts/benchmark.sh`,
+  results in [BENCHMARKS.md](BENCHMARKS.md)).
+- Distribution packages: `scripts/package.sh` builds `.deb` and `.rpm` via
+  `cargo pgrx package` for the selected PostgreSQL major version.
+
+### Known limitations
+
+- Brainpool P256r1/P384r1/P512r1 PGP ECDH curves remain unsupported while
+  rPGP reports them as unsupported (`elliptic-curves#1914` also tracks `bp512`).
+- RFC 9580 v6 keys, signing and verification are outside the 1.0 scope.
+- No OpenSSL means no FIPS mode; `fips_mode()` always returns `false`.
+- PostgreSQL 20 support waits for pgrx to support that major version.
+
+[1.0.0]: https://github.com/Nebugodanesser/pgcrypto-rs/releases/tag/v1.0.0

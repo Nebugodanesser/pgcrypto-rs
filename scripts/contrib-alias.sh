@@ -10,9 +10,22 @@
 #   scripts/contrib-alias.sh install [PG_CONFIG]
 #   scripts/contrib-alias.sh remove  [PG_CONFIG]
 #
+# The source files are read from the directories reported by pg_config.  If
+# the Rust extension has already replaced them, extract the distro package and
+# point PGCRYPTO_CONTRIB_ROOT at the extraction root:
+#
+#   mkdir -p /tmp/pgcrypto-contrib
+#   apt-get download postgresql-17
+#   dpkg-deb -x postgresql-17_*.deb /tmp/pgcrypto-contrib
+#   PGCRYPTO_CONTRIB_ROOT=/tmp/pgcrypto-contrib scripts/contrib-alias.sh install \
+#       /usr/lib/postgresql/17/bin/pg_config
+#
 # After `install`, run once per test database:
 #   CREATE SCHEMA pgcrypto_contrib;
-#   CREATE EXTENSION pgcrypto_contrib SCHEMA pgcrypto_contrib VERSION '1.4';
+#   CREATE EXTENSION pgcrypto_contrib SCHEMA pgcrypto_contrib;
+#
+# The alias's default version follows the source control file (1.3 on
+# PostgreSQL 15-17, 1.4 on 18-19).
 #
 # Load the alias library before the Rust one in any session that uses both
 # (`LOAD 'pgcrypto_contrib'; LOAD 'pgcrypto';`): each `_PG_init()` defines
@@ -33,6 +46,12 @@ pkglibdir=$("$pg_config" --pkglibdir)
 sharedir=$("$pg_config" --sharedir)
 extdir=$sharedir/extension
 
+# Optional prefix of an extracted distro package (without a trailing slash).
+source_root=${PGCRYPTO_CONTRIB_ROOT:-}
+source_root=${source_root%/}
+src_pkglibdir="$source_root$pkglibdir"
+src_extdir="$source_root$extdir"
+
 # Use sudo only when the target directories are not writable by the caller.
 if [[ -w $pkglibdir && -w $extdir ]]; then
     sudo=()
@@ -41,35 +60,55 @@ else
 fi
 
 if [[ $action == install ]]; then
-    for required in "$pkglibdir/pgcrypto.so" "$extdir/pgcrypto.control" \
-        "$extdir/pgcrypto--1.3.sql" "$extdir/pgcrypto--1.3--1.4.sql"; do
+    for required in "$src_pkglibdir/pgcrypto.so" "$src_extdir/pgcrypto.control" \
+        "$src_extdir/pgcrypto--1.3.sql"; do
         if [[ ! -e $required ]]; then
-            echo "missing $required; install the distro postgresql-contrib package first" >&2
+            echo "missing $required; install the distro postgresql package first" >&2
+            echo "or set PGCRYPTO_CONTRIB_ROOT to an extracted package" >&2
             exit 1
         fi
     done
 
-    "${sudo[@]}" install -m 0644 "$pkglibdir/pgcrypto.so" "$pkglibdir/$alias_name.so"
+    # The Rust extension installs its own 1.3 script with wrapper symbols.
+    # Refuse to build an alias from it: it would load the C library and fail
+    # with undefined wrapper symbols.
+    if ! grep -q "'pg_digest'" "$src_extdir/pgcrypto--1.3.sql"; then
+        echo "error: $src_extdir/pgcrypto--1.3.sql is not contrib's script" >&2
+        echo "       extract the distro package and set PGCRYPTO_CONTRIB_ROOT" >&2
+        exit 1
+    fi
+
+    default_version=$(sed -n \
+        "s/^default_version[[:space:]]*=[[:space:]]*'\([^']*\)'.*/\1/p" \
+        "$src_extdir/pgcrypto.control")
+    if [[ -z $default_version \
+        || ! -f $src_extdir/pgcrypto--$default_version.sql ]]; then
+        echo "error: cannot determine the source extension's default version" >&2
+        exit 1
+    fi
+
+    "${sudo[@]}" install -m 0644 "$src_pkglibdir/pgcrypto.so" \
+        "$pkglibdir/$alias_name.so"
 
     tmp=$(mktemp)
     sed -e "s|^module_pathname = .*|module_pathname = '\$libdir/$alias_name'|" \
-        -e "s|^default_version = .*|default_version = '1.4'|" \
         -e "s|^# pgcrypto extension|# contrib pgcrypto alias for differential tests|" \
-        "$extdir/pgcrypto.control" >"$tmp"
+        "$src_extdir/pgcrypto.control" >"$tmp"
     "${sudo[@]}" install -m 0644 "$tmp" "$extdir/$alias_name.control"
     rm -f "$tmp"
 
-    "${sudo[@]}" install -m 0644 "$extdir/pgcrypto--1.3.sql" "$extdir/$alias_name--1.3.sql"
-    "${sudo[@]}" install -m 0644 "$extdir/pgcrypto--1.3--1.4.sql" \
-        "$extdir/$alias_name--1.3--1.4.sql"
+    for script in "$src_extdir"/pgcrypto--*.sql; do
+        name=$(basename "$script")
+        "${sudo[@]}" install -m 0644 "$script" \
+            "$extdir/$alias_name${name#pgcrypto}"
+    done
 
-    echo "installed $alias_name; create it with:"
+    echo "installed $alias_name (version $default_version); create it with:"
     echo "  CREATE SCHEMA $alias_name;"
-    echo "  CREATE EXTENSION $alias_name SCHEMA $alias_name VERSION '1.4';"
+    echo "  CREATE EXTENSION $alias_name SCHEMA $alias_name;"
 else
     "${sudo[@]}" rm -f "$pkglibdir/$alias_name.so" \
         "$extdir/$alias_name.control" \
-        "$extdir/$alias_name--1.3.sql" \
-        "$extdir/$alias_name--1.3--1.4.sql"
+        "$extdir/$alias_name"--*.sql
     echo "removed $alias_name files (existing databases keep their catalog entries)"
 fi

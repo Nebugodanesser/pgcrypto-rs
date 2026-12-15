@@ -46,7 +46,7 @@ fi
 LOAD 'pgcrypto_contrib';
 LOAD 'pgcrypto';
 CREATE SCHEMA ref;
-CREATE EXTENSION pgcrypto_contrib SCHEMA ref VERSION '1.4';
+CREATE EXTENSION pgcrypto_contrib SCHEMA ref;
 CREATE EXTENSION pgcrypto;
 
 -- Deterministic corpus: 0..1024 bytes plus a few larger sizes.
@@ -116,6 +116,11 @@ WITH ours AS (
                       'crypt','gen_salt',
                       'encrypt','decrypt','encrypt_iv','decrypt_iv',
                       'armor','dearmor','pgp_armor_headers')
+      -- contrib 1.3 (PostgreSQL 15-17) predates fips_mode(); only compare
+      -- the function when the reference contrib provides it.
+      AND (proname <> 'fips_mode' OR EXISTS (
+          SELECT 1 FROM pg_proc fp
+          WHERE fp.pronamespace = 'ref'::regnamespace AND fp.proname = 'fips_mode'))
 ), contrib_catalog AS (
     SELECT proname,
            pg_get_function_identity_arguments(oid) AS args,
@@ -196,6 +201,13 @@ $$;
 
 -- crypt(): identical output for every (password, salt) pair, and identical
 -- SQLSTATE/message when a salt is rejected.
+-- sha256crypt/sha512crypt were added to contrib after PostgreSQL 17: on
+-- PostgreSQL 15-17 contrib treats `$5$`/`$6$` salts as traditional DES.  The
+-- Rust implementation provides them on every supported major as a superset,
+-- so skip those comparisons when the reference implementation lacks them.
+CREATE TEMP TABLE ref_features AS
+SELECT (SELECT ref.crypt('x', '$5$CCCCCCCCCCCCCCCC') LIKE '$5$%') AS sha_crypt;
+
 CREATE TEMP TABLE crypt_cases(password text, salt text);
 INSERT INTO crypt_cases VALUES
     ('', 'ab'),
@@ -288,7 +300,11 @@ DECLARE
     theirs_state text; theirs_msg text;
     bad integer := 0;
 BEGIN
-    FOR r IN SELECT * FROM crypt_cases LOOP
+    FOR r IN
+        SELECT * FROM crypt_cases
+        WHERE (SELECT sha_crypt FROM ref_features)
+           OR (salt NOT LIKE '$5$%' AND salt NOT LIKE '$6$%')
+    LOOP
         ours := NULL; theirs := NULL;
         ours_state := NULL; ours_msg := NULL;
         theirs_state := NULL; theirs_msg := NULL;
@@ -349,7 +365,11 @@ DECLARE
     bad integer := 0;
     err text;
 BEGIN
-    FOR r IN SELECT * FROM gen_salt_cases LOOP
+    FOR r IN
+        SELECT * FROM gen_salt_cases
+        WHERE (SELECT sha_crypt FROM ref_features)
+           OR lower(kind) NOT IN ('sha256crypt', 'sha512crypt')
+    LOOP
         ours := NULL; theirs := NULL;
         ours_state := NULL; ours_msg := NULL;
         theirs_state := NULL; theirs_msg := NULL;

@@ -331,7 +331,7 @@ option, protected keys with and without the right passphrase, and the error
 paths (secret key for encryption, public key for decryption, wrong key,
 missing or wrong password, signing-only keys, keyrings, V3 and unknown-algorithm
 packets). `scripts/differential-pgp-pubkey.sh` cross-encrypts with contrib in
-both directions for RSA and ElGamal, compares the SQLSTATE and message for 25
+both directions for RSA and ElGamal, compares the SQLSTATE and message for 28
 malformed key/packet/option cases, checks the 10-function catalogue and
 `pgp_key_id()` on both implementations' output, and round-trips the ECDH curves
 against themselves.
@@ -342,7 +342,18 @@ ECDH curve rPGP supports. Brainpool curves are tracked as an upstream
 dependency: rPGP rejects them, so the parser refuses them too rather than
 silently accepting a key it cannot use.
 
+For M7 `scripts/test-upgrade.sh` installs the extension at 1.3, upgrades it
+through 1.4 to 2.0, repeats the direct 1.4 -> 2.0 step, and compares both
+catalogues with a fresh 2.0 install. The `sql_scripts_match_the_catalog_parity_block`
+test keeps the checked-in legacy scripts in sync with the Rust definitions.
+
 See `TODO.md` for the detailed checklist.
+
+## Contributing
+
+Build and test instructions, the test policy and the code layout are in
+[CONTRIBUTING.md](CONTRIBUTING.md). Security reports and the threat model are
+in [SECURITY.md](SECURITY.md).
 
 ## License
 

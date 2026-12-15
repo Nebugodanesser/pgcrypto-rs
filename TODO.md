@@ -228,7 +228,7 @@ implementations coexist on one server and one PG version:
 ## Docs and 0.1.0 release
 
 - [x] README: install, compatibility levels, M1 verification summary, security notes
-- [ ] `SECURITY.md`, `CONTRIBUTING.md`
+- [x] `SECURITY.md`, `CONTRIBUTING.md`
 - [ ] Benchmarks vs contrib (digest/HMAC throughput)
 - [ ] Tag `0.1.0`, publish crate metadata, optional `.deb`
 
@@ -237,7 +237,7 @@ implementations coexist on one server and one PG version:
 - [x] Local `cargo pgrx test` on PG 17 and PG 19
 - [x] CI workflow for PG 15, 16, 17, 18, 19
 - [x] Clippy clean with `-D warnings`
-- [ ] First green CI run on GitHub for all five majors
+- [x] First green CI run on GitHub for all five majors
 - [ ] Differential run against contrib on PG 17
 
 ## Next milestones

@@ -2559,6 +2559,38 @@ mod tests {
     }
 
     #[pg_test]
+    #[should_panic(expected = "Unknown public-key encryption algorithm")]
+    fn pgp_pub_decrypt_rejects_rsa_sign_pkesk() {
+        // contrib only accepts RSA encrypt/encrypt+sign in a PKESK, not RSA
+        // sign, even though the latter is a valid key algorithm.
+        let _ = query_text(&format!(
+            "SELECT pgp_pub_decrypt_bytea( \
+                 overlay(pgp_pub_encrypt_bytea(decode('41', 'hex'), decode('{}', 'hex')) \
+                         placing '\\x03'::bytea from 13 for 1), \
+                 decode('{}', 'hex'))",
+            hex(RSA_PUB),
+            hex(RSA_SEC)
+        ));
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Wrong key or corrupt data")]
+    fn pgp_pub_decrypt_rejects_pkesk_trailing_bytes() {
+        // An RSA-2048 PKESK has a 268-byte body; 269 encodes as c0 4d.
+        let _ = query_text(&format!(
+            "WITH c AS ( \
+                 SELECT pgp_pub_encrypt_bytea(decode('41', 'hex'), decode('{}', 'hex')) AS ct) \
+             SELECT pgp_pub_decrypt_bytea( \
+                 '\\xc1c04d'::bytea || substring(ct from 4 for 268) \
+                 || '\\x00'::bytea || substring(ct from 272), \
+                 decode('{}', 'hex')) \
+             FROM c",
+            hex(RSA_PUB),
+            hex(RSA_SEC)
+        ));
+    }
+
+    #[pg_test]
     #[should_panic(expected = "Only V4 key packets are supported")]
     fn pgp_pub_encrypt_rejects_v3_keys() {
         let _ = query_text(

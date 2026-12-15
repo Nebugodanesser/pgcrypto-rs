@@ -66,6 +66,33 @@ LANGUAGE sql IMMUTABLE AS $$
         'hex')
 $$;
 
+-- Re-frame the first PKESK packet with one extra byte at the end of its body.
+CREATE OR REPLACE FUNCTION pg_temp.pkesk_trailer(ct bytea) RETURNS bytea
+LANGUAGE plpgsql AS $$
+DECLARE
+    first int := get_byte(ct, 1);
+    len int;
+    hdr int;
+BEGIN
+    IF first < 192 THEN
+        len := first;
+        hdr := 2;
+    ELSE
+        len := ((first - 192) << 8) + get_byte(ct, 2) + 192;
+        hdr := 3;
+    END IF;
+    RETURN substring(ct from 1 for 1)
+        || CASE WHEN len + 1 < 192
+                THEN decode(lpad(to_hex(len + 1), 2, '0'), 'hex')
+                ELSE decode(lpad(to_hex(((len + 1 - 192) >> 8) + 192), 2, '0')
+                          || lpad(to_hex((len + 1 - 192) & 255), 2, '0'), 'hex')
+           END
+        || substring(ct from hdr + 1 for len)
+        || '\x00'::bytea
+        || substring(ct from hdr + len + 1);
+END
+$$;
+
 -- One cross-check: ours -> contrib and contrib -> ours.
 CREATE OR REPLACE FUNCTION pg_temp.cross_pub(
     payload bytea, k text, opts text DEFAULT '')
@@ -224,6 +251,7 @@ DECLARE
     ct_rsa bytea := pgp_pub_encrypt_bytea('\x41'::bytea, pg_temp.key('rsa'));
     ct_prot bytea := pgp_pub_encrypt_bytea('\x41'::bytea, pg_temp.key('rsa-prot'));
     ct_elg_prot bytea := pgp_pub_encrypt_bytea('\x41'::bytea, pg_temp.key('elgamal-prot'));
+    ct_elg bytea := pgp_pub_encrypt_bytea('\x41'::bytea, pg_temp.key('elgamal'));
     pkesk bytea := substring(ct_rsa from 1 for 271);
     data bytea := substring(ct_rsa from 272);
     -- Version 4, AES-128, simple S2K/SHA-1, no encrypted session key.
@@ -245,7 +273,8 @@ BEGIN
         'encrypt-bad-cipher', 'encrypt-bzip2', 'no-data', 'data-first',
         'data-only', 'skesk-after-pkesk', 'skesk-before-pkesk',
         'trailing-garbage', 'two-pkesk', 'corrupt-pkesk',
-        'key-trailing-garbage'
+        'pkesk-rsa-sign-algo', 'pkesk-trailing-byte-rsa',
+        'pkesk-trailing-byte-elgamal', 'key-trailing-garbage'
     ]) LOOP
         IF name = 'encrypt-secret-key' THEN
             our_out := pg_temp.outcome('public', 'pgp_pub_encrypt_bytea', e41 || ', ' || esec);
@@ -319,6 +348,15 @@ BEGIN
         ELSIF name = 'corrupt-pkesk' THEN
             our_out := pg_temp.outcome('public', 'pgp_pub_decrypt_bytea', format('%L::bytea', overlay(ct_rsa placing '\x09'::bytea from 1 for 1)) || ', ' || esec);
             ref_out := pg_temp.outcome('ref', 'pgp_pub_decrypt_bytea', format('%L::bytea', overlay(ct_rsa placing '\x09'::bytea from 1 for 1)) || ', ' || esec);
+        ELSIF name = 'pkesk-rsa-sign-algo' THEN
+            our_out := pg_temp.outcome('public', 'pgp_pub_decrypt_bytea', format('%L::bytea', overlay(ct_rsa placing '\x03'::bytea from 13 for 1)) || ', ' || esec);
+            ref_out := pg_temp.outcome('ref', 'pgp_pub_decrypt_bytea', format('%L::bytea', overlay(ct_rsa placing '\x03'::bytea from 13 for 1)) || ', ' || esec);
+        ELSIF name = 'pkesk-trailing-byte-rsa' THEN
+            our_out := pg_temp.outcome('public', 'pgp_pub_decrypt_bytea', format('%L::bytea', pg_temp.pkesk_trailer(ct_rsa)) || ', ' || esec);
+            ref_out := pg_temp.outcome('ref', 'pgp_pub_decrypt_bytea', format('%L::bytea', pg_temp.pkesk_trailer(ct_rsa)) || ', ' || esec);
+        ELSIF name = 'pkesk-trailing-byte-elgamal' THEN
+            our_out := pg_temp.outcome('public', 'pgp_pub_decrypt_bytea', format('%L::bytea', pg_temp.pkesk_trailer(ct_elg)) || ', ' || format('%L::bytea', pg_temp.secret('elgamal')));
+            ref_out := pg_temp.outcome('ref', 'pgp_pub_decrypt_bytea', format('%L::bytea', pg_temp.pkesk_trailer(ct_elg)) || ', ' || format('%L::bytea', pg_temp.secret('elgamal')));
         ELSIF name = 'key-trailing-garbage' THEN
             our_out := pg_temp.outcome('public', 'pgp_pub_encrypt_bytea', e41 || ', ' || format('%L::bytea', pg_temp.key('rsa') || '\x00'::bytea));
             ref_out := pg_temp.outcome('ref', 'pgp_pub_encrypt_bytea', e41 || ', ' || format('%L::bytea', pg_temp.key('rsa') || '\x00'::bytea));

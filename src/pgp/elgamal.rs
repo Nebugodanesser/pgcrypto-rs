@@ -151,9 +151,6 @@ pub(super) fn decrypt_pkesk(p: &[u8], x: &[u8], body: &[u8]) -> Result<(u8, Vec<
     }
     let c1 = read_mpi(&mut cursor)?;
     let c2 = read_mpi(&mut cursor)?;
-    if !cursor.rest().is_empty() {
-        return Err(Error::CorruptData);
-    }
 
     let p_int = BigUint::from_bytes_be(p);
     let x_int = BigUint::from_bytes_be(x);
@@ -180,6 +177,10 @@ pub(super) fn decrypt_pkesk(p: &[u8], x: &[u8], body: &[u8]) -> Result<(u8, Vec<
     let key_len = plain.len() - 3;
     if key_len > 32 {
         return Err(Error::PgpKeyTooBig);
+    }
+    // contrib checks the packet ends here, after the padding and checksum.
+    if !cursor.rest().is_empty() {
+        return Err(Error::CorruptData);
     }
     Ok((plain[0], plain[1..1 + key_len].to_vec()))
 }

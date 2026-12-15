@@ -97,10 +97,47 @@ fn pkesk_header(body: &[u8]) -> Result<([u8; 8], u8), Error> {
 
 fn algorithm_matches_key(pkesk: u8, key: u8) -> bool {
     match pkesk {
-        1..=3 => key == 1 || key == 2,
+        1 | 2 => key == 1 || key == 2,
         key::ALG_ELGAMAL_ENCRYPT => key == key::ALG_ELGAMAL_ENCRYPT,
         key::ALG_ECDH => key == key::ALG_ECDH,
         _ => false,
+    }
+}
+
+/// `pgp_expect_packet_end()`: the PKESK body must end right after the
+/// algorithm-specific MPI(s) (and, for ECDH, the wrapped session key).
+///
+/// rPGP's parser tolerates trailing bytes, contrib's does not.
+fn expect_pkesk_end(body: &[u8], algorithm: u8) -> Result<(), Error> {
+    fn mpi_size(rest: &[u8]) -> Result<usize, Error> {
+        let bits = u16::from_be_bytes(
+            rest.get(..2)
+                .ok_or(Error::CorruptData)?
+                .try_into()
+                .expect("2 bytes"),
+        ) as usize;
+        Ok(2 + bits.div_ceil(8))
+    }
+
+    // Version, key ID and algorithm.
+    let mut pos = 10;
+    let mpis = match algorithm {
+        16 => 2,
+        1 | 2 | 18 => 1,
+        _ => return Err(Error::UnknownPubAlgo),
+    };
+    for _ in 0..mpis {
+        let rest = body.get(pos..).ok_or(Error::CorruptData)?;
+        pos += mpi_size(rest)?;
+    }
+    if algorithm == key::ALG_ECDH {
+        let len = usize::from(*body.get(pos).ok_or(Error::CorruptData)?);
+        pos += 1 + len;
+    }
+    if pos == body.len() {
+        Ok(())
+    } else {
+        Err(Error::CorruptData)
     }
 }
 
@@ -115,7 +152,10 @@ fn decrypt_session_key(
     }
 
     match algorithm {
-        1 | 2 | 3 | 16 | 18 => {}
+        // contrib's `pgp_parse_pubenc_sesskey()` switch: ElGamal, RSA encrypt
+        // and RSA encrypt+sign. Algorithm 3 (RSA sign) is rejected there even
+        // though it is a valid key algorithm. ECDH is our extension.
+        1 | 2 | 16 | 18 => {}
         _ => return Err(Error::UnknownPubAlgo),
     }
     if !algorithm_matches_key(algorithm, subkey.key.algorithm) {
@@ -167,6 +207,7 @@ fn decrypt_session_key(
     if key.len() > 32 {
         return Err(Error::PgpKeyTooBig);
     }
+    expect_pkesk_end(body, algorithm)?;
     Ok((cipher, key))
 }
 

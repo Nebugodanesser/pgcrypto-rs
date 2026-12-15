@@ -105,6 +105,9 @@ ignores the algorithm byte, a wrong password surfaces as `Wrong key or corrupt
 data` when the decrypted MPI cannot be parsed and as `Corrupt key packet` when
 it can but the checksum disagrees, and signing-only subkeys are skipped
 silently while two encryption subkeys raise `Several subkeys not supported`.
+A PKESK is accepted only for algorithms 1, 2 and 16 — RSA sign is rejected
+even though it is a valid key algorithm — and its body must end exactly after
+the MPIs, so a single trailing byte is corrupt data.
 
 The output is byte-for-byte identical to contrib: the `PGP MESSAGE` guard
 lines, optional `Key: value` headers, Base64 wrapped at 76 columns, and the

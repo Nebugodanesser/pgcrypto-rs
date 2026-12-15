@@ -52,6 +52,30 @@ Milestone M4 is complete — PGP ASCII armor:
 - `dearmor(text)`
 - `pgp_armor_headers(text)` returning `(key, value)` rows
 
+Milestone M5 is complete — symmetric OpenPGP:
+
+- `pgp_sym_encrypt` / `pgp_sym_decrypt` and their `_bytea` variants
+- SEIPD packets (tag 18) with MDC, and the resynchronising CFB of the old
+  pre-MDC packet (tag 9) via `disable-mdc=1`
+- ciphers AES-128/192/256, 3DES, CAST5 and Blowfish; Twofish is accepted by
+  the parser and rejected at initialisation, exactly like contrib
+- S2K modes 0, 1 and 3 with MD5, SHA-1, RIPEMD-160 and SHA-256/384/512,
+  including contrib's iteration-count rounding
+- ZIP (raw DEFLATE) and ZLIB compression; bzip2 is rejected with
+  `Unsupported compression algorithm`, as contrib does
+- options `cipher-algo`, `s2k-mode`, `s2k-count`, `s2k-digest-algo`,
+  `s2k-cipher-algo`, `sess-key`, `compress-algo`, `compress-level`,
+  `disable-mdc`, `convert-crlf`, `unicode-mode`, `ignore-cipher-failure`,
+  `ignore-mdc-error`, `debug` and `expect-*`
+
+The quirks are reproduced deliberately: with `sess-key=0` the packet names
+`aes128` while the S2K-derived key is reshaped for whatever data cipher the
+SEIPD packet uses, AES picks 128/192/256 bits from the derived length, 3DES
+zero-pads or truncates to 24 bytes, CAST5 truncates to 16 and Blowfish takes
+the key verbatim. `expect-*` mismatches raise `NOTICE`, not an error, and the
+iteration count chosen for a fresh `s2k-count=-1` key floats between 65 536
+and 262 144 iterations like contrib's.
+
 The output is byte-for-byte identical to contrib: the `PGP MESSAGE` guard
 lines, optional `Key: value` headers, Base64 wrapped at 76 columns, and the
 CRC-24 check line. Decoding also mirrors contrib's permissive scanner — it
@@ -105,7 +129,13 @@ running on the same server (installed under an alias, see
 - identical armor text for 0–200-byte payloads, with and without headers,
   cross-decoding in both directions, CRLF and surrounding-text tolerance,
   corrupt-input errors, header validation errors and `pgp_armor_headers`
-  extraction (657 cases).
+  extraction (657 cases);
+- identical symmetric PGP data: every cipher, S2K mode and digest, both
+  compression algorithms and levels, session keys, MDC on/off, CRLF and
+  Unicode text mode, payloads from 0 bytes to 100 KiB, cross-encrypted in both
+  directions, plus identical SQLSTATE and message for wrong keys, truncated,
+  doubled or padded packets, Twofish, unknown digests, bad S2K modes, bzip2,
+  empty passphrases and unknown options (434 checks).
 
 Blowfish, DES and CAST5 are still compiled into contrib on stock OpenSSL 3,
 but the provider refuses to initialise them without the legacy provider. This
@@ -169,16 +199,22 @@ server's headers rather than only the newest one.
 scripts/contrib-alias.sh          # install contrib pgcrypto under an alias
 cargo pgrx install                # clean build without test functions
 scripts/differential.sh           # compare output, catalog and errors
+scripts/differential-pgp.sh       # cross-encrypt symmetric PGP in both directions
 ```
 
 This needs a superuser connection (`sudo -u postgres psql` by default) and
-leaves both implementations installed side by side on one server. `PGHOST` and
-`PGPORT` are honoured, which is how the full cipher matrix is checked against a
-throwaway cluster started with the OpenSSL legacy provider enabled:
+leaves both implementations installed side by side on one server. `PGHOST`,
+`PGPORT` and `PGUSER` are honoured, which is how the full cipher matrix is
+checked against a throwaway cluster started with the OpenSSL legacy provider
+enabled:
 
 ```sh
-PGHOST=/tmp/pglegacy/sock PGPORT=5498 scripts/differential.sh
+PGHOST=/tmp/pglegacy/sock PGPORT=5498 PGUSER=user scripts/differential-pgp.sh
 ```
+
+The PGP script needs a server that loads OpenSSL's legacy provider, because
+contrib cannot initialise Blowfish, DES or CAST5 without it; the Rust
+implementation does not have that limitation.
 
 ## Testing policy
 
@@ -206,6 +242,15 @@ invalid-format and invalid-character salts, and round-count clamping.
 contrib in both directions: identical hashes, identical SQLSTATE and message
 for every rejected salt, and cross-checks that each side hashes the other
 side's generated salts identically.
+
+For M5 the pg_test suite covers every symmetric cipher with every S2K mode,
+every S2K digest, both compression algorithms and levels, session-key
+combinations, MDC on/off, text/Unicode/CRLF modes, payload sizes straddling
+the block and chunk boundaries (including 100 KiB), contrib-generated
+known-answer packets, `expect-*` metadata, and the error paths (wrong key,
+corrupt and truncated packets, Twofish, bzip2, empty passphrase, unknown
+option). `scripts/differential-pgp.sh` adds two-way cross-encryption and
+error/SQLSTATE parity against contrib.
 
 The full matrix will include all raw cipher and mode combinations, all OpenPGP
 symmetric ciphers, RSA/ElGamal, and every supported elliptic curve. Brainpool

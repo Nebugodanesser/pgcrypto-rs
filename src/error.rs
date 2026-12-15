@@ -130,6 +130,31 @@ pub(crate) fn header_newlines(what: &str) -> ! {
     );
 }
 
+// -- OpenPGP ----------------------------------------------------------------
+
+/// `px_THROW_ERROR()` for the PGP error codes contrib reports with SQLSTATE
+/// `39000` (`ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION`), except the
+/// dedicated random-number failure, which is raised by `random::strong_random`.
+pub(crate) fn pgp(err: crate::pgp::Error) -> ! {
+    use crate::pgp::Error;
+    let message = match err {
+        Error::CorruptData => "Wrong key or corrupt data",
+        Error::UnsupportedCipher => "Unsupported cipher algorithm",
+        Error::UnsupportedDigest => "Unsupported digest algorithm",
+        Error::UnsupportedCompression => "Unsupported compression algorithm",
+        Error::CompressionFailed => "Compression error",
+        Error::NotText => "Not text data",
+        Error::BadS2kMode => "Bad S2K mode",
+        Error::Argument => "Illegal argument to function",
+        Error::KeyTooBig => "Key was too big",
+    };
+    ereport!(
+        ERROR,
+        PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+        message
+    );
+}
+
 // -- crypt() / gen_salt() ---------------------------------------------------
 
 /// `crypt(3) returned NULL`: the salt prefix was recognized but the specific

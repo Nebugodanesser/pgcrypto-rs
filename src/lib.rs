@@ -8,6 +8,7 @@ mod digest;
 mod error;
 mod mac;
 mod name;
+mod pgp;
 mod random;
 mod symmetric;
 
@@ -93,6 +94,138 @@ fn pgp_armor_headers(
 ) -> TableIterator<'static, (name!(key, String), name!(value, String))> {
     let headers = armor::extract_headers(data.as_bytes()).unwrap_or_else(|| error::corrupt_armor());
     TableIterator::new(headers)
+}
+
+// -- PGP symmetric ---------------------------------------------------------
+
+/// `convert_charset()` through the server's encoding machinery. contrib
+/// converts text arguments to/from UTF-8 when `unicode-mode` is set; the
+/// conversion is the identity in a UTF-8 database.
+fn convert_charset(data: &[u8], from: i32, to: i32) -> Vec<u8> {
+    if from == to {
+        return data.to_vec();
+    }
+    unsafe {
+        let converted = pgrx::pg_sys::pg_do_encoding_conversion(
+            data.as_ptr().cast_mut(),
+            data.len() as i32,
+            from,
+            to,
+        );
+        if converted == data.as_ptr().cast_mut() {
+            return data.to_vec();
+        }
+        let len = std::ffi::CStr::from_ptr(converted.cast()).to_bytes().len();
+        let out = std::slice::from_raw_parts(converted, len).to_vec();
+        pgrx::pg_sys::pfree(converted.cast());
+        out
+    }
+}
+
+const PG_UTF8: i32 = pgrx::pg_sys::pg_enc::PG_UTF8 as i32;
+
+/// Validate a text-returning function's result, like contrib's
+/// `pg_verifymbstr()` call in `pgp_sym_decrypt_text()`.
+///
+/// The bytes are returned as-is: the SQL declaration in
+/// `contrib_catalog_parity` says the result is `text`, and the database
+/// encoding need not be UTF-8.
+fn text_result(bytes: Vec<u8>) -> Vec<u8> {
+    unsafe {
+        pgrx::pg_sys::pg_verifymbstr(bytes.as_ptr().cast(), bytes.len() as i32, false);
+    }
+    bytes
+}
+
+fn pgp_sym_encrypt_inner(
+    data: &[u8],
+    passphrase: &[u8],
+    options: Option<&[u8]>,
+    text: bool,
+) -> Vec<u8> {
+    let unicode = if text {
+        pgp::unicode_mode(options).unwrap_or_else(|err| error::pgp(err))
+    } else {
+        false
+    };
+    let data = if unicode {
+        convert_charset(
+            data,
+            unsafe { pgrx::pg_sys::GetDatabaseEncoding() },
+            PG_UTF8,
+        )
+    } else {
+        data.to_vec()
+    };
+    pgp::sym_encrypt(&data, passphrase, options, text).unwrap_or_else(|err| error::pgp(err))
+}
+
+fn pgp_sym_decrypt_inner(
+    data: &[u8],
+    passphrase: &[u8],
+    options: Option<&[u8]>,
+    text: bool,
+) -> Vec<u8> {
+    let mut notice = |message: &str| {
+        ereport!(
+            NOTICE,
+            PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
+            message.to_string()
+        );
+    };
+    let decrypted = pgp::sym_decrypt(data, passphrase, options, text, &mut notice)
+        .unwrap_or_else(|err| error::pgp(err));
+    if text && decrypted.unicode {
+        convert_charset(&decrypted.data, PG_UTF8, unsafe {
+            pgrx::pg_sys::GetDatabaseEncoding()
+        })
+    } else {
+        decrypted.data
+    }
+}
+
+// The arguments are declared as byte slices because `text` is not required to
+// be UTF-8 (and often is not, in a non-UTF-8 database); the final
+// `contrib_catalog_parity` block restores contrib's exact SQL signatures.
+
+#[pg_extern(volatile, strict, parallel_safe)]
+fn pgp_sym_encrypt(data: &[u8], passphrase: &[u8]) -> Vec<u8> {
+    pgp_sym_encrypt_inner(data, passphrase, None, true)
+}
+
+#[pg_extern(name = "pgp_sym_encrypt", volatile, strict, parallel_safe)]
+fn pgp_sym_encrypt_options(data: &[u8], passphrase: &[u8], options: &[u8]) -> Vec<u8> {
+    pgp_sym_encrypt_inner(data, passphrase, Some(options), true)
+}
+
+#[pg_extern(volatile, strict, parallel_safe)]
+fn pgp_sym_encrypt_bytea(data: &[u8], passphrase: &[u8]) -> Vec<u8> {
+    pgp_sym_encrypt_inner(data, passphrase, None, false)
+}
+
+#[pg_extern(name = "pgp_sym_encrypt_bytea", volatile, strict, parallel_safe)]
+fn pgp_sym_encrypt_bytea_options(data: &[u8], passphrase: &[u8], options: &[u8]) -> Vec<u8> {
+    pgp_sym_encrypt_inner(data, passphrase, Some(options), false)
+}
+
+#[pg_extern(immutable, strict, parallel_safe)]
+fn pgp_sym_decrypt(data: &[u8], passphrase: &[u8]) -> Vec<u8> {
+    text_result(pgp_sym_decrypt_inner(data, passphrase, None, true))
+}
+
+#[pg_extern(name = "pgp_sym_decrypt", immutable, strict, parallel_safe)]
+fn pgp_sym_decrypt_options(data: &[u8], passphrase: &[u8], options: &[u8]) -> Vec<u8> {
+    text_result(pgp_sym_decrypt_inner(data, passphrase, Some(options), true))
+}
+
+#[pg_extern(immutable, strict, parallel_safe)]
+fn pgp_sym_decrypt_bytea(data: &[u8], passphrase: &[u8]) -> Vec<u8> {
+    pgp_sym_decrypt_inner(data, passphrase, None, false)
+}
+
+#[pg_extern(name = "pgp_sym_decrypt_bytea", immutable, strict, parallel_safe)]
+fn pgp_sym_decrypt_bytea_options(data: &[u8], passphrase: &[u8], options: &[u8]) -> Vec<u8> {
+    pgp_sym_decrypt_inner(data, passphrase, Some(options), false)
 }
 
 /// `parse_key_value_arrays()`: validate the header arrays and pair them up.
@@ -233,6 +366,48 @@ LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
 DROP FUNCTION decrypt_iv(bytea, bytea, bytea, text);
 CREATE FUNCTION decrypt_iv(bytea, bytea, bytea, text) RETURNS bytea
 AS 'MODULE_PATHNAME', 'decrypt_iv_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+
+-- Encryption functions are volatile because of the random session key, salt,
+-- IV and prefix; decryption is immutable.
+DROP FUNCTION pgp_sym_encrypt(bytea, bytea);
+CREATE FUNCTION pgp_sym_encrypt(text, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sym_encrypt_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+DROP FUNCTION pgp_sym_encrypt(bytea, bytea, bytea);
+CREATE FUNCTION pgp_sym_encrypt(text, text, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sym_encrypt_options_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+DROP FUNCTION pgp_sym_encrypt_bytea(bytea, bytea);
+CREATE FUNCTION pgp_sym_encrypt_bytea(bytea, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sym_encrypt_bytea_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+DROP FUNCTION pgp_sym_encrypt_bytea(bytea, bytea, bytea);
+CREATE FUNCTION pgp_sym_encrypt_bytea(bytea, text, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sym_encrypt_bytea_options_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+DROP FUNCTION pgp_sym_decrypt(bytea, bytea);
+CREATE FUNCTION pgp_sym_decrypt(bytea, text) RETURNS text
+AS 'MODULE_PATHNAME', 'pgp_sym_decrypt_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+
+DROP FUNCTION pgp_sym_decrypt(bytea, bytea, bytea);
+CREATE FUNCTION pgp_sym_decrypt(bytea, text, text) RETURNS text
+AS 'MODULE_PATHNAME', 'pgp_sym_decrypt_options_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+
+DROP FUNCTION pgp_sym_decrypt_bytea(bytea, bytea);
+CREATE FUNCTION pgp_sym_decrypt_bytea(bytea, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sym_decrypt_bytea_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+
+DROP FUNCTION pgp_sym_decrypt_bytea(bytea, bytea, bytea);
+CREATE FUNCTION pgp_sym_decrypt_bytea(bytea, text, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sym_decrypt_bytea_options_wrapper'
 LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
 
 DROP FUNCTION armor(bytea);
@@ -1529,9 +1704,8 @@ mod tests {
 
         // A value may itself contain ": "; only the first one separates it
         // from the key, exactly as contrib's `strstr()` does.
-        let armored = query_text(&format!(
-            "SELECT replace(armor('abc'::bytea), E'\\n\\n', E'\\nA: B: C\\n\\n')"
-        ));
+        let armored =
+            query_text("SELECT replace(armor('abc'::bytea), E'\\n\\n', E'\\nA: B: C\\n\\n')");
         assert_eq!(
             query_text(&format!(
                 "SELECT key || '=' || value FROM pgp_armor_headers($armor${armored}$armor$)"
@@ -1629,6 +1803,253 @@ mod tests {
             ),
             "armor(bytea):false:-:-,armor(bytea, text[], text[]):false:-:-,\
              dearmor(text):false:-:-,pgp_armor_headers(text, OUT key text, OUT value text):true:{\"\",key,value}:{i,o,o}"
+        );
+    }
+
+    // -- pgp_sym_encrypt() / pgp_sym_decrypt() ---------------------------------
+
+    fn pgp_round_trip(data_hex: &str, opts: &str) -> String {
+        query_text(&format!(
+            "SELECT encode(pgp_sym_decrypt_bytea(\
+             pgp_sym_encrypt_bytea(decode('{data_hex}', 'hex'), 'pw', '{opts}'), \
+             'pw', '{opts}'), 'hex')"
+        ))
+    }
+
+    #[pg_test]
+    fn pgp_sym_round_trips_every_cipher_and_s2k_mode() {
+        let data = "00112233445566778899aabbccddeeff";
+        for cipher in ["aes128", "aes192", "aes256", "3des", "cast5", "bf"] {
+            for mode in [0, 1, 3] {
+                let opts = format!("cipher-algo={cipher},s2k-mode={mode}");
+                assert_eq!(pgp_round_trip(data, &opts), data, "{opts}");
+            }
+        }
+
+        // Payload sizes that straddle the 16-byte block, the 16 KiB chunk and
+        // a multi-chunk message.
+        for len in [0usize, 1, 15, 16, 17, 255, 4096, 100_000] {
+            let payload = "41".repeat(len);
+            assert_eq!(
+                pgp_round_trip(&payload, "cipher-algo=aes128"),
+                payload,
+                "length={len}"
+            );
+        }
+    }
+
+    #[pg_test]
+    fn pgp_sym_round_trips_every_s2k_digest() {
+        let data = "00112233445566778899aabbccddeeff";
+        for digest in ["md5", "sha1", "ripemd160", "sha256", "sha384", "sha512"] {
+            for mode in [0, 1, 3] {
+                let opts = format!("s2k-mode={mode},s2k-digest-algo={digest}");
+                assert_eq!(pgp_round_trip(data, &opts), data, "{opts}");
+            }
+        }
+    }
+
+    #[pg_test]
+    fn pgp_sym_round_trips_compression() {
+        let data = "616263".repeat(2000);
+        for algo in [1, 2] {
+            for level in [0, 1, 6, 9] {
+                for cipher in ["aes128", "bf", "cast5"] {
+                    let opts =
+                        format!("compress-algo={algo},compress-level={level},cipher-algo={cipher}");
+                    assert_eq!(pgp_round_trip(&data, &opts), data, "{opts}");
+                }
+            }
+        }
+    }
+
+    #[pg_test]
+    fn pgp_sym_round_trips_session_keys() {
+        let data = "deadbeef";
+        for s2k_cipher in ["aes128", "aes192", "aes256", "3des", "cast5", "bf"] {
+            for cipher in ["aes128", "aes256", "3des", "bf"] {
+                let opts = format!("cipher-algo={cipher},s2k-cipher-algo={s2k_cipher},sess-key=1");
+                assert_eq!(pgp_round_trip(data, &opts), data, "{opts}");
+            }
+        }
+
+        // The old pre-MDC packet (tag 9) is only reachable with `disable-mdc`.
+        let opts = "cipher-algo=aes256,disable-mdc=1";
+        assert_eq!(pgp_round_trip(data, opts), data);
+        assert_eq!(
+            pgp_round_trip(data, "cipher-algo=3des,disable-mdc=1,sess-key=1"),
+            data
+        );
+    }
+
+    #[pg_test]
+    fn pgp_sym_round_trips_text_mode() {
+        let text = "Съешь же ещё этих мягких французских булок, да выпей чаю.\n";
+        for opts in [
+            "unicode-mode=1",
+            "convert-crlf=1",
+            "unicode-mode=1,convert-crlf=1",
+        ] {
+            let got = query_text(&format!(
+                "SELECT pgp_sym_decrypt(pgp_sym_encrypt('{text}', 'pw', '{opts}'), \
+                 'pw', '{opts}')"
+            ));
+            assert_eq!(got, text, "{opts}");
+        }
+    }
+
+    /// A packet encrypted as binary data must not be accepted by the text
+    /// decrypter.
+    #[pg_test]
+    #[should_panic(expected = "Not text data")]
+    fn pgp_sym_text_rejects_binary_packet() {
+        let _ = query_text(
+            "SELECT pgp_sym_decrypt(\
+             pgp_sym_encrypt_bytea(decode('00ff00ff', 'hex'), 'pw'), 'pw')",
+        );
+    }
+
+    /// Packets produced by contrib itself; the plaintext must come back even
+    /// though the random salt and iteration count are different every time.
+    #[pg_test]
+    fn pgp_sym_decrypts_contrib_known_answers() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "c30d04070302a1a9d7b3d6ac34c671d23401d5365a88c5592052b8d8c62e833e7ce06\
+                 49b77492629bba6a5ca64ddbc963718159222ef4730c3c1efd8989cf029ec2425b2ef",
+                "0001ff",
+            ),
+            (
+                "c30d040703027b936479988c0c937ed23101f3bffdeb520065b8b43250b30b79b5f75c\
+                 3b1ebe93098631c7781272dfd58e62d16d91b023b6b2781c469158934be2a1",
+                "",
+            ),
+        ];
+        for (message, plain) in cases {
+            assert_eq!(
+                query_text(&format!(
+                    "SELECT encode(pgp_sym_decrypt_bytea(decode('{message}', 'hex'), 'pw'), 'hex')"
+                )),
+                *plain
+            );
+        }
+    }
+
+    /// `expect-*` options only produce NOTICEs, never errors; a matching set
+    /// must be silent and a mismatching one must still return the plaintext.
+    #[pg_test]
+    fn pgp_sym_expect_options_report_metadata() {
+        let data = "00112233";
+        let encrypt = format!("pgp_sym_encrypt_bytea(decode('{data}', 'hex'), 'pw', '')");
+        for opts in [
+            "expect-cipher-algo=aes128,expect-s2k-mode=3,expect-s2k-digest-algo=sha1",
+            "expect-cipher-algo=aes256",
+            "expect-s2k-mode=0",
+            "expect-s2k-digest-algo=sha512",
+        ] {
+            assert_eq!(
+                query_text(&format!(
+                    "SELECT encode(pgp_sym_decrypt_bytea({encrypt}, 'pw', '{opts}'), 'hex')"
+                )),
+                data,
+                "{opts}"
+            );
+        }
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Wrong key or corrupt data")]
+    fn pgp_sym_rejects_wrong_passphrase() {
+        let _ = query_text(
+            "SELECT pgp_sym_decrypt_bytea(\
+             pgp_sym_encrypt_bytea(decode('41', 'hex'), 'right'), 'wrong')",
+        );
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Wrong key or corrupt data")]
+    fn pgp_sym_rejects_corrupt_packet() {
+        let _ = query_text("SELECT pgp_sym_decrypt_bytea(decode('deadbeef', 'hex'), 'pw')");
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Wrong key or corrupt data")]
+    fn pgp_sym_rejects_truncated_packet() {
+        let _ = query_text(
+            "SELECT pgp_sym_decrypt_bytea(\
+             substr(pgp_sym_encrypt_bytea(decode('41', 'hex'), 'pw'), 1, 10), 'pw')",
+        );
+    }
+
+    /// contrib validates the S2K digest code while parsing the packet and
+    /// reports corrupt data, unlike the option parser which reports an
+    /// unsupported digest.
+    #[pg_test]
+    #[should_panic(expected = "Wrong key or corrupt data")]
+    fn pgp_sym_unknown_packet_digest_is_corrupt_data() {
+        let _ = query_text(
+            "SELECT pgp_sym_decrypt_bytea(\
+             set_byte(pgp_sym_encrypt_bytea(decode('41', 'hex'), 'pw', ''), 5, 7), 'pw', '')",
+        );
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Unsupported digest algorithm")]
+    fn pgp_sym_rejects_unknown_s2k_digest_option() {
+        let _ = query_text(
+            "SELECT pgp_sym_encrypt_bytea(decode('41', 'hex'), 'pw', 's2k-digest-algo=sha224')",
+        );
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Unsupported cipher algorithm")]
+    fn pgp_sym_rejects_twofish() {
+        let _ = query_text(
+            "SELECT pgp_sym_encrypt_bytea(decode('41', 'hex'), 'pw', 'cipher-algo=twofish')",
+        );
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Unsupported compression algorithm")]
+    fn pgp_sym_rejects_bzip2() {
+        let _ = query_text(
+            "SELECT pgp_sym_encrypt_bytea(decode('41', 'hex'), 'pw', 'compress-algo=3')",
+        );
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Illegal argument to function")]
+    fn pgp_sym_rejects_empty_passphrase() {
+        let _ = query_text("SELECT pgp_sym_encrypt_bytea(decode('41', 'hex'), '')");
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Illegal argument to function")]
+    fn pgp_sym_rejects_unknown_option() {
+        let _ = query_text(
+            "SELECT pgp_sym_encrypt_bytea(decode('41', 'hex'), 'pw', 'nosuch-option=1')",
+        );
+    }
+
+    #[pg_test]
+    fn pgp_sym_catalog_matches_contrib() {
+        assert_eq!(
+            query_text(
+                "SELECT string_agg(proname || '(' || pg_get_function_identity_arguments(oid) || \
+                 '):' || proretset::text || ':' || coalesce(proargnames::text, '-') || ':' || \
+                 coalesce(proargmodes::text, '-'), ',' \
+                 ORDER BY proname, pg_get_function_identity_arguments(oid)) \
+                 FROM pg_proc \
+                 WHERE pronamespace = 'public'::regnamespace \
+                 AND proname IN ('pgp_sym_encrypt', 'pgp_sym_encrypt_bytea', \
+                                 'pgp_sym_decrypt', 'pgp_sym_decrypt_bytea')"
+            ),
+            "pgp_sym_decrypt(bytea, text):false:-:-,pgp_sym_decrypt(bytea, text, text):false:-:-,\
+             pgp_sym_decrypt_bytea(bytea, text):false:-:-,\
+             pgp_sym_decrypt_bytea(bytea, text, text):false:-:-,\
+             pgp_sym_encrypt(text, text):false:-:-,pgp_sym_encrypt(text, text, text):false:-:-,\
+             pgp_sym_encrypt_bytea(bytea, text):false:-:-,\
+             pgp_sym_encrypt_bytea(bytea, text, text):false:-:-"
         );
     }
 }

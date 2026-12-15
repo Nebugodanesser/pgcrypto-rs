@@ -16,11 +16,15 @@
 set -euo pipefail
 
 db=${1:-pgcrypto_differential}
-psql=(sudo -u postgres psql -X -v ON_ERROR_STOP=1)
+if [[ -n ${PGHOST:-} ]]; then
+    psql=(psql -X -v ON_ERROR_STOP=1)
+else
+    psql=(sudo -u postgres psql -X -v ON_ERROR_STOP=1)
+fi
 # Honour PGHOST/PGPORT so the script can target a throwaway cluster (for
 # example one started with the OpenSSL legacy provider enabled).
-[[ -n ${PGHOST:-} ]] && psql+=(-h "$PGHOST")
 [[ -n ${PGPORT:-} ]] && psql+=(-p "$PGPORT")
+[[ -n ${PGUSER:-} ]] && psql+=(-U "$PGUSER")
 
 # `cargo pgrx test` installs a build with the `pg_test` feature, which writes the
 # test functions into `pgcrypto--2.0.sql`. Creating the extension from such a

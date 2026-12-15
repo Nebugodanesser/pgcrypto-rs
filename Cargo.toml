@@ -40,12 +40,73 @@ des = "0.9.0"
 blowfish = "0.10.0"
 cast5 = "0.12.0"
 cipher = "0.5.2"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [dev-dependencies]
 pgrx-tests = "=0.20.1"
 
 [profile.dev]
 panic = "unwind"
+# `cargo pgrx test` builds this profile.  The S2K known-answer tests iterate
+# SHA-1 tens of millions of times (exactly like contrib's `s2k-count`), which
+# takes minutes when the surrounding code is unoptimised.
+opt-level = 1
+
+# Keep the expensive hashes and block ciphers optimised in debug builds too;
+# leaving them at `opt-level = 0` makes the PGP tests 30-100x slower.
+[profile.dev.package.md-5]
+opt-level = 3
+
+[profile.dev.package.sha1]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.sha3]
+opt-level = 3
+
+[profile.dev.package.shake]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.sm3]
+opt-level = 3
+
+[profile.dev.package.ripemd]
+opt-level = 3
+
+[profile.dev.package.bcrypt]
+opt-level = 3
+
+[profile.dev.package.aes]
+opt-level = 3
+
+[profile.dev.package.des]
+opt-level = 3
+
+[profile.dev.package.blowfish]
+opt-level = 3
+
+[profile.dev.package.cast5]
+opt-level = 3
+
+[profile.dev.package.cipher]
+opt-level = 3
+
+[profile.dev.package.digest]
+opt-level = 3
+
+[profile.dev.package.block-buffer]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
 
 [profile.dev.build-override]
 opt-level = 3

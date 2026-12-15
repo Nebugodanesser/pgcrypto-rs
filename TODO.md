@@ -156,11 +156,15 @@ where contrib supports the same feature.
 
 ### PGP symmetric (M5)
 
-- [ ] Ciphers: aes128, aes192, aes256, 3des, cast5, blowfish (where enabled)
-- [ ] S2K modes 0, 1, 3; digest choices; s2k-count boundaries
-- [ ] Compression: none, zip, zlib
-- [ ] Options: `disable-mdc`, `convert-crlf`, `ignore-cipher-failure`, `ignore-mdc-error`
-- [ ] Differential against contrib for all supported combinations
+- [x] Ciphers: aes128, aes192, aes256, 3des, cast5, blowfish (where enabled)
+- [x] S2K modes 0, 1, 3; digest choices; s2k-count boundaries
+- [x] Compression: none, zip, zlib
+- [x] Options: `disable-mdc`, `convert-crlf`, `ignore-cipher-failure`, `ignore-mdc-error`
+- [x] SEIPD (tag 18) with MDC and resynchronising CFB for tag 9
+- [x] Differential against contrib for all supported combinations
+      (`scripts/differential-pgp.sh`, 434 checks)
+- [x] pg_test coverage: KAT packets, every cipher/digest/mode, compression,
+      session keys, text mode, `expect-*`, error paths
 
 ### PGP public-key and curves (M5/M6)
 
@@ -188,6 +192,8 @@ implementations coexist on one server and one PG version:
 
 - [x] `scripts/contrib-alias.sh` prepares/removes the `pgcrypto_contrib` alias
 - [x] `scripts/differential.sh` byte-for-byte comparison against contrib
+- [x] `scripts/differential-pgp.sh` two-way symmetric PGP comparison including
+      SQLSTATE/message parity for malformed packets and invalid options
 - [x] Deterministic corpus: 0…1 MiB binary data, Unicode text, HMAC key sizes 0…1000
 - [x] `gen_random_bytes`: length checks (not byte equality)
 - [x] Catalog diff (`pg_proc` volatility/strict/parallel/cost/arg names/return type)

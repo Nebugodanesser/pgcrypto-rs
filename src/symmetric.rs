@@ -369,7 +369,7 @@ fn cfb_decrypt(cipher: &dyn BlockCipher, iv: &[u8], data: &[u8]) -> Vec<u8> {
     out
 }
 
-trait BlockCipher {
+pub(crate) trait BlockCipher {
     fn block_size(&self) -> usize;
     fn encrypt_block(&self, block: &mut [u8]);
     fn decrypt_block(&self, block: &mut [u8]);
@@ -412,4 +412,23 @@ fn block_cipher(kind: Kind, key: &[u8]) -> Box<dyn BlockCipher> {
         Kind::TripleDes => Box::new(TdesEde3::new_from_slice(key).expect("24-byte 3DES key")),
         Kind::Cast5 => Box::new(Cast5::new_from_slice(key).expect("CAST5 key")),
     }
+}
+
+/// The block cipher behind an OpenPGP symmetric algorithm code, for the PGP
+/// layer. Unlike [`block_cipher`], the key is used exactly as OpenPGP defines
+/// it (already derived to the algorithm's fixed key size), with no OpenSSL
+/// compatibility quirks.
+pub(crate) fn pgp_cipher(code: u8, key: &[u8]) -> Option<Box<dyn BlockCipher>> {
+    Some(match code {
+        2 => Box::new(TdesEde3::new_from_slice(key).ok()?) as Box<dyn BlockCipher>,
+        3 => Box::new(Cast5::new_from_slice(key).ok()?),
+        4 => {
+            let cipher: Blowfish = Blowfish::new_from_slice(key).ok()?;
+            Box::new(cipher)
+        }
+        7 => Box::new(Aes128::new_from_slice(key).ok()?),
+        8 => Box::new(Aes192::new_from_slice(key).ok()?),
+        9 => Box::new(Aes256::new_from_slice(key).ok()?),
+        _ => return None,
+    })
 }

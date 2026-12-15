@@ -32,13 +32,31 @@ if [[ ! -x $pg_regress ]]; then
     exit 1
 fi
 
-# The schedule from contrib/pgcrypto/Makefile; `init` installs the extension.
-tests=(
-    init md5 sha1 hmac-md5 hmac-sha1 blowfish rijndael sha2 des 3des cast5
-    crypt-des crypt-md5 crypt-blowfish crypt-xdes pgp-armor pgp-decrypt
-    pgp-encrypt pgp-encrypt-md5 pgp-compression pgp-pubkey-decrypt
-    pgp-pubkey-encrypt pgp-pubkey-session pgp-info crypt-shacrypt
+# The test schedule comes from contrib's Makefile: its REGRESS list differs
+# between majors (for example pgp-encrypt-md5 and crypt-shacrypt were added or
+# removed over time) and resolves CF_PGP_TESTS through the zlib settings.
+make=${MAKE:-make}
+if ! command -v "$make" >/dev/null; then
+    echo "error: $make is required to read the pgcrypto test schedule" >&2
+    exit 1
+fi
+if [[ ! -f $inputdir/Makefile ]]; then
+    echo "error: $inputdir/Makefile is missing" >&2
+    exit 1
+fi
+tests=()
+while IFS= read -r test; do
+    [[ -n $test ]] && tests+=("$test")
+done < <("$make" -s -C "$inputdir" USE_PGXS=1 PG_CONFIG="$pg_config" \
+    -f Makefile -f - print-regress <<'EOF'
+print-regress:
+	@printf '%s\n' $(REGRESS)
+EOF
 )
+if [[ ${#tests[@]} -eq 0 ]]; then
+    echo "error: could not read REGRESS from $inputdir/Makefile" >&2
+    exit 1
+fi
 for test in "${tests[@]}"; do
     if [[ ! -f $inputdir/sql/$test.sql ]]; then
         echo "error: $inputdir/sql/$test.sql is missing" >&2

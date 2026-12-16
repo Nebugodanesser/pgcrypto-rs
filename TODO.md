@@ -329,9 +329,10 @@ implementations coexist on one server and one PG version:
       armor calls), verify the `.rpm` file list, publish `SHA256SUMS`, and
       attach the packages to the GitHub release on a `v*` tag (creating the
       release when needed); the manual-dispatch run was verified end-to-end
-- [~] Release `1.0.1` through the release workflow: bump `Cargo.toml`,
-      `Cargo.lock`, README and CHANGELOG, push the `v1.0.1` tag, and verify
-      the workflow-created release with ten packages and `SHA256SUMS`
+- [x] Release `1.0.1` through the release workflow: bumped `Cargo.toml`,
+      `Cargo.lock`, README and CHANGELOG, pushed the `v1.0.1` tag, and
+      verified the workflow-created release: ten packages plus `SHA256SUMS`,
+      all checksums match and the deb/rpm metadata reports `1.0.1`
 
 ## Cross-version verification
 

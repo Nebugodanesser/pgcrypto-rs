@@ -81,9 +81,17 @@ if [[ $action == install ]]; then
     default_version=$(sed -n \
         "s/^default_version[[:space:]]*=[[:space:]]*'\([^']*\)'.*/\1/p" \
         "$src_extdir/pgcrypto.control")
-    if [[ -z $default_version \
-        || ! -f $src_extdir/pgcrypto--$default_version.sql ]]; then
+    if [[ -z $default_version ]]; then
         echo "error: cannot determine the source extension's default version" >&2
+        exit 1
+    fi
+    # Debian/Ubuntu ship only the base 1.3 script plus the 1.3--1.4 upgrade
+    # for PostgreSQL 18+, because the SQL is identical apart from fips_mode().
+    # PostgreSQL chains the upgrade at CREATE EXTENSION time, so the alias
+    # only needs *some* install script, not one named after default_version.
+    if [[ ! -f $src_extdir/pgcrypto--$default_version.sql ]] \
+        && ! compgen -G "$src_extdir/pgcrypto--*.sql" >/dev/null; then
+        echo "error: no install script for the source extension" >&2
         exit 1
     fi
 

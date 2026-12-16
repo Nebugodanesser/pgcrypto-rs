@@ -1011,6 +1011,11 @@ fn finish_decrypt(
     data_was_sed: bool,
     notice: &mut dyn FnMut(&str),
 ) -> Result<Decrypted, Error> {
+    // contrib uses this option only to mask OpenSSL cipher-initialisation
+    // failures (CVE-2026-14663). Every cipher this implementation supports is
+    // compiled in, and `Cipher::load` returns an error instead of falling back
+    // to cleartext, so the option is accepted for compatibility but has no
+    // effect. That matches contrib when the cipher is available.
     let _ = options.ignore_cipher_failure;
     expect.check(
         &Actual {

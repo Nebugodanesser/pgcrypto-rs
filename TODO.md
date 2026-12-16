@@ -3,6 +3,64 @@
 Target: drop-in `pgcrypto` replacement, MIT, pure Rust where possible, pgrx 0.20.1,
 PostgreSQL 15–19, extension version `2.0` with install/upgrade scripts `1.3`, `1.4`, `2.0`.
 
+## Resume after a reboot / power loss (updated 2026-12-16)
+
+`v1.0.0` is released and pushed at commit `34fb359`; packages for PostgreSQL
+15–19 are attached to the GitHub release.  Work in this session is **not yet
+committed**:
+
+- [x] Analyse CVE-2026-14663 and contrib commits `7f81519ec3` (strict
+      base64) and `49e7954148` (`ignore-cipher-failure`); recorded in
+      `SECURITY.md`, `README.md`, `CHANGELOG.md` and here.
+      Finding: this implementation never links OpenSSL, always has every
+      supported cipher compiled in, and never falls back to cleartext, so
+      CVE-2026-14663 does not apply.  `ignore-cipher-failure` is accepted for
+      compatibility but is intentionally inert.  Strict base64 was **not
+      backpatched**; contrib 15–19 still accept data after padding, so the
+      permissive behaviour is kept for bug-for-bug parity and will be
+      revisited for PostgreSQL 20.
+- [x] Regression tests: CVE-2026-14663 symmetric sample with and without
+      `ignore-cipher-failure=1` (pg_test and `differential-pgp.sh`);
+      data-after-padding armor case (pg_test and `differential.sh`).
+- [x] Sync `TODO.md`/`README.md` with the release: packages exist for
+      PostgreSQL 15, 16, 17, 18 and 19, built on Ubuntu 22.04 x86_64.
+- [x] All three differential scripts run in CI on PostgreSQL 15–19: the
+      workflow saves contrib files to a staging root before
+      `scripts/install.sh`, installs the `pgcrypto_contrib` alias, starts a
+      throwaway cluster with the OpenSSL legacy provider, then runs
+      `differential.sh`, `differential-pgp.sh` and
+      `differential-pgp-pubkey.sh`.
+- [x] `.github/workflows/release.yml`: builds `.deb`/`.rpm` for PostgreSQL
+      15–19, smoke-tests the `.deb` on a throwaway cluster, verifies the
+      `.rpm` file list, writes `SHA256SUMS`, and attaches everything to the
+      GitHub release on a `v*` tag.
+- [x] Local checks: `cargo fmt --check`, clippy `-D warnings`,
+      `cargo test --lib` (146), `cargo pgrx test` on PG 17 and PG 19 (146),
+      and all three differentials on PG 15, 16, 17, 18 and 19.
+- [ ] Commit, push, wait for green CI.
+
+Environment after a reboot (all `/tmp` artifacts may be gone):
+
+- Legacy cluster with contrib + the Rust extension and the OpenSSL legacy
+  provider for every installed major:
+  `15` → `/home/user/pglegacy15`, port 5496;
+  `16` → `/home/user/pglegacy16`, port 5495;
+  `17` → `/home/user/pglegacy17`, port 5497;
+  `18` → `/home/user/pglegacy18`, port 5494;
+  `19` → `/home/user/pglegacy`, port 5498.
+  Each has `sock/`, `log/server.log`, `openssl-legacy.cnf`, and starts with
+  `OPENSSL_CONF=<dir>/openssl-legacy.cnf /usr/lib/postgresql/<major>/bin/pg_ctl -D <dir>/data -o "-k <dir>/sock -p <port> -c listen_addresses=''" -l <dir>/log/server.log start`.
+- Contrib file staging roots used to build the `pgcrypto_contrib` alias:
+  `/home/user/contribroot{15,16,18}` (17 and 19 aliases were installed from
+  the system files before they were overwritten).
+- Original contrib sources for the regression suite:
+  `/home/user/pgsrc/postgresql-19.0/contrib/pgcrypto` (the tarball is
+  corrupt/truncated, but the extracted tree is intact).
+- `postgresql-15`, `postgresql-16` and `postgresql-18` are installed with
+  the PGDG binaries, so local differentials can run for all five majors.
+- `dist/` is git-ignored and may be empty after a reboot; rebuild with
+  `scripts/package.sh --pg-config /usr/lib/postgresql/<major>/bin/pg_config`.
+
 Legend: `[x]` done, `[~]` in progress, `[ ]` pending, `[!]` blocked upstream.
 
 ## Sprint 0 — build environment
@@ -245,19 +303,25 @@ implementations coexist on one server and one PG version:
 - [x] `pg_regress` expected outputs in CI (`scripts/regress.sh`, 25 tests)
 - [x] The differential scripts `LOAD` the contrib alias first, because both
       `_PG_init()`s define `pgcrypto.builtin_crypto_enabled`
-- [ ] CI runs the differential harness itself against distro contrib builds
-      (the cipher part needs the OpenSSL legacy provider for BF/DES/CAST5)
+- [x] CI runs the differential harness itself against distro contrib builds
+      on PostgreSQL 15–19 (the cipher part needs the OpenSSL legacy provider
+      for BF/DES/CAST5, which the workflow enables on the throwaway cluster)
 
 ## Docs and 1.0.0 release
 
 - [x] README: install, compatibility levels, M1 verification summary, security notes
 - [x] `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`
 - [x] Benchmarks vs contrib (`scripts/benchmark.sh`, `BENCHMARKS.md`)
-- [x] Distribution packages for PostgreSQL 17 and 19: `.deb` and `.rpm`
-      built with `scripts/package.sh`; `.deb` installed and verified on the
-      local PG17/PG19 clusters, `.rpm` contents verified with an rpm root
+- [x] Distribution packages for PostgreSQL 15, 16, 17, 18 and 19: `.deb` and
+      `.rpm` built with `scripts/package.sh`; the PG17/PG19 `.deb` files were
+      installed and verified locally, the PG15/16/18 `.deb` contents were
+      checked, and every `.rpm` was verified with an rpm root
 - [x] Release `1.0.0` (Cargo/package version; extension SQL version remains
       `2.0`), repository URL and package metadata
+- [x] `.github/workflows/release.yml`: build `.deb`/`.rpm` for PostgreSQL
+      15–19, smoke-test the `.deb` (`CREATE EXTENSION` + digest/PGP/crypt/
+      armor calls), verify the `.rpm` file list, publish `SHA256SUMS`, and
+      attach the packages to the GitHub release on a `v*` tag
 
 ## Cross-version verification
 
@@ -269,6 +333,11 @@ implementations coexist on one server and one PG version:
       (20,592 cipher cases + all other checks), `differential-pgp.sh`
       (434 cross-checks) and `differential-pgp-pubkey.sh` (166 cross-checks +
       28 error checks) all pass
+- [x] Differential runs against contrib on PG 15, 16, 18 and 19 as well
+      (20,592 cipher cases on contrib 1.3, 22,464 on contrib 1.4; 436
+      symmetric-PGP cross-checks, 166 public-key cross-checks and 28 error
+      checks everywhere); the new CVE and data-after-padding cases are
+      included
 
 ## Next milestones
 
@@ -285,4 +354,10 @@ implementations coexist on one server and one PG version:
 
 - [!] `bp512` crate (`elliptic-curves#1914`) — not blocking M1
 - [!] rPGP brainpool support — not blocking M1
-- [ ] Track contrib changes: `7f81519ec3` (strict base64), `49e7954148` (`ignore-cipher-failure`), CVE-2026-14663
+- [x] `49e7954148` (`ignore-cipher-failure`) and CVE-2026-14663: analysed.
+      No OpenSSL means no silent cleartext fallback; the option is accepted
+      but inert, matching contrib when the cipher is available. Covered by
+      pg_test and the symmetric-PGP differential.
+- [ ] `7f81519ec3` (strict base64): not backpatched; contrib 15–19 still
+      accepts data after padding, so keep the permissive behaviour for
+      drop-in parity and revisit for PostgreSQL 20.

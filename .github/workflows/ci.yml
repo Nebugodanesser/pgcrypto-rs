@@ -69,6 +69,21 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" /usr/share/postgresql/${{ matrix.pg }}/extension
           sudo chown -R "$(id -u):$(id -g)" /usr/lib/postgresql/${{ matrix.pg }}/lib
 
+      # scripts/install.sh overwrites contrib's files. Keep a copy now so the
+      # differential tests can load the real contrib implementation under the
+      # pgcrypto_contrib alias.
+      - name: Stage contrib pgcrypto for the differential alias
+        run: |
+          pg_config=/usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
+          pkglibdir=$("$pg_config" --pkglibdir)
+          sharedir=$("$pg_config" --sharedir)
+          root="$RUNNER_TEMP/contrib-root"
+          mkdir -p "$root$pkglibdir" "$root$sharedir/extension"
+          cp "$pkglibdir/pgcrypto.so" "$root$pkglibdir/"
+          cp "$sharedir/extension/pgcrypto.control" \
+             "$sharedir/extension/pgcrypto--"*.sql "$root$sharedir/extension/"
+          echo "PGCRYPTO_CONTRIB_ROOT=$root" >> "$GITHUB_ENV"
+
       - name: Check formatting
         run: cargo fmt --check
 
@@ -95,17 +110,59 @@ jobs:
         env:
           PG_CONFIG: /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
 
-      - name: Run contrib's pgcrypto regression suite
+      - name: Install the contrib alias for the differential tests
+        run: ./scripts/contrib-alias.sh install "$PG_CONFIG"
+        env:
+          PG_CONFIG: /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
+
+      # contrib initialises Blowfish, DES and CAST5 through OpenSSL's legacy
+      # provider; the Rust implementation does not need it. The PGP and raw
+      # cipher differentials compare both implementations, so enable it on the
+      # throwaway server.
+      - name: Write an OpenSSL configuration with the legacy provider
         run: |
-          # A throwaway cluster of the matrix version: the PGDG packages do
-          # not create one in this environment, and pg_regress needs a server.
+          cat > "$RUNNER_TEMP/openssl-legacy.cnf" <<'EOF'
+          openssl_conf = openssl_init
+          [openssl_init]
+          providers = provider_sect
+          [provider_sect]
+          default = default_sect
+          legacy = legacy_sect
+          [default_sect]
+          activate = 1
+          [legacy_sect]
+          activate = 1
+          EOF
+
+      - name: Start a throwaway cluster
+        run: |
+          # The PGDG packages do not create a cluster in this environment, and
+          # pg_regress and the differential scripts need a server. Use the
+          # matrix version's binaries for every client tool as well.
+          echo "/usr/lib/postgresql/${{ matrix.pg }}/bin" >> "$GITHUB_PATH"
           pg_bin=/usr/lib/postgresql/${{ matrix.pg }}/bin
           data="$RUNNER_TEMP/pgcrypto-regress-data"
           "$pg_bin/initdb" -D "$data" -A trust -U postgres >/dev/null
-          "$pg_bin/pg_ctl" -D "$data" \
-            -o "-k $RUNNER_TEMP -p 55432 -c listen_addresses=''" \
-            -l "$RUNNER_TEMP/pgcrypto-regress.log" start
-          PGHOST="$RUNNER_TEMP" PGPORT=55432 PGUSER=postgres ./scripts/regress.sh
+          OPENSSL_CONF="$RUNNER_TEMP/openssl-legacy.cnf" \
+            "$pg_bin/pg_ctl" -D "$data" \
+              -o "-k $RUNNER_TEMP -p 55432 -c listen_addresses=''" \
+              -l "$RUNNER_TEMP/pgcrypto-regress.log" start
+          {
+            echo "PGHOST=$RUNNER_TEMP"
+            echo "PGPORT=55432"
+            echo "PGUSER=postgres"
+          } >> "$GITHUB_ENV"
+
+      - name: Run contrib's pgcrypto regression suite
+        run: ./scripts/regress.sh
         env:
           PG_CONFIG: /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
           PGCRYPTO_CONTRIB_DIR: ${{ runner.temp }}/pgcrypto-regress-input
+
+      - name: Run the differential suite against contrib
+        run: |
+          ./scripts/differential.sh
+          ./scripts/differential-pgp.sh
+          ./scripts/differential-pgp-pubkey.sh
+        env:
+          PG_CONFIG: /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config

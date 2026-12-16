@@ -1,5 +1,36 @@
 # Changelog
 
+## [Unreleased]
+
+### Testing and CI
+
+- Run all three differential scripts (`differential.sh`,
+  `differential-pgp.sh`, `differential-pgp-pubkey.sh`) on PostgreSQL 15–19
+  in CI. The workflow saves the distro contrib files before installing the
+  Rust extension, builds the `pgcrypto_contrib` alias, and starts the
+  throwaway cluster with the OpenSSL legacy provider so the legacy-cipher
+  cases compare against a working contrib.
+- Add `.github/workflows/release.yml`: on a `v*` tag it builds `.deb` and
+  `.rpm` packages for PostgreSQL 15–19, smoke-tests the `.deb` through
+  `CREATE EXTENSION` and a representative function set, verifies the `.rpm`
+  file list, writes `SHA256SUMS` and attaches everything to the release.
+- `scripts/contrib-alias.sh` now also accepts distro packages that ship only
+  the base `1.3` script plus a `1.3--1.4` upgrade (Debian PostgreSQL 18/19)
+  instead of a direct `1.4` install script.
+- Add CVE-2026-14663 regression samples to the pg_test suite and the
+  symmetric-PGP differential, with and without `ignore-cipher-failure=1`.
+- Add a differential check for Base64 data after padding; contrib 15–19
+  accepts it because PostgreSQL commit `7f81519ec3` was not backpatched.
+
+### Documentation
+
+- Document the CVE-2026-14663 analysis: no OpenSSL means no silent cleartext
+  fallback, and `ignore-cipher-failure` is accepted but inert.
+- Record that the strict-Base64 change is intentionally not adopted while
+  PostgreSQL 15–19 remain supported.
+- List the `v1.0.0` packages for all supported majors (PostgreSQL 15–19) and
+  the build-platform caveat for `.rpm` files.
+
 ## [1.0.0] - 2026-12-15
 
 First public release. The PostgreSQL extension SQL version is `2.0`; the Cargo

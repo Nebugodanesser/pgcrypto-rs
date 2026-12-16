@@ -231,7 +231,9 @@ BEGIN
             ('bad-s2k-mode',   'pw'),
             ('twofish',        'pw'),
             ('unknown-digest', 'pw'),
-            ('bzip2',          'pw')
+            ('bzip2',          'pw'),
+            ('cve-2026-14663', 'wrong key'),
+            ('cve-2026-14663-ignore', 'wrong key')
         ) AS t(name, pass)
     LOOP
         our_out := NULL;
@@ -276,6 +278,27 @@ BEGIN
         ELSIF name = 'bzip2' THEN
             our_out := pg_temp.encrypt_outcome('ours', pg_temp.blob(8), 'compress-algo=3', pass);
             ref_out := pg_temp.encrypt_outcome('ref',  pg_temp.blob(8), 'compress-algo=3', pass);
+        ELSIF name IN ('cve-2026-14663', 'cve-2026-14663-ignore') THEN
+            -- CVE-2026-14663: a message written by an OpenSSL build that did
+            -- not actually support Blowfish.  With Blowfish available both
+            -- implementations report corrupt data, with or without the
+            -- recovery option.
+            our_out := pg_temp.decrypt_outcome('ours', dearmor($armor$
+-----BEGIN PGP MESSAGE-----
+
+ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
+1GPb/s2Bkdg=
+=6aqD
+-----END PGP MESSAGE-----
+$armor$), CASE WHEN name LIKE '%-ignore' THEN 'ignore-cipher-failure=1' ELSE '' END, pass);
+            ref_out := pg_temp.decrypt_outcome('ref', dearmor($armor$
+-----BEGIN PGP MESSAGE-----
+
+ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
+1GPb/s2Bkdg=
+=6aqD
+-----END PGP MESSAGE-----
+$armor$), CASE WHEN name LIKE '%-ignore' THEN 'ignore-cipher-failure=1' ELSE '' END, pass);
         END IF;
 
         checked := checked + 1;

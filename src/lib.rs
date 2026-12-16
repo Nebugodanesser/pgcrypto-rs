@@ -628,8 +628,20 @@ VOLATILE PARALLEL SAFE;
 #[cfg(any(test, feature = "pg_test"))]
 #[pg_schema]
 mod tests {
-    use crate::pgp;
     use pgrx::prelude::*;
+
+    /// The CVE-2026-14663 regression sample from contrib's `pgp-decrypt`
+    /// test: a Blowfish message written by an OpenSSL build that did not
+    /// actually have Blowfish.  This implementation always has Blowfish, so
+    /// both the default and `ignore-cipher-failure=1` paths must reject it.
+    const CVE_2026_14663: &str = "\
+-----BEGIN PGP MESSAGE-----
+
+ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
+1GPb/s2Bkdg=
+=6aqD
+-----END PGP MESSAGE-----
+";
 
     /// `scripts/gen-legacy-sql.py` derives the 1.3/1.4 install scripts from the
     /// `contrib_catalog_parity` block; this fails if either side has drifted.
@@ -706,6 +718,8 @@ mod tests {
     /// is a real BZip2 message.
     #[test]
     fn pgp_debug_notices_match_contrib() {
+        use crate::pgp;
+
         fn decode(hex: &str) -> Vec<u8> {
             (0..hex.len())
                 .step_by(2)
@@ -2075,6 +2089,26 @@ mod tests {
         );
     }
 
+    /// PostgreSQL commit `7f81519ec3` rejects data after Base64 padding, but
+    /// that fix was not backpatched; contrib 15–19 still decodes this block to
+    /// `61 00`, and the CRC line covers those bytes.  Keep the old behaviour
+    /// for drop-in compatibility (see `armor::base64_decode`).
+    #[pg_test]
+    fn dearmor_accepts_data_after_padding_like_contrib() {
+        let armored = "-----BEGIN PGP MESSAGE-----\n\
+                       \n\
+                       YQ==\n\
+                       AAAA\n\
+                       =Pr0b\n\
+                       -----END PGP MESSAGE-----\n";
+        assert_eq!(
+            query_text(&format!(
+                "SELECT encode(dearmor($armor${armored}$armor$), 'hex')"
+            )),
+            "6100"
+        );
+    }
+
     #[pg_test]
     #[should_panic(expected = "Corrupt ascii-armor")]
     fn dearmor_rejects_junk() {
@@ -2313,6 +2347,30 @@ mod tests {
             "SELECT pgp_sym_decrypt_bytea(\
              pgp_sym_encrypt_bytea(decode('41', 'hex'), 'right'), 'wrong')",
         );
+    }
+
+    /// CVE-2026-14663: an OpenSSL build without Blowfish used to "encrypt"
+    /// with an uninitialised cipher, producing a cleartext wrapper that even
+    /// the wrong key could peel off.  This implementation never negotiates a
+    /// cipher at run time and must reject the sample as corrupt data.
+    #[pg_test]
+    #[should_panic(expected = "Wrong key or corrupt data")]
+    fn pgp_sym_rejects_cve_2026_14663_sample() {
+        let _ = query_text(&format!(
+            "SELECT pgp_sym_decrypt(dearmor($armor${CVE_2026_14663}$armor$), 'wrong key')"
+        ));
+    }
+
+    /// `ignore-cipher-failure` exists in contrib only to recover messages from
+    /// the CVE-2026-14663 fallback.  It must not make the same sample decrypt
+    /// here, because the cipher is always available.
+    #[pg_test]
+    #[should_panic(expected = "Wrong key or corrupt data")]
+    fn pgp_sym_ignore_cipher_failure_does_not_recover_cleartext() {
+        let _ = query_text(&format!(
+            "SELECT pgp_sym_decrypt(dearmor($armor${CVE_2026_14663}$armor$), \
+             'wrong key', 'ignore-cipher-failure=1')"
+        ));
     }
 
     #[pg_test]

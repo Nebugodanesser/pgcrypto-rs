@@ -42,10 +42,12 @@ a superuser, read the server memory or the WAL can read keys and plaintext.
   observable behaviour, including its error messages and SQLSTATE (`39000`),
   the `$2x$` bcrypt sign-extension bug and the legacy key formats. Fixing those
   in isolation would break byte-for-byte compatibility and dump/restore.
-- **Weakened PGP modes are available on request.** `disable-mdc=1`,
-  `ignore-mdc-error=1` and `ignore-cipher-failure=1` exist because contrib
-  accepts them. They weaken or disable integrity protection; do not use them
-  for new data.
+- **Weakened PGP modes are available on request.** `disable-mdc=1` and
+  `ignore-mdc-error=1` exist because contrib accepts them and weaken or
+  disable integrity protection; do not use them for new data.
+  `ignore-cipher-failure=1` is also accepted for SQL compatibility, but it is
+  inert: every supported cipher is always available and a failure is reported
+  instead of falling back to cleartext (see CVE-2026-14663 below).
 - **Passwords and keys are passed as SQL arguments**, so they appear in
   `pg_stat_activity`, statement logs and `pg_stat_statements` if those are
   enabled. Prefer parameterised queries and review your logging configuration.
@@ -58,6 +60,22 @@ a superuser, read the server memory or the WAL can read keys and plaintext.
   kept for contrib compatibility — prefer RSA or ECDH for new keys.
 - **Randomness** comes from PostgreSQL's `pg_strong_random()`, the same source
   contrib uses.
+
+## CVE-2026-14663
+
+The OpenSSL-backed contrib implementation could silently encrypt or decrypt
+custom data as cleartext when the configured OpenSSL provider did not offer the
+requested cipher. PostgreSQL fixed this by turning cipher-initialisation
+failures into errors and added `ignore-cipher-failure=1` as an explicit
+recovery path.
+
+This extension does not link OpenSSL and has every supported cipher compiled
+in. `Cipher::load()` returns `Unsupported cipher algorithm` for the only
+accepted-but-unavailable algorithm (Twofish), and the CFB layer never XORs
+against an uninitialised keystream. The option is parsed for compatibility but
+has no effect; contrib likewise rejects the CVE sample when the cipher is
+available. The sample is covered with and without the option in the pg_test
+suite and in `scripts/differential-pgp.sh`.
 
 ## Dependency policy
 

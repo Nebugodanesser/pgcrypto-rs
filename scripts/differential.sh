@@ -662,6 +662,7 @@ DECLARE
     bad integer := 0;
     cases integer := 0;
     corrupt text;
+    data_after_padding text;
     corrupt_inputs text[] := ARRAY[
         '',
         'junk',
@@ -750,6 +751,24 @@ BEGIN
             RAISE WARNING 'armor_headers corrupt mismatch ours=% ref=%', ours, theirs;
         END IF;
     END LOOP;
+
+    -- Data after Base64 padding. PostgreSQL commit 7f81519ec3 turns this into
+    -- `Corrupt ascii-armor`, but it was deliberately not backpatched, so
+    -- contrib 15-19 still decodes the block. Keep the same behaviour for
+    -- drop-in compatibility and lock it down here.
+    data_after_padding :=
+        '-----BEGIN PGP MESSAGE-----' || chr(10) || chr(10) ||
+        'YQ==' || chr(10) || 'AAAA' || chr(10) ||
+        '=Pr0b' || chr(10) || '-----END PGP MESSAGE-----' || chr(10);
+    ours := pg_temp.cap(format('SELECT encode(public.dearmor(%L), ''hex'')',
+        data_after_padding));
+    theirs := pg_temp.cap(format('SELECT encode(ref.dearmor(%L), ''hex'')',
+        data_after_padding));
+    cases := cases + 1;
+    IF ours IS DISTINCT FROM theirs THEN
+        bad := bad + 1;
+        RAISE WARNING 'dearmor data-after-padding mismatch ours=% ref=%', ours, theirs;
+    END IF;
 
     -- Header validation errors.
     ours := pg_temp.cap('SELECT public.armor(''abc'', ARRAY[''ke'' || chr(233)], ARRAY[''v''])');

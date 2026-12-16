@@ -197,6 +197,11 @@ fn base64_encode(src: &[u8]) -> Vec<u8> {
 /// `pg_base64_decode()`: permissive decoder. Whitespace is ignored anywhere,
 /// padding may only start after two or three symbols, and data after padding
 /// keeps being consumed (but not emitted) exactly like contrib.
+///
+/// PostgreSQL commit `7f81519ec3` makes data after padding an error, but that
+/// change was deliberately not backpatched: contrib 15–19 still accepts it.
+/// Keeping the old behaviour preserves drop-in compatibility; revisit this
+/// when PostgreSQL 20 becomes a supported target.
 fn base64_decode(src: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(src.len() * 3 / 4);
     let mut buf = 0u32;

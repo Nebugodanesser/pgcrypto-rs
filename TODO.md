@@ -37,7 +37,7 @@ committed**:
 - [x] Local checks: `cargo fmt --check`, clippy `-D warnings`,
       `cargo test --lib` (146), `cargo pgrx test` on PG 17 and PG 19 (146),
       and all three differentials on PG 15, 16, 17, 18 and 19.
-- [ ] Commit, push, wait for green CI.
+- [x] Commit, push, wait for green CI (all five majors green on `fef9bea`).
 
 Environment after a reboot (all `/tmp` artifacts may be gone):
 

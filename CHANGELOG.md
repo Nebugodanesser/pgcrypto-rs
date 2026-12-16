@@ -13,7 +13,9 @@
 - Add `.github/workflows/release.yml`: on a `v*` tag it builds `.deb` and
   `.rpm` packages for PostgreSQL 15–19, smoke-tests the `.deb` through
   `CREATE EXTENSION` and a representative function set, verifies the `.rpm`
-  file list, writes `SHA256SUMS` and attaches everything to the release.
+  file list, writes `SHA256SUMS` and attaches everything to the release
+  (creating it with generated notes when the tag has no release yet). The
+  manual-dispatch path was verified end-to-end: ten packages plus checksums.
 - `scripts/contrib-alias.sh` now also accepts distro packages that ship only
   the base `1.3` script plus a `1.3--1.4` upgrade (Debian PostgreSQL 18/19)
   instead of a direct `1.4` install script.

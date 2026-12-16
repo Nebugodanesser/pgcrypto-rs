@@ -325,7 +325,8 @@ implementations coexist on one server and one PG version:
 - [x] `.github/workflows/release.yml`: build `.deb`/`.rpm` for PostgreSQL
       15–19, smoke-test the `.deb` (`CREATE EXTENSION` + digest/PGP/crypt/
       armor calls), verify the `.rpm` file list, publish `SHA256SUMS`, and
-      attach the packages to the GitHub release on a `v*` tag
+      attach the packages to the GitHub release on a `v*` tag (creating the
+      release when needed); the manual-dispatch run was verified end-to-end
 
 ## Cross-version verification
 

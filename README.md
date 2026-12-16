@@ -1,6 +1,7 @@
 # pgcrypto (Rust)
 
 [![CI](https://github.com/Nebugodanesser/pgcrypto-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/Nebugodanesser/pgcrypto-rs/actions/workflows/ci.yml)
+[![Release packages](https://github.com/Nebugodanesser/pgcrypto-rs/actions/workflows/release.yml/badge.svg)](https://github.com/Nebugodanesser/pgcrypto-rs/actions/workflows/release.yml)
 
 A pure-Rust, drop-in replacement for PostgreSQL's contrib `pgcrypto` extension.
 
@@ -367,8 +368,10 @@ manual dispatch) it builds the `.deb` and `.rpm` for PostgreSQL 15–19, install
 the `.deb` on a throwaway cluster and runs `CREATE EXTENSION pgcrypto` plus
 digest/PGP/crypt/armor calls, checks the `.rpm` file list, writes
 `dist/SHA256SUMS`, and uploads all ten packages and the checksum file to the
-GitHub release. The assets attached to `v1.0.0` were produced with
-`scripts/package.sh` before the workflow existed.
+GitHub release (creating it with generated notes if the tag has none yet).
+The assets attached to `v1.0.0` were produced with `scripts/package.sh` before
+the workflow existed; a workflow run has been verified end-to-end with manual
+dispatch (artifacts and checksums).
 
 The metadata lives in `[package.metadata.deb]` and `[package.metadata.rpm]`
 in `Cargo.toml`:

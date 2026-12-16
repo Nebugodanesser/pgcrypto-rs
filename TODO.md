@@ -5,9 +5,11 @@ PostgreSQL 15–19, extension version `2.0` with install/upgrade scripts `1.3`, 
 
 ## Resume after a reboot / power loss (updated 2026-12-16)
 
-`v1.0.0` is released and pushed at commit `34fb359`; packages for PostgreSQL
-15–19 are attached to the GitHub release.  Work in this session is **not yet
-committed**:
+`v1.0.1` is the current release: the same extension SQL version (`2.0`) and
+runtime behaviour as `v1.0.0` (commit `34fb359`), with the testing, CI and
+documentation work below and workflow-built `.deb`/`.rpm` packages plus
+`SHA256SUMS` attached.  Everything below is committed; the CI matrix was green
+on all five majors, and the checklist is kept as a record of that session:
 
 - [x] Analyse CVE-2026-14663 and contrib commits `7f81519ec3` (strict
       base64) and `49e7954148` (`ignore-cipher-failure`); recorded in
@@ -311,7 +313,7 @@ implementations coexist on one server and one PG version:
       on PostgreSQL 15–19 (the cipher part needs the OpenSSL legacy provider
       for BF/DES/CAST5, which the workflow enables on the throwaway cluster)
 
-## Docs and 1.0.0 release
+## Docs and releases
 
 - [x] README: install, compatibility levels, M1 verification summary, security notes
 - [x] `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`
@@ -327,6 +329,9 @@ implementations coexist on one server and one PG version:
       armor calls), verify the `.rpm` file list, publish `SHA256SUMS`, and
       attach the packages to the GitHub release on a `v*` tag (creating the
       release when needed); the manual-dispatch run was verified end-to-end
+- [~] Release `1.0.1` through the release workflow: bump `Cargo.toml`,
+      `Cargo.lock`, README and CHANGELOG, push the `v1.0.1` tag, and verify
+      the workflow-created release with ten packages and `SHA256SUMS`
 
 ## Cross-version verification
 

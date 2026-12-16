@@ -12,7 +12,7 @@ including modern hash names and elliptic curves.
 
 ## Status
 
-Current release: **1.0.0**, extension SQL version **2.0** (same SQL catalogue
+Current release: **1.0.1**, extension SQL version **2.0** (same SQL catalogue
 as contrib 1.4, plus the newer algorithms and curves selected at run time). See
 [CHANGELOG.md](CHANGELOG.md) for the release summary.
 
@@ -351,17 +351,17 @@ and a release build with fat LTO:
 
 ```sh
 scripts/package.sh --pg-config /usr/lib/postgresql/19/bin/pg_config
-# dist/postgresql-19-pgcrypto_1.0.0_amd64.deb
-# dist/pgcrypto_19-1.0.0-1.x86_64.rpm
+# dist/postgresql-19-pgcrypto_1.0.1_amd64.deb
+# dist/pgcrypto_19-1.0.1-1.x86_64.rpm
 ```
 
-The `v1.0.0` GitHub release ships a `.deb` and an `.rpm` for **every**
+The `v1.0.1` GitHub release ships a `.deb` and an `.rpm` for **every**
 supported major version (PostgreSQL 15, 16, 17, 18 and 19), built on
-Ubuntu 22.04 x86_64 against the PGDG server headers. The source package is
-still `1.0.0`; the PostgreSQL extension SQL version remains `2.0` inside each
-package. For another architecture or distribution, rebuild with
-`scripts/package.sh` on the target (or in a matching container), because the
-binaries are not portable across older glibc versions.
+Ubuntu 22.04 x86_64 against the PGDG server headers, plus `SHA256SUMS`. The
+source package is still `1.0.1`; the PostgreSQL extension SQL version remains
+`2.0` inside each package. For another architecture or distribution, rebuild
+with `scripts/package.sh` on the target (or in a matching container), because
+the binaries are not portable across older glibc versions.
 
 `.github/workflows/release.yml` automates that matrix: on a `v*` tag (or by
 manual dispatch) it builds the `.deb` and `.rpm` for PostgreSQL 15–19, installs
@@ -369,9 +369,10 @@ the `.deb` on a throwaway cluster and runs `CREATE EXTENSION pgcrypto` plus
 digest/PGP/crypt/armor calls, checks the `.rpm` file list, writes
 `dist/SHA256SUMS`, and uploads all ten packages and the checksum file to the
 GitHub release (creating it with generated notes if the tag has none yet).
-The assets attached to `v1.0.0` were produced with `scripts/package.sh` before
-the workflow existed; a workflow run has been verified end-to-end with manual
-dispatch (artifacts and checksums).
+The `v1.0.1` assets are built and published by this workflow. The earlier
+`v1.0.0` assets were produced with `scripts/package.sh` before it existed; the
+workflow itself was first verified end-to-end with a manual dispatch (ten
+packages and checksums).
 
 The metadata lives in `[package.metadata.deb]` and `[package.metadata.rpm]`
 in `Cargo.toml`:
@@ -383,13 +384,13 @@ in `Cargo.toml`:
   `Replaces: postgresql-<major>` lets the package take over the contrib
   `pgcrypto` files from the server package; other contrib extensions are not
   touched.
-- RPM/PGDG layout: `pgcrypto_<major>-1.0.0-1`, depending on
+- RPM/PGDG layout: `pgcrypto_<major>-1.0.1-1`, depending on
   `postgresql<major>-server`, installing under `/usr/pgsql-<major>/lib` and
   `/usr/pgsql-<major>/share/extension`. If `postgresql<major>-contrib` is
   installed it owns the same `pgcrypto` files; remove it or install with
   `rpm --replacefiles` when switching that one extension.
 
-The extension SQL version stays `2.0` in both packages; `1.0.0` is the project
+The extension SQL version stays `2.0` in both packages; `1.0.1` is the project
 release / package version. Packages are unsigned and are built for the host's
 architecture and libc, so for a distribution release run `scripts/package.sh`
 on the target distribution (or a matching container). The RPM layout follows

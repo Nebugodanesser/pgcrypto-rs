@@ -1,6 +1,21 @@
 # Changelog
 
-## [Unreleased]
+## [1.0.1] - 2026-12-16
+
+Packaging, testing and CI release: the extension SQL version stays `2.0` and
+runtime behaviour is unchanged.
+
+### Packaging and release
+
+- Publish the `v1.0.1` `.deb` and `.rpm` packages for PostgreSQL 15–19 from
+  `.github/workflows/release.yml` instead of building them by hand, with the
+  ten packages and `SHA256SUMS` attached to the GitHub release.
+- The workflow now creates the GitHub release when a freshly pushed tag has
+  none, refuses to publish when the tag does not match `Cargo.toml`, and
+  serialises duplicate release runs.
+- Verify the release workflow end-to-end with a manual dispatch: all five
+  package jobs, the deb smoke test, the rpm file listing, the checksum file
+  and the artifact download passed.
 
 ### Testing and CI
 
@@ -30,8 +45,9 @@
   fallback, and `ignore-cipher-failure` is accepted but inert.
 - Record that the strict-Base64 change is intentionally not adopted while
   PostgreSQL 15–19 remain supported.
-- List the `v1.0.0` packages for all supported majors (PostgreSQL 15–19) and
-  the build-platform caveat for `.rpm` files.
+- List the packages for all supported majors (PostgreSQL 15–19), now with
+  `SHA256SUMS` from the release workflow, and the build-platform caveat for
+  `.rpm` files.
 
 ## [1.0.0] - 2026-12-15
 

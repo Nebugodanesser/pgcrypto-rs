@@ -999,6 +999,52 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
     }
 
     #[pg_test]
+    fn trusted_extension_keeps_contrib_privileges() {
+        // contrib marks pgcrypto `trusted = true`, so a database owner can
+        // install it without superuser rights. The flag must match for every
+        // shipped version, not just the default one.
+        assert_eq!(
+            query_text(
+                "SELECT bool_and(trusted)::text FROM pg_available_extension_versions \
+                 WHERE name = 'pgcrypto'"
+            ),
+            "true"
+        );
+
+        // contrib's scripts issue no GRANTs: the 37 functions rely on the
+        // default PUBLIC EXECUTE privilege (proacl IS NULL) and belong to the
+        // extension. An explicit ACL would silently break callers that rely
+        // on the default. Restrict to the extension's own schema: a
+        // `cargo pgrx test` install also registers the `tests` schema
+        // functions as extension members.
+        assert_eq!(
+            query_text(
+                "SELECT count(*)::text FROM pg_proc p \
+                 JOIN pg_depend d ON d.classid = 'pg_proc'::regclass \
+                   AND d.objid = p.oid AND d.deptype = 'e' \
+                 WHERE d.refclassid = 'pg_extension'::regclass \
+                   AND d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pgcrypto') \
+                   AND p.pronamespace = \
+                       (SELECT extnamespace FROM pg_extension WHERE extname = 'pgcrypto')"
+            ),
+            "37"
+        );
+        assert_eq!(
+            query_text(
+                "SELECT count(*)::text FROM pg_proc p \
+                 JOIN pg_depend d ON d.classid = 'pg_proc'::regclass \
+                   AND d.objid = p.oid AND d.deptype = 'e' \
+                 WHERE d.refclassid = 'pg_extension'::regclass \
+                   AND d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pgcrypto') \
+                   AND p.pronamespace = \
+                       (SELECT extnamespace FROM pg_extension WHERE extname = 'pgcrypto') \
+                   AND p.proacl IS NOT NULL"
+            ),
+            "0"
+        );
+    }
+
+    #[pg_test]
     fn gen_random_bytes_length() {
         assert_eq!(
             query_text("SELECT octet_length(gen_random_bytes(16))::text"),

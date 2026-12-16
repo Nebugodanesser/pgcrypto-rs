@@ -146,7 +146,11 @@ Legend: `[x]` done, `[~]` in progress, `[ ]` pending, `[!]` blocked upstream.
 - [x] Argument names: `proargnames IS NULL`, matching contrib
       (pgrx emits names by default; the finalize block recreates the functions)
 - [x] `gen_random_uuid()` is `VOLATILE PARALLEL SAFE` *without* `STRICT`
-- [ ] `GRANT EXECUTE` behavior for `trusted = true`
+- [x] `GRANT EXECUTE` behavior for `trusted = true`: contrib's scripts issue
+      no grants, the 37 functions rely on the default PUBLIC EXECUTE
+      (`proacl IS NULL`) and the control file keeps `trusted = true` for
+      every shipped version; covered by
+      `trusted_extension_keeps_contrib_privileges` and `catalog_diff`
 - [x] Verified automatically by `scripts/differential.sh` (`catalog_diff`)
 
 ## Test coverage matrix

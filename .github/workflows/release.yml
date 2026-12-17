@@ -96,6 +96,8 @@ jobs:
           rpm -qlp dist/pgcrypto_${{ matrix.pg }}-*.rpm | grep -q \
             "/usr/pgsql-${{ matrix.pg }}/share/extension/pgcrypto--2.0.sql"
           rpm -qlp dist/pgcrypto_${{ matrix.pg }}-*.rpm | grep -q \
+            "/usr/pgsql-${{ matrix.pg }}/share/extension/pgcrypto--2.1.sql"
+          rpm -qlp dist/pgcrypto_${{ matrix.pg }}-*.rpm | grep -q \
             "/usr/pgsql-${{ matrix.pg }}/share/extension/pgcrypto.control"
           rpm -qlp dist/pgcrypto_${{ matrix.pg }}-*.rpm | grep -q \
             "/usr/pgsql-${{ matrix.pg }}/lib/pgcrypto.so"

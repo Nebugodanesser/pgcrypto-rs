@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """Generate the SQL install scripts for the legacy extension versions.
 
-`pgcrypto--2.0.sql` is produced by pgrx from `#[pg_extern]`; the final
-catalogue is then reshaped to contrib's exact signatures by the
-`contrib_catalog_parity` block in `src/lib.rs`.  Versions 1.3 and 1.4 have the
-same catalogue as 2.0, except that 1.4 added `fips_mode()` and 1.3 predates it,
-so the legacy scripts are derived from that same block instead of duplicating
-it by hand.
+The generated base script for the current default version comes from pgrx and
+`#[pg_extern]`; the final catalogue is then reshaped to contrib's exact
+signatures by the `contrib_catalog_parity` block in `src/lib.rs`.
+`sql/pgcrypto--2.0.sql` is the frozen 2.0 base script (37 contrib
+functions); its catalogue is the same as 1.4, which added `fips_mode()` over
+1.3.  Those legacy scripts are derived from the same block instead of
+duplicating it by hand.  The 2.0--2.1 upgrade script is note-only until the
+extension-only signing API is added.
 
-The `legacy_sql_is_up_to_date` test re-runs this generator in memory and fails
-when the checked-in files have drifted; run this script to refresh them.
+The `sql_scripts_match_the_catalog_parity_block` test fails when a checked-in
+script and the Rust definitions drift apart; run this script to refresh the
+generated ones.
 """
 
 from __future__ import annotations
@@ -90,11 +93,17 @@ def generate() -> dict[str, str]:
 -- functions.
 """
 
+    upgrade_21 = """-- Version 2.1 is reserved for the extension-only OpenPGP signing and
+-- verification API.  No signing functions are added yet, so this upgrade only
+-- records the version change; the 2.0 catalogue stays frozen and unchanged.
+"""
+
     return {
         "pgcrypto--1.3.sql": install_script("1.3", without_fips),
         "pgcrypto--1.4.sql": install_script("1.4", statements),
         "pgcrypto--1.3--1.4.sql": upgrade_script("1.3", "1.4", [], upgrade_14),
         "pgcrypto--1.4--2.0.sql": upgrade_script("1.4", "2.0", [], upgrade_20),
+        "pgcrypto--2.0--2.1.sql": upgrade_script("2.0", "2.1", [], upgrade_21),
     }
 
 

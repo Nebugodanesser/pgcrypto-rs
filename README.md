@@ -23,7 +23,10 @@ including modern hash names and elliptic curves.
 
 Current release: **1.0.1**, extension SQL version **2.0** (same SQL catalogue
 as contrib 1.4, plus the newer algorithms and curves selected at run time). See
-[CHANGELOG.md](CHANGELOG.md) for the release summary.
+[CHANGELOG.md](CHANGELOG.md) for the release summary. The `main` branch is in
+development for **1.1.0**: it defaults to extension SQL version **2.1**, while
+the contrib-compatible `2.0` script remains frozen and installable with
+`CREATE EXTENSION pgcrypto VERSION '2.0'`.
 
 Milestone M1 is complete:
 
@@ -124,11 +127,16 @@ Milestone M7 is complete — install and upgrade scripts:
 
 - `pgcrypto--1.3.sql` and `pgcrypto--1.4.sql` install the same catalogue at the
   contrib versions, and `pgcrypto--1.3--1.4.sql` adds `fips_mode()`
-- `pgcrypto--1.4--2.0.sql` only records the version bump: 2.0 adds no SQL
-  functions, so a database created at 1.3 or 1.4 upgrades in place and keeps
-  its objects
-- the scripts are generated from the catalogue block in `src/lib.rs` by
-  `scripts/gen-legacy-sql.py`, and a test fails if they drift
+- `pgcrypto--2.0.sql` is the frozen 2.0 base script with the exact contrib 1.4
+  catalogue (37 functions), and `pgcrypto--1.4--2.0.sql` only records the
+  version bump: 2.0 adds no SQL functions, so a database created at 1.3 or 1.4
+  upgrades in place and keeps its objects
+- `pgcrypto--2.0--2.1.sql` currently only records the bump to the default 2.1
+  version; the extension-only signing functions will be added there during
+  1.1 development without touching the 2.0 surface
+- the legacy scripts are generated from the catalogue block in `src/lib.rs` by
+  `scripts/gen-legacy-sql.py`, and tests fail if the scripts or the frozen 2.0
+  catalogue drift
 
 Contrib's own regression suite passes in full: all 25 tests in
 `contrib/pgcrypto/sql` on PostgreSQL 19, run by `scripts/regress.sh` and in CI.
@@ -253,8 +261,9 @@ differential script.
 ## Compatibility
 
 - PostgreSQL 15, 16, 17, 18 and 19.
-- Extension version `2.0` by default, with upgrade scripts for the contrib
-  versions `1.3` and `1.4`.
+- Extension version `2.1` by default on `main` (the upcoming 1.1.0 line), with
+  the frozen `2.0` script still installable and upgrade paths from the contrib
+  versions `1.3` and `1.4` as well as from `2.0`.
 - Function catalog attributes (volatility, strictness, parallel safety) follow
   contrib unless a difference is documented.
 - `pgcrypto.builtin_crypto_enabled` (`on`/`off`/`fips`, `SUSET`) is present
@@ -340,8 +349,8 @@ supported target.
 cargo pgrx init --pg19 "$(command -v pg_config)"
 cargo pgrx test pg19
 # `test` leaves a test-only SQL script installed; reinstall cleanly afterwards.
-# Unlike plain `cargo pgrx install`, this also installs the 1.3 and 1.4 base
-# scripts (pgrx only writes 2.0 and the upgrade scripts from sql/).
+# Unlike plain `cargo pgrx install`, this also installs the 1.3, 1.4 and 2.0
+# base scripts (pgrx only writes 2.1 and the upgrade scripts from sql/).
 # Add `--release` before `--pg-config` for an optimised build (benchmarks).
 scripts/install.sh --pg-config "$(command -v pg_config)"
 ```
@@ -373,8 +382,10 @@ scripts/package.sh --pg-config /usr/lib/postgresql/19/bin/pg_config
 The `v1.0.1` GitHub release ships a `.deb` and an `.rpm` for **every**
 supported major version (PostgreSQL 15, 16, 17, 18 and 19), built on
 Ubuntu 22.04 x86_64 against the PGDG server headers, plus `SHA256SUMS`. The
-source package is still `1.0.1`; the PostgreSQL extension SQL version remains
-`2.0` inside each package. For another architecture or distribution, rebuild
+source package is still `1.0.1`; the published `v1.0.1` packages contain the
+PostgreSQL extension SQL version `2.0`. The `main` branch and packages built
+from it during 1.1 development default to SQL version `2.1` and also ship the
+frozen `2.0` script. For another architecture or distribution, rebuild
 with `scripts/package.sh` on the target (or in a matching container), because
 the binaries are not portable across older glibc versions.
 
@@ -395,7 +406,8 @@ in `Cargo.toml`:
 - Debian/Ubuntu layout: `postgresql-<major>-pgcrypto`, depending on
   `postgresql-<major>`, installing `/usr/lib/postgresql/<major>/lib/pgcrypto.so`
   and the extension SQL scripts under `/usr/share/postgresql/<major>/extension/`
-  (including the base 1.3 and 1.4 scripts, which pgrx does not copy by itself).
+  (including the base 1.3, 1.4 and frozen 2.0 scripts, which pgrx does not copy
+  by itself).
   `Replaces: postgresql-<major>` lets the package take over the contrib
   `pgcrypto` files from the server package; other contrib extensions are not
   touched.
@@ -405,36 +417,44 @@ in `Cargo.toml`:
   installed it owns the same `pgcrypto` files; remove it or install with
   `rpm --replacefiles` when switching that one extension.
 
-The extension SQL version stays `2.0` in both packages; `1.0.1` is the project
+The published `1.0.1` packages use SQL version `2.0`; `1.0.1` is the project
 release / package version. SQL version `2.1` (OpenPGP signing and
-verification) is in development and will ship in the `1.1.0` release line;
-the 2.0 packages and API are unaffected. Packages are unsigned and are built
+verification) is in development on `main` and will ship in the `1.1.0` release
+line; the frozen 2.0 API remains available both in the 1.0.1 packages and in
+1.1 installations. Packages are unsigned and are built
 for the host's architecture and libc, so for a distribution release run
 `scripts/package.sh` on the target distribution (or a matching container).
 The RPM layout follows the PGDG `/usr/pgsql-<major>` convention.
 
 ### Versions and upgrades
 
-The extension installs as version `2.0`, whose SQL catalogue is identical to
-contrib 1.4's (all 37 functions, same signatures and attributes). The legacy
+The extension installs as version `2.1` by default on `main`. Version `2.0`
+is frozen with the exact contrib 1.4 catalogue (all 37 functions, same
+signatures and attributes); 2.1 currently keeps that catalogue and will add
+the extension-only signing functions during 1.1 development. The legacy
 scripts let a database pin the old version and upgrade in place:
 
 ```sh
 psql -c "CREATE EXTENSION pgcrypto VERSION '1.3'"   # like contrib before 1.4
-psql -c "ALTER EXTENSION pgcrypto UPDATE TO '2.0'"  # runs 1.3->1.4->2.0
+psql -c "ALTER EXTENSION pgcrypto UPDATE TO '2.1'"  # runs 1.3->1.4->2.0->2.1
+psql -c "CREATE EXTENSION pgcrypto VERSION '2.0'"   # frozen 2.0 surface
 ```
 
 `sql/pgcrypto--1.4--2.0.sql` only records the version change: the Rust
 implementation does not add SQL functions, so the new hashes, ciphers, curves
-and key formats are picked at run time. `sql/pgcrypto--1.3--1.4.sql` adds
-`fips_mode()` exactly like contrib's script.
+and key formats are picked at run time. `sql/pgcrypto--2.0--2.1.sql` currently
+does the same; it is the file where the 2.1 signing functions will be added.
+`sql/pgcrypto--1.3--1.4.sql` adds `fips_mode()` exactly like contrib's script.
+`sql/pgcrypto--2.0.sql` is the frozen base 2.0 script generated by pgrx with
+the `contrib_catalog_parity` block applied.
 
-`scripts/gen-legacy-sql.py` derives the 1.3 and 1.4 install scripts from the
-same `contrib_catalog_parity` block that shapes the 2.0 catalogue, and the
+`scripts/gen-legacy-sql.py` derives the 1.3 and 1.4 install scripts and the
+version-bump upgrade scripts from the `contrib_catalog_parity` block, and the
 `sql_scripts_match_the_catalog_parity_block` test fails when a checked-in
 script and the Rust definitions drift apart. `scripts/test-upgrade.sh` creates
-a database at 1.3, upgrades it through 1.4 to 2.0, checks the second path from
-1.4, and compares both catalogues with a fresh 2.0 install:
+a database at 1.3 and upgrades it through 1.4 and 2.0 to 2.1, checks the
+1.4 -> 2.1 and 2.0 -> 2.1 paths separately, and compares every catalogue with
+a fresh 2.1 install:
 
 ```sh
 PGHOST=/tmp/pglegacy/sock PGPORT=5498 PGUSER=user scripts/test-upgrade.sh
@@ -572,10 +592,12 @@ ECDH curve rPGP supports. Brainpool curves are tracked as an upstream
 dependency: rPGP rejects them, so the parser refuses them too rather than
 silently accepting a key it cannot use.
 
-For M7 `scripts/test-upgrade.sh` installs the extension at 1.3, upgrades it
-through 1.4 to 2.0, repeats the direct 1.4 -> 2.0 step, and compares both
-catalogues with a fresh 2.0 install. The `sql_scripts_match_the_catalog_parity_block`
-test keeps the checked-in legacy scripts in sync with the Rust definitions.
+`scripts/test-upgrade.sh` installs the extension at 1.3, upgrades it through
+1.4 and 2.0 to 2.1, repeats the direct 1.4 -> 2.1 and 2.0 -> 2.1 steps, and
+compares every catalogue with a fresh 2.1 install. The
+`sql_scripts_match_the_catalog_parity_block` test keeps the checked-in legacy
+scripts in sync with the Rust definitions and checks that the frozen 2.0
+script contains exactly the 37 contrib functions.
 
 See `TODO.md` for the detailed checklist.
 

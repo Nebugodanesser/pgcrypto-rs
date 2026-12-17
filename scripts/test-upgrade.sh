@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
-# Test the extension's install and upgrade path for the legacy versions.
+# Test the extension's install and upgrade path for the older versions.
 #
 #   * CREATE EXTENSION pgcrypto VERSION '1.3' -> ALTER EXTENSION ... UPDATE TO
-#     '2.0' (through 1.3--1.4--2.0), like a database restored from an old
+#     '2.1' (through 1.3--1.4--2.0--2.1), like a database restored from an old
 #     contrib installation
-#   * CREATE EXTENSION pgcrypto VERSION '1.4' -> update to 2.0
-#   * the catalogue after each path is identical to a fresh 2.0 install
+#   * CREATE EXTENSION pgcrypto VERSION '1.4' -> update to 2.1
+#   * CREATE EXTENSION pgcrypto VERSION '2.0' -> update to 2.1
+#   * the catalogue after each path is identical to a fresh 2.1 install
 #
 # Prerequisites:
 #   * a running PostgreSQL with the extension installed; use
-#     scripts/install.sh, which also installs the 1.3 and 1.4 base scripts
-#     (cargo pgrx install only writes 2.0 and the upgrade scripts)
+#     scripts/install.sh, which also installs the 1.3, 1.4 and 2.0 base
+#     scripts (cargo pgrx install only writes 2.1 and the upgrade scripts)
 #   * superuser access (defaults to `sudo -u postgres psql`)
 #
 # Honour PGHOST/PGPORT/PGUSER to target a throwaway cluster.
@@ -30,7 +31,7 @@ fi
 [[ -n ${PGUSER:-} ]] && psql+=(-U "$PGUSER")
 
 sharedir=$("${PG_CONFIG:-pg_config}" --sharedir)
-for version in 1.3 1.4; do
+for version in 1.3 1.4 2.0; do
     if [[ ! -f $sharedir/extension/pgcrypto--$version.sql ]]; then
         echo "error: $sharedir/extension/pgcrypto--$version.sql is missing" >&2
         echo "       run 'scripts/install.sh' instead of plain 'cargo pgrx install'" >&2
@@ -60,7 +61,7 @@ catalogue() { # db
         ORDER BY 1, 2"
 }
 
-for db in pgcrypto_upgrade_13 pgcrypto_upgrade_14 pgcrypto_upgrade_fresh; do
+for db in pgcrypto_upgrade_13 pgcrypto_upgrade_14 pgcrypto_upgrade_20 pgcrypto_upgrade_fresh; do
     run postgres "DROP DATABASE IF EXISTS $db" 2>/dev/null
     run postgres "CREATE DATABASE $db"
 done
@@ -78,27 +79,37 @@ check_version pgcrypto_upgrade_13 1.3
     ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad ]] \
     || fail "digest() does not work at version 1.3"
 
-# Chained upgrade 1.3 -> 1.4 -> 2.0.
-run pgcrypto_upgrade_13 "ALTER EXTENSION pgcrypto UPDATE TO '2.0'"
-check_version pgcrypto_upgrade_13 2.0
+# Chained upgrade 1.3 -> 1.4 -> 2.0 -> 2.1.
+run pgcrypto_upgrade_13 "ALTER EXTENSION pgcrypto UPDATE TO '2.1'"
+check_version pgcrypto_upgrade_13 2.1
 [[ $(scalar pgcrypto_upgrade_13 "SELECT fips_mode()") == f ]] \
-    || fail "fips_mode() is missing after the 1.3 -> 2.0 upgrade"
+    || fail "fips_mode() is missing after the 1.3 -> 2.1 upgrade"
 
-# 1.4 already has fips_mode(); the only step left is the 1.4 -> 2.0 bump.
+# 1.4 already has fips_mode(); update through 2.0 to 2.1.
 run pgcrypto_upgrade_14 "CREATE EXTENSION pgcrypto VERSION '1.4'"
 check_version pgcrypto_upgrade_14 1.4
 [[ $(scalar pgcrypto_upgrade_14 "SELECT fips_mode()") == f ]] \
     || fail "fips_mode() is missing at version 1.4"
-run pgcrypto_upgrade_14 "ALTER EXTENSION pgcrypto UPDATE TO '2.0'"
-check_version pgcrypto_upgrade_14 2.0
+run pgcrypto_upgrade_14 "ALTER EXTENSION pgcrypto UPDATE TO '2.1'"
+check_version pgcrypto_upgrade_14 2.1
+
+# 2.0 is frozen and can be installed directly; 2.0--2.1 only bumps the version.
+run pgcrypto_upgrade_20 "CREATE EXTENSION pgcrypto VERSION '2.0'"
+check_version pgcrypto_upgrade_20 2.0
+run pgcrypto_upgrade_20 "ALTER EXTENSION pgcrypto UPDATE TO '2.1'"
+check_version pgcrypto_upgrade_20 2.1
 
 run pgcrypto_upgrade_fresh "CREATE EXTENSION pgcrypto"
-check_version pgcrypto_upgrade_fresh 2.0
+check_version pgcrypto_upgrade_fresh 2.1
 
 catalogue pgcrypto_upgrade_fresh >"$tmp/fresh"
 catalogue pgcrypto_upgrade_13 >"$tmp/from13"
 catalogue pgcrypto_upgrade_14 >"$tmp/from14"
+catalogue pgcrypto_upgrade_20 >"$tmp/from20"
 diff -u "$tmp/fresh" "$tmp/from13" || fail "catalogue differs after the 1.3 upgrade"
 diff -u "$tmp/fresh" "$tmp/from14" || fail "catalogue differs after the 1.4 upgrade"
+diff -u "$tmp/fresh" "$tmp/from20" || fail "catalogue differs after the 2.0 upgrade"
+[[ $(wc -l <"$tmp/fresh") == 37 ]] \
+    || fail "fresh 2.1 install has $(wc -l <"$tmp/fresh") functions, expected 37"
 
-echo "NOTICE:  upgrade path verified: 1.3 -> 2.0, 1.4 -> 2.0, catalogue identical ($(wc -l <"$tmp/fresh") functions)"
+echo "NOTICE:  upgrade path verified: 1.3 -> 2.1, 1.4 -> 2.1, 2.0 -> 2.1, catalogue identical ($(wc -l <"$tmp/fresh") functions)"

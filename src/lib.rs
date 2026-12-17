@@ -710,6 +710,29 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
             script("pgcrypto--1.4--2.0.sql").is_empty(),
             "sql/pgcrypto--1.4--2.0.sql should not create anything"
         );
+        assert!(
+            script("pgcrypto--2.0--2.1.sql").is_empty(),
+            "sql/pgcrypto--2.0--2.1.sql should not create anything yet"
+        );
+        let v20 = std::fs::read_to_string(format!("{manifest}/sql/pgcrypto--2.0.sql"))
+            .expect("frozen 2.0 script");
+        assert!(
+            !v20.contains("FUNCTION tests.") && v20.contains("gen_random_uuid"),
+            "sql/pgcrypto--2.0.sql must be the clean frozen 2.0 script"
+        );
+        let v20_functions = v20
+            .lines()
+            .filter(|line| {
+                line.starts_with("CREATE FUNCTION ")
+                    || line.starts_with("CREATE OR REPLACE FUNCTION ")
+            })
+            .count();
+        assert_eq!(
+            v20_functions,
+            block.len(),
+            "sql/pgcrypto--2.0.sql must contain exactly the contrib catalogue"
+        );
+        assert_eq!(block.len(), 37, "the contrib catalogue is 37 functions");
     }
 
     /// The `debug=1` NOTICEs contrib's decrypt path emits, captured through

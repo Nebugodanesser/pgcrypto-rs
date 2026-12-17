@@ -3,17 +3,20 @@
 ## Supported versions
 
 The extension follows the PostgreSQL server: it is supported on PostgreSQL 15,
-16, 17, 18 and 19, where each release line of `pgcrypto` (extension version
-`2.0`) is maintained as long as its server major is.
+16, 17, 18 and 19, where each release line of `pgcrypto` is maintained as long
+as its server major is.
 
 | Extension | PostgreSQL | Supported |
 | --------- | ---------- | --------- |
-| 2.0       | 15 – 19    | yes       |
+| 2.0       | 15 – 19    | yes (release 1.0.x, frozen) |
+| 2.1       | 15 – 19    | development branch (release 1.1.0) |
 | 1.3, 1.4  | 15 – 19    | upgrade path only, same code |
 
 The `1.3` and `1.4` scripts install the same SQL catalogue as `2.0` and exist so
 that databases created by contrib, or by an older release of this extension,
 can be upgraded in place. They do not select a different implementation.
+`2.0` is frozen at the 37 contrib functions; `2.1` is the development line for
+the extension-only signing API and keeps the `2.0` objects intact.
 
 ## Reporting a vulnerability
 

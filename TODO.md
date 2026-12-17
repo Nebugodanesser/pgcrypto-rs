@@ -356,11 +356,16 @@ Legend as above: `[x]` done, `[~]` in progress, `[ ]` pending, `[!]` blocked.
 - [x] Add a prominent README warning that the new signing API is incompatible
       with contrib and that SQL 2.0 stays unchanged
 - [x] Update `TODO.md` with the 1.1.0 / 2.1 plan (this section)
-- [ ] rPGP 0.22.1 spike outside the main tree: V4 Ed25519 sign/verify on
+- [x] rPGP 0.22.1 spike outside the main tree: V4 Ed25519 sign/verify on
       `tests/keys/cv25519.sec.gpg`, protected-key handling, signing subkey
       selection, two-way GnuPG interop; record what rPGP provides and what must
-      be local (as was done for RSA PKESK / ElGamal)
-- [ ] Update `docs/signing.md` with spike results and final algorithm split
+      be local (as was done for RSA PKESK / ElGamal).  Also verified RSA,
+      protected Ed25519, signing subkey and ECDSA P-256/384/521 with GnuPG
+      in both directions; found the per-curve minimum hash rule (P-384 needs
+      SHA-384, P-521 needs SHA-512)
+- [x] Update `docs/signing.md` with spike results and final algorithm split
+      (rPGP covers Ed25519/RSA/ECDSA signing and verification; framing, key
+      selection, options, errors and versioning stay ours)
 
 ### Stage 1 — SQL versioning 2.0 -> 2.1
 

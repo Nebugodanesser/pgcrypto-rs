@@ -176,6 +176,52 @@ any existing contrib message. The implementation must cover at least:
   implementation chooses deterministic ECDSA; this must be documented and
   tested before release).
 
+## Spike results (rPGP 0.22.1, 2026-12-17)
+
+A throwaway spike outside the repository (`/tmp/opencode/spike`) exercised
+rPGP 0.22.1 against GnuPG 2.2.27. Keys used: `tests/keys/cv25519.sec.gpg`,
+`rsa2048.sec.gpg`, `rsa2048-protected.sec.gpg`, plus temporary GnuPG keys
+(temporary means not yet added to `tests/keys/`): Ed25519 with a passphrase,
+Ed25519 with a cert-only primary and signing-only subkey, and ECDSA P-256,
+P-384 and P-521.
+
+Findings:
+
+- rPGP parses the V4 secret/public key blocks and exposes primary keys and
+  secret subkeys as `SigningKey`; signing with a protected secret key works
+  with the correct password, and fails with an empty or wrong password.
+- `MessageBuilder::sign(&key, Password, HashAlgorithm)` produces a binary
+  signed message (one-pass signature, literal data, signature packet) that
+  `gpg --verify` accepts for Ed25519, RSA, ECDSA P-256/384/521 and a signing
+  subkey. Passing the subkey's `SecretSubkey` signs with the subkey; the
+  resulting signature verifies with that subkey's public material.
+- Reverse direction works too: `gpg --sign` (compressed by default) is parsed
+  with `Message::from_bytes(...).decompress()` and verified after reading the
+  payload with `as_data_vec()`; this succeeds for Ed25519 (unprotected and
+  protected), ECDSA P-256/384/521, RSA and signing subkeys.
+- rPGP enforces a minimum hash size per curve: P-256 accepted SHA-256, P-384
+  rejected SHA-256 and accepted SHA-384, P-521 accepted SHA-512. We will
+  validate `digest-algo` against the key curve instead of surfacing rPGP's
+  low-level error; defaults will be SHA-256 (RSA, P-256, Ed25519), SHA-384
+  (P-384) and SHA-512 (P-521).
+- Key flags (`KeyFlags::sign()`) are available from the self-certification
+  (`details.users[].signatures`) and from subkey binding signatures
+  (`subkey.signatures`), which is enough to select the primary key or a
+  signing subkey and reject encryption-only/ambiguous keys.
+- rPGP does not check key expiration, revocation or trust during data
+  signature verification; these are out of scope for the SQL API and will be
+  documented as such.
+- Wrong-password and corrupt-secret-key errors from rPGP are generic (`IO
+  error: invalid input`). The SQL layer must map them to stable extension
+  errors, and, if we need to distinguish a wrong password from a corrupt key
+  packet, validate the secret-key protection ourselves (as the existing key
+  parser already does for contrib parity).
+
+Conclusion: rPGP can cover the MVP signing algorithms (Ed25519 legacy, RSA,
+ECDSA P-256/384/521) for both directions, including protected keys and
+signing subkeys. Packet framing, options, key selection, error mapping and
+versioning remain ours, consistent with the existing PGP implementation.
+
 ## Implementation slices
 
 1. Design review and rPGP spike on existing Ed25519 keys plus GnuPG

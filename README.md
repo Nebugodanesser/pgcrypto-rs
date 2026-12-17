@@ -10,6 +10,15 @@ The extension is deliberately named **`pgcrypto`**: `CREATE EXTENSION pgcrypto`,
 contrib module uses. The long-term goal is a superset of the contrib API,
 including modern hash names and elliptic curves.
 
+> **New API in development — not compatible with contrib.**
+> The upcoming 1.1 line will add OpenPGP signing and verification
+> (`pgp_sign*` / `pgp_verify*`, including ECDSA and Ed25519) as extension SQL
+> version **2.1**. These functions do not exist in contrib `pgcrypto`. A
+> database that uses them cannot be downgraded or restored against contrib.
+> The existing `2.0` surface stays unchanged and contrib-compatible; see
+> [docs/signing.md](docs/signing.md) for the design and the official
+> PostgreSQL `pgcrypto` documentation links.
+
 ## Status
 
 Current release: **1.0.1**, extension SQL version **2.0** (same SQL catalogue
@@ -105,9 +114,11 @@ rule are all in `src/pgp/elgamal.rs` and `src/pgp/key.rs`. Encryption computes
 `m = c2·(c1^x)^(p-2) mod p`, rejects a zero shared value, verifies the session
 key checksum and length (`Session key too big` above 32 bytes), and requires
 the PKESK to end after the second MPI. The secret key's checksum/SHA-1
-protection is verified locally with the same failures as contrib. Signing and
-verification are out of scope: contrib's `pgcrypto` exposes no signature
-functions, so there is nothing to be compatible with.
+protection is verified locally with the same failures as contrib. Contrib's
+`pgcrypto` exposes no signature functions, so signing and verification are not
+part of the contrib compatibility surface. They are being added as an
+extension-only SQL 2.1 API in the 1.1 development line; see
+[docs/signing.md](docs/signing.md).
 
 Milestone M7 is complete — install and upgrade scripts:
 
@@ -250,6 +261,10 @@ differential script.
   with contrib's semantics; without OpenSSL, `fips` is equivalent to `on`.
 - The implementation does not link OpenSSL. `fips_mode()` therefore always
   returns `false`; this is intentional and documented.
+- The planned SQL `2.1` signing API (`pgp_sign*` / `pgp_verify*`) is a new
+  extension-only API that does not exist in contrib. It is a one-way superset:
+  keep portable schemas on the `2.0` surface, because a database using `2.1`
+  functions cannot run on contrib `pgcrypto`.
 
 Because the extension occupies the same files as contrib `pgcrypto`, the two
 cannot be installed side by side. On Debian/Ubuntu, use `dpkg-divert` for
@@ -391,10 +406,12 @@ in `Cargo.toml`:
   `rpm --replacefiles` when switching that one extension.
 
 The extension SQL version stays `2.0` in both packages; `1.0.1` is the project
-release / package version. Packages are unsigned and are built for the host's
-architecture and libc, so for a distribution release run `scripts/package.sh`
-on the target distribution (or a matching container). The RPM layout follows
-the PGDG `/usr/pgsql-<major>` convention.
+release / package version. SQL version `2.1` (OpenPGP signing and
+verification) is in development and will ship in the `1.1.0` release line;
+the 2.0 packages and API are unaffected. Packages are unsigned and are built
+for the host's architecture and libc, so for a distribution release run
+`scripts/package.sh` on the target distribution (or a matching container).
+The RPM layout follows the PGDG `/usr/pgsql-<major>` convention.
 
 ### Versions and upgrades
 

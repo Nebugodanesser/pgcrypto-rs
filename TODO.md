@@ -2,6 +2,9 @@
 
 Target: drop-in `pgcrypto` replacement, MIT, pure Rust where possible, pgrx 0.20.1,
 PostgreSQL 15–19, extension version `2.0` with install/upgrade scripts `1.3`, `1.4`, `2.0`.
+Next release `1.1.0` adds the extension-only signing API as SQL version `2.1`
+(see "Signing and verification — 1.1.0" below); `2.0` stays frozen and
+contrib-compatible.
 
 ## Resume after a reboot / power loss (updated 2026-12-16)
 
@@ -241,8 +244,9 @@ where contrib supports the same feature.
 - [x] PKESK v3 framing, session-key checksum, contrib's option and error parity
 - [x] Two-way differential against contrib (`scripts/differential-pgp-pubkey.sh`)
 - [x] pg_test coverage: RSA/ElGamal/ECDH round-trips, protected keys, error paths
-- [ ] ECDSA / EdDSA key parsing is done; signing is out of scope (contrib has
-      no signature functions)
+- [x] ECDSA / EdDSA key parsing is done
+- [~] ECDSA / EdDSA signing is being added as extension-only SQL 2.1 API in
+      1.1.0 (contrib has no signature functions); see the signing section below
 - [!] Brainpool P256r1/P384r1/P512r1: rPGP reports them as unsupported, so
       they stay rejected until upstream support lands
 - [ ] RFC 9580 v6 keys (X25519, X448, Ed25519, Ed448): rPGP supports the
@@ -333,6 +337,103 @@ implementations coexist on one server and one PG version:
       `Cargo.lock`, README and CHANGELOG, pushed the `v1.0.1` tag, and
       verified the workflow-created release: ten packages plus `SHA256SUMS`,
       all checksums match and the deb/rpm metadata reports `1.0.1`
+
+## Signing and verification — 1.1.0 / SQL 2.1 (in progress)
+
+Design doc: `docs/signing.md`. New API is extension-only and not compatible
+with contrib; SQL `2.0` stays frozen. Target: release `1.1.0`, extension SQL
+version `2.1`.
+
+Legend as above: `[x]` done, `[~]` in progress, `[ ]` pending, `[!]` blocked.
+
+### Stage 0 — documentation and design
+
+- [x] Write `docs/signing.md`: API, options, algorithms, key selection,
+      errors, security, versioning contract, implementation slices
+- [x] Link the official PostgreSQL `pgcrypto` documentation (current and
+      versioned 15–19 pages) instead of duplicating the manual; table of
+      reused contrib primitives and anchors
+- [x] Add a prominent README warning that the new signing API is incompatible
+      with contrib and that SQL 2.0 stays unchanged
+- [x] Update `TODO.md` with the 1.1.0 / 2.1 plan (this section)
+- [ ] rPGP 0.22.1 spike outside the main tree: V4 Ed25519 sign/verify on
+      `tests/keys/cv25519.sec.gpg`, protected-key handling, signing subkey
+      selection, two-way GnuPG interop; record what rPGP provides and what must
+      be local (as was done for RSA PKESK / ElGamal)
+- [ ] Update `docs/signing.md` with spike results and final algorithm split
+
+### Stage 1 — SQL versioning 2.0 -> 2.1
+
+- [ ] Freeze `sql/pgcrypto--2.0.sql` as the base 2.0 script (37 contrib
+      functions)
+- [ ] Add `sql/pgcrypto--2.0--2.1.sql` (new functions and attributes only)
+- [ ] Set `pgcrypto.control` `default_version = '2.1'`
+- [ ] Keep `1.3`, `1.4`, `1.3--1.4`, `1.4--2.0` untouched
+- [ ] Update `scripts/install.sh`, `[package.metadata.deb]` and
+      `[package.metadata.rpm]` file lists for `2.0.sql` and the 2.1 scripts
+- [ ] Update `scripts/gen-legacy-sql.py` and drift tests; keep
+      `contrib_catalog_parity` scoped to the 37 contrib functions
+- [ ] Catalog tests: 2.0 is exactly 37 contrib functions; 2.1 = 37 + signing
+      functions
+- [ ] Upgrade tests: fresh install -> 2.1, `VERSION '2.0'` install, and
+      `1.3 -> 2.1`, `1.4 -> 2.1`, `2.0 -> 2.1`
+- [ ] Commit versioning separately before adding signing code
+
+### Stage 2 — Ed25519 vertical slice
+
+- [ ] `src/pgp/key.rs`: signing-key selection (primary / signing subkey),
+      ECDSA/EdDSA secret packet parsing, S2K/checksum/SHA-1 protection
+- [ ] `src/pgp/sign.rs`: literal-data + signature packet construction,
+      EdDSA signing and verification, payload return only after verification
+- [ ] SQL wrappers `pgp_sign`, `pgp_sign_bytea`, `pgp_verify`,
+      `pgp_verify_bytea` with `STRICT` and volatility/parallel attributes
+- [ ] `src/error.rs`: new signing errors and SQLSTATEs, existing contrib
+      messages unchanged
+- [ ] pg_test: Ed25519 text/bytea, protected key right/wrong password, tampered
+      data/signature, wrong key, missing signing key
+- [ ] GnuPG interop: our signature verified by `gpg --verify`, and
+      `gpg --sign` verified by `pgp_verify*`
+
+### Stage 3 — RSA and ECDSA
+
+- [ ] RSA PKCS#1 v1.5 signing/verification with SHA-256/384/512
+- [ ] RSA 2048/3072/4096 keys, unprotected and protected (`rsa2048.sec.gpg`)
+- [ ] ECDSA NIST P-256/P-384/P-521 signing/verification
+- [ ] Generate ECDSA and dedicated Ed25519 signing test keys; document
+      `gpg --quick-generate-key` commands in `tests/keys/README.md`
+- [ ] Signing subkeys, multi-key keyrings, encryption-only and signing-only
+      keys; clear errors for ambiguous/missing signing keys
+- [ ] Decide DSA support separately (verify-only vs deferred)
+
+### Stage 4 — detached signatures and options
+
+- [ ] `pgp_sign_detached_bytea` / `pgp_sign_detached`
+- [ ] `pgp_verify_detached_bytea` / `pgp_verify_detached` returning `boolean`
+- [ ] GnuPG `--detach-sign` and `--verify sig data` interop in both directions
+- [ ] `digest-algo=sha256|sha384|sha512`; reject unsupported options clearly
+- [ ] Optional `text-mode=1` canonical-text CRLF signatures if kept in scope
+- [ ] Document that armor is composed with `armor()`/`dearmor()`
+
+### Stage 5 — tests, security and robustness
+
+- [ ] `scripts/interop-pgp-sign.sh` two-way GnuPG interop in CI on PG 15–19
+- [ ] All existing pg_test and contrib differentials still pass unchanged
+- [ ] Fuzz target for `pgp_verify` / signature and signed-message parsers
+- [ ] `zeroize` for private keys, passwords, S2K-derived keys and intermediate
+      buffers
+- [ ] `cargo-deny` + `deny.toml` (forbid OpenSSL and C crypto stacks)
+- [ ] Update `SECURITY.md` threat model: signing key/password exposure, SHA-1
+      verification policy, nonce generation, constant-time checks
+
+### Stage 6 — documentation and 1.1.0 release
+
+- [ ] README section for signing/verification (2.1, extension-only)
+- [ ] CHANGELOG `[1.1.0]` with explicit SQL version `2.1`
+- [ ] `docs/signing.md` synced with final behaviour
+- [ ] release workflow smoke tests fresh `CREATE EXTENSION` -> 2.1 and
+      `2.0 -> 2.1` upgrade; packages include 2.1 scripts
+- [ ] Bump Cargo to `1.1.0`, wait for green CI, tag `v1.1.0`, verify ten
+      packages + `SHA256SUMS`
 
 ## Cross-version verification
 

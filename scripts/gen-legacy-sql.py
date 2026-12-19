@@ -7,8 +7,8 @@ signatures by the `contrib_catalog_parity` block in `src/lib.rs`.
 `sql/pgcrypto--2.0.sql` is the frozen 2.0 base script (37 contrib
 functions); its catalogue is the same as 1.4, which added `fips_mode()` over
 1.3.  Those legacy scripts are derived from the same block instead of
-duplicating it by hand.  The 2.0--2.1 upgrade script is note-only until the
-extension-only signing API is added.
+duplicating it by hand.  The 2.0--2.1 upgrade script adds the extension-only
+signing API from the `signing_api` block.
 
 The `sql_scripts_match_the_catalog_parity_block` test fails when a checked-in
 script and the Rust definitions drift apart; run this script to refresh the
@@ -32,7 +32,7 @@ HEADER = """/* {name} */
 """
 
 BLOCK = re.compile(
-    r'extension_sql!\(\s*r#"(.*?)"#,\s*name = "contrib_catalog_parity"',
+    r'extension_sql!\(\s*r#"(.*?)"#,\s*name = "(?P<name>[^"]+)"',
     re.DOTALL,
 )
 FUNCTION = re.compile(r"^CREATE (?:OR REPLACE )?FUNCTION\b.*?;", re.DOTALL | re.MULTILINE)
@@ -40,17 +40,27 @@ FUNCTION = re.compile(r"^CREATE (?:OR REPLACE )?FUNCTION\b.*?;", re.DOTALL | re.
 
 def catalogue() -> list[str]:
     """The contrib-shaped CREATE FUNCTION statements from `src/lib.rs`."""
-    match = BLOCK.search(LIB_RS.read_text())
-    if match is None:
+    lib_rs = LIB_RS.read_text()
+    matches = {match.group("name"): match.group(1) for match in BLOCK.finditer(lib_rs)}
+    if "contrib_catalog_parity" not in matches:
         raise SystemExit("gen-legacy-sql: contrib_catalog_parity block not found")
 
     statements = []
-    for statement in FUNCTION.findall(match.group(1)):
+    for statement in FUNCTION.findall(matches["contrib_catalog_parity"]):
         # `CREATE OR REPLACE` is only needed in 2.0, where pgrx has already
         # created the function; a fresh install uses plain `CREATE`, like
         # contrib's script.
         statements.append(re.sub(r"^CREATE OR REPLACE FUNCTION", "CREATE FUNCTION", statement))
     return statements
+
+
+def signing_api() -> list[str]:
+    """The CREATE FUNCTION statements of the extension-only 2.1 API."""
+    lib_rs = LIB_RS.read_text()
+    matches = {match.group("name"): match.group(1) for match in BLOCK.finditer(lib_rs)}
+    if "signing_api" not in matches:
+        raise SystemExit("gen-legacy-sql: signing_api block not found")
+    return FUNCTION.findall(matches["signing_api"])
 
 
 def install_script(version: str, statements: list[str]) -> str:
@@ -93,17 +103,21 @@ def generate() -> dict[str, str]:
 -- functions.
 """
 
-    upgrade_21 = """-- Version 2.1 is reserved for the extension-only OpenPGP signing and
--- verification API.  No signing functions are added yet, so this upgrade only
--- records the version change; the 2.0 catalogue stays frozen and unchanged.
+    upgrade_21 = """-- Version 2.1 adds the extension-only OpenPGP signing and verification API.
+-- The frozen 2.0 contrib catalogue stays unchanged.
 """
+    signing = signing_api()
+    if len(signing) != 8:
+        raise SystemExit(
+            f"gen-legacy-sql: expected 8 signing functions, found {len(signing)}"
+        )
 
     return {
         "pgcrypto--1.3.sql": install_script("1.3", without_fips),
         "pgcrypto--1.4.sql": install_script("1.4", statements),
         "pgcrypto--1.3--1.4.sql": upgrade_script("1.3", "1.4", [], upgrade_14),
         "pgcrypto--1.4--2.0.sql": upgrade_script("1.4", "2.0", [], upgrade_20),
-        "pgcrypto--2.0--2.1.sql": upgrade_script("2.0", "2.1", [], upgrade_21),
+        "pgcrypto--2.0--2.1.sql": upgrade_script("2.0", "2.1", signing, upgrade_21),
     }
 
 

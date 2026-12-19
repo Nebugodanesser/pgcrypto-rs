@@ -244,10 +244,11 @@ fn parse_key_blocks(data: &[u8]) -> Result<Vec<RawKeyBlock>, SignError> {
                 };
                 let signs = signature.key_flags().sign();
                 if let Some(index) = subkey_context {
-                    if typ == SignatureType::SubkeyBinding && signs {
-                        if let Some(subkey) = block.subkeys.get_mut(index) {
-                            subkey.can_sign = true;
-                        }
+                    if typ == SignatureType::SubkeyBinding
+                        && signs
+                        && let Some(subkey) = block.subkeys.get_mut(index)
+                    {
+                        subkey.can_sign = true;
                     }
                 } else if signs {
                     match typ {
@@ -436,8 +437,7 @@ impl VerifyKey {
             Self::Primary(key) => (key.legacy_key_id(), key.fingerprint()),
             Self::Subkey(key) => (key.legacy_key_id(), key.fingerprint()),
         };
-        issuer_key_ids.iter().any(|&id| id == &key_id)
-            || issuer_fingerprints.iter().any(|&fp| fp == &fingerprint)
+        issuer_key_ids.contains(&&key_id) || issuer_fingerprints.contains(&&fingerprint)
     }
 }
 

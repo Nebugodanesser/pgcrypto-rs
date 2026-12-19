@@ -345,6 +345,58 @@ fn pgp_pub_decrypt_bytea_options(
     pgp_pub_decrypt_inner(data, key, Some(password), Some(options), false)
 }
 
+// -- PGP signing and verification (extension-only SQL 2.1) ------------------
+
+fn pgp_sign_inner(
+    data: &[u8],
+    key: &[u8],
+    password: Option<&[u8]>,
+    options: Option<&[u8]>,
+) -> Vec<u8> {
+    pgp::sign_message(data, key, password, options).unwrap_or_else(|err| error::signing(err))
+}
+
+#[pg_extern(volatile, strict, parallel_safe)]
+fn pgp_sign(data: &[u8], key: &[u8]) -> Vec<u8> {
+    pgp_sign_inner(data, key, None, None)
+}
+
+#[pg_extern(name = "pgp_sign", volatile, strict, parallel_safe)]
+fn pgp_sign_password(data: &[u8], key: &[u8], password: &[u8]) -> Vec<u8> {
+    pgp_sign_inner(data, key, Some(password), None)
+}
+
+#[pg_extern(name = "pgp_sign", volatile, strict, parallel_safe)]
+fn pgp_sign_options(data: &[u8], key: &[u8], password: &[u8], options: &[u8]) -> Vec<u8> {
+    pgp_sign_inner(data, key, Some(password), Some(options))
+}
+
+#[pg_extern(volatile, strict, parallel_safe)]
+fn pgp_sign_bytea(data: &[u8], key: &[u8]) -> Vec<u8> {
+    pgp_sign_inner(data, key, None, None)
+}
+
+#[pg_extern(name = "pgp_sign_bytea", volatile, strict, parallel_safe)]
+fn pgp_sign_bytea_password(data: &[u8], key: &[u8], password: &[u8]) -> Vec<u8> {
+    pgp_sign_inner(data, key, Some(password), None)
+}
+
+#[pg_extern(name = "pgp_sign_bytea", volatile, strict, parallel_safe)]
+fn pgp_sign_bytea_options(data: &[u8], key: &[u8], password: &[u8], options: &[u8]) -> Vec<u8> {
+    pgp_sign_inner(data, key, Some(password), Some(options))
+}
+
+#[pg_extern(immutable, strict, parallel_safe)]
+fn pgp_verify(message: &[u8], key: &[u8]) -> Vec<u8> {
+    let payload = pgp::verify_message(message, key).unwrap_or_else(|err| error::signing(err));
+    text_result(payload)
+}
+
+#[pg_extern(immutable, strict, parallel_safe)]
+fn pgp_verify_bytea(message: &[u8], key: &[u8]) -> Vec<u8> {
+    pgp::verify_message(message, key).unwrap_or_else(|err| error::signing(err))
+}
+
 /// `parse_key_value_arrays()`: validate the header arrays and pair them up.
 ///
 /// `Array::into_array_type()` is used to recover the dimensionality that
@@ -625,6 +677,66 @@ VOLATILE PARALLEL SAFE;
     finalize
 );
 
+// Extension-only SQL 2.1 signing and verification API.
+//
+// pgrx emits named, bytea-typed overloads for the wrappers; recreate the
+// public signatures with unnamed arguments and `text` where the API exposes
+// text. The 2.0 catalogue above stays untouched.
+::pgrx::extension_sql!(
+    r#"
+DROP FUNCTION pgp_sign(bytea, bytea);
+CREATE FUNCTION pgp_sign(text, bytea) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sign_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+DROP FUNCTION pgp_sign(bytea, bytea, bytea);
+CREATE FUNCTION pgp_sign(text, bytea, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sign_password_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+DROP FUNCTION pgp_sign(bytea, bytea, bytea, bytea);
+CREATE FUNCTION pgp_sign(text, bytea, text, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sign_options_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+DROP FUNCTION pgp_sign_bytea(bytea, bytea);
+CREATE FUNCTION pgp_sign_bytea(bytea, bytea) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sign_bytea_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+DROP FUNCTION pgp_sign_bytea(bytea, bytea, bytea);
+CREATE FUNCTION pgp_sign_bytea(bytea, bytea, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sign_bytea_password_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+DROP FUNCTION pgp_sign_bytea(bytea, bytea, bytea, bytea);
+CREATE FUNCTION pgp_sign_bytea(bytea, bytea, text, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sign_bytea_options_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+DROP FUNCTION pgp_verify(bytea, bytea);
+CREATE FUNCTION pgp_verify(bytea, bytea) RETURNS text
+AS 'MODULE_PATHNAME', 'pgp_verify_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+
+DROP FUNCTION pgp_verify_bytea(bytea, bytea);
+CREATE FUNCTION pgp_verify_bytea(bytea, bytea) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_verify_bytea_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+"#,
+    name = "signing_api",
+    requires = [
+        pgp_sign,
+        pgp_sign_password,
+        pgp_sign_options,
+        pgp_sign_bytea,
+        pgp_sign_bytea_password,
+        pgp_sign_bytea_options,
+        pgp_verify,
+        pgp_verify_bytea
+    ]
+);
+
 #[cfg(any(test, feature = "pg_test"))]
 #[pg_schema]
 mod tests {
@@ -673,12 +785,16 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
 
         let manifest = env!("CARGO_MANIFEST_DIR");
         let lib_rs = std::fs::read_to_string(format!("{manifest}/src/lib.rs")).unwrap();
-        let marker = lib_rs
-            .find("name = \"contrib_catalog_parity\"")
-            .expect("contrib_catalog_parity block");
-        let start = lib_rs[..marker].rfind("r#\"").expect("raw string") + 3;
-        let end = marker + lib_rs[marker..].find("\"#,").expect("\"#,");
-        let block = statements(&lib_rs[start..end]);
+        let source_block = |name: &str| {
+            let marker = lib_rs
+                .find(&format!("name = \"{name}\""))
+                .unwrap_or_else(|| panic!("{name} block"));
+            let start = lib_rs[..marker].rfind("r#\"").expect("raw string") + 3;
+            let end = lib_rs[..marker].rfind("\"#,").expect("\"#,");
+            statements(&lib_rs[start..end])
+        };
+        let block = source_block("contrib_catalog_parity");
+        let signing = source_block("signing_api");
 
         let script = |name: &str| {
             statements(&std::fs::read_to_string(format!("{manifest}/sql/{name}")).unwrap())
@@ -710,10 +826,12 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
             script("pgcrypto--1.4--2.0.sql").is_empty(),
             "sql/pgcrypto--1.4--2.0.sql should not create anything"
         );
-        assert!(
-            script("pgcrypto--2.0--2.1.sql").is_empty(),
-            "sql/pgcrypto--2.0--2.1.sql should not create anything yet"
+        assert_eq!(
+            script("pgcrypto--2.0--2.1.sql"),
+            signing,
+            "sql/pgcrypto--2.0--2.1.sql is stale"
         );
+        assert_eq!(signing.len(), 8, "SQL 2.1 adds eight signing API functions");
         let v20 = std::fs::read_to_string(format!("{manifest}/sql/pgcrypto--2.0.sql"))
             .expect("frozen 2.0 script");
         assert!(
@@ -1034,10 +1152,11 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
             "true"
         );
 
-        // contrib's scripts issue no GRANTs: the 37 functions rely on the
-        // default PUBLIC EXECUTE privilege (proacl IS NULL) and belong to the
-        // extension. An explicit ACL would silently break callers that rely
-        // on the default. Restrict to the extension's own schema: a
+        // contrib's scripts issue no GRANTs: the 37 contrib functions rely on
+        // the default PUBLIC EXECUTE privilege (proacl IS NULL) and belong to
+        // the extension.  The 8 extension-only 2.1 signing functions keep the
+        // same default.  An explicit ACL would silently break callers that
+        // rely on the default. Restrict to the extension's own schema: a
         // `cargo pgrx test` install also registers the `tests` schema
         // functions as extension members.
         assert_eq!(
@@ -1050,7 +1169,7 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
                    AND p.pronamespace = \
                        (SELECT extnamespace FROM pg_extension WHERE extname = 'pgcrypto')"
             ),
-            "37"
+            "45"
         );
         assert_eq!(
             query_text(
@@ -2930,6 +3049,146 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
              pgp_pub_encrypt_bytea(bytea, bytea):v:true:s:bytea,\
              pgp_pub_encrypt_bytea(bytea, bytea, text):v:true:s:bytea"
         );
+    }
+
+    // -- pgp_sign() / pgp_verify() (SQL 2.1, extension-only) -----------------
+
+    const ED25519_PROT_PUB: &[u8] = include_bytes!("../tests/keys/ed25519-prot.sec.pub.gpg");
+    const ED25519_PROT_SEC: &[u8] = include_bytes!("../tests/keys/ed25519-prot.sec.gpg");
+    const ED25519_SUB_PUB: &[u8] = include_bytes!("../tests/keys/ed25519-sub.pub.gpg");
+    const ED25519_SUB_SEC: &[u8] = include_bytes!("../tests/keys/ed25519-sub.sec.gpg");
+
+    #[pg_test]
+    fn pgp_sign_catalog_matches_api() {
+        assert_eq!(
+            query_text(
+                "SELECT string_agg(proname || '(' || pg_get_function_identity_arguments(oid) || \
+                 '):' || provolatile::text || ':' || proisstrict::text || ':' || \
+                 proparallel::text || ':' || pg_get_function_result(oid), ',' \
+                 ORDER BY proname, pg_get_function_identity_arguments(oid)) \
+                 FROM pg_proc \
+                 WHERE pronamespace = 'public'::regnamespace AND \
+                       (proname LIKE 'pgp\\_sign%' OR proname LIKE 'pgp\\_verify%')"
+            ),
+            "pgp_sign(text, bytea):v:true:s:bytea,\
+             pgp_sign(text, bytea, text):v:true:s:bytea,\
+             pgp_sign(text, bytea, text, text):v:true:s:bytea,\
+             pgp_sign_bytea(bytea, bytea):v:true:s:bytea,\
+             pgp_sign_bytea(bytea, bytea, text):v:true:s:bytea,\
+             pgp_sign_bytea(bytea, bytea, text, text):v:true:s:bytea,\
+             pgp_verify(bytea, bytea):i:true:s:text,\
+             pgp_verify_bytea(bytea, bytea):i:true:s:bytea"
+        );
+        assert!(query_bool(
+            "SELECT bool_and(proargnames IS NULL) FROM pg_proc \
+             WHERE pronamespace = 'public'::regnamespace AND \
+                   (proname LIKE 'pgp\\_sign%' OR proname LIKE 'pgp\\_verify%')"
+        ));
+    }
+
+    #[pg_test]
+    fn pgp_sign_text_and_bytea_round_trip() {
+        assert!(query_bool(&format!(
+            "SELECT pgp_verify( \
+                 pgp_sign('привет, мир'::text, decode('{}', 'hex')), \
+                 decode('{}', 'hex')) = 'привет, мир'::text",
+            hex(ED25519_SUB_SEC),
+            hex(ED25519_SUB_PUB),
+        )));
+        assert!(query_bool(&format!(
+            "SELECT pgp_verify_bytea( \
+                 pgp_sign_bytea(decode('00410d0a', 'hex'), \
+                                decode('{}', 'hex'), ''), \
+                 decode('{}', 'hex')) = decode('00410d0a', 'hex')",
+            hex(ED25519_SUB_SEC),
+            hex(ED25519_SUB_PUB),
+        )));
+        assert!(query_bool(&format!(
+            "SELECT pgp_sign('x'::text, decode('{}', 'hex'), NULL::text) IS NULL",
+            hex(ED25519_SUB_SEC),
+        )));
+        assert!(query_bool(&format!(
+            "SELECT pgp_verify(NULL::bytea, decode('{}', 'hex')) IS NULL",
+            hex(ED25519_SUB_PUB),
+        )));
+    }
+
+    #[pg_test]
+    fn pgp_sign_protected_key_and_options() {
+        assert!(query_bool(&format!(
+            "SELECT pgp_verify( \
+                 pgp_sign('protected'::text, decode('{}', 'hex'), 'secret'), \
+                 decode('{}', 'hex')) = 'protected'::text",
+            hex(ED25519_PROT_SEC),
+            hex(ED25519_PROT_PUB),
+        )));
+        assert!(query_bool(&format!(
+            "SELECT pgp_verify( \
+                 pgp_sign('options'::text, decode('{}', 'hex'), 'secret', \
+                          'digest-algo=sha256'), \
+                 decode('{}', 'hex')) = 'options'::text",
+            hex(ED25519_PROT_SEC),
+            hex(ED25519_PROT_PUB),
+        )));
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Wrong password for secret key")]
+    fn pgp_sign_rejects_wrong_password() {
+        let _ = query_text(&format!(
+            "SELECT pgp_sign('x'::text, decode('{}', 'hex'), 'wrong')",
+            hex(ED25519_PROT_SEC),
+        ));
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Cannot sign with public key")]
+    fn pgp_sign_rejects_public_key() {
+        let _ = query_text(&format!(
+            "SELECT pgp_sign('x'::text, decode('{}', 'hex'))",
+            hex(ED25519_SUB_PUB),
+        ));
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Unknown signing option \"text-mode\"")]
+    fn pgp_sign_rejects_unknown_option() {
+        let _ = query_text(&format!(
+            "SELECT pgp_sign('x'::text, decode('{}', 'hex'), '', 'text-mode=1')",
+            hex(ED25519_SUB_SEC),
+        ));
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Wrong key")]
+    fn pgp_verify_rejects_wrong_key() {
+        let _ = query_text(&format!(
+            "SELECT pgp_verify(pgp_sign('x'::text, decode('{}', 'hex')), \
+                               decode('{}', 'hex'))",
+            hex(ED25519_SUB_SEC),
+            hex(ED25519_PROT_PUB),
+        ));
+    }
+
+    #[pg_test]
+    fn pgp_sign_error_sqlstates() {
+        let option_error = format!(
+            "DO $do$ BEGIN \
+               PERFORM pgp_sign('x'::text, decode('{}', 'hex'), '', 'text-mode=1'); \
+               RAISE EXCEPTION 'expected an invalid-parameter error'; \
+             EXCEPTION WHEN invalid_parameter_value THEN NULL; END $do$",
+            hex(ED25519_SUB_SEC),
+        );
+        Spi::run(&option_error).expect("option error has SQLSTATE 22023");
+
+        let key_error = format!(
+            "DO $do$ BEGIN \
+               PERFORM pgp_sign('x'::text, decode('{}', 'hex')); \
+               RAISE EXCEPTION 'expected an operational error'; \
+             EXCEPTION WHEN external_routine_invocation_exception THEN NULL; END $do$",
+            hex(ED25519_SUB_PUB),
+        );
+        Spi::run(&key_error).expect("key error has SQLSTATE 39000");
     }
 }
 

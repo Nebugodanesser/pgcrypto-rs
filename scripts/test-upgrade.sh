@@ -93,11 +93,26 @@ check_version pgcrypto_upgrade_14 1.4
 run pgcrypto_upgrade_14 "ALTER EXTENSION pgcrypto UPDATE TO '2.1'"
 check_version pgcrypto_upgrade_14 2.1
 
-# 2.0 is frozen and can be installed directly; 2.0--2.1 only bumps the version.
+# 2.0 is frozen and can be installed directly; 2.0--2.1 adds the signing API.
 run pgcrypto_upgrade_20 "CREATE EXTENSION pgcrypto VERSION '2.0'"
 check_version pgcrypto_upgrade_20 2.0
+[[ $(scalar pgcrypto_upgrade_20 "
+    SELECT count(*) FROM pg_proc p
+    JOIN pg_depend d ON d.objid = p.oid AND d.classid = 'pg_proc'::regclass
+    WHERE d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pgcrypto')
+      AND d.refclassid = 'pg_extension'::regclass AND d.deptype = 'e'
+      AND p.pronamespace = (SELECT extnamespace FROM pg_extension WHERE extname = 'pgcrypto')") == 37 ]] \
+    || fail "2.0 should have exactly 37 functions"
 run pgcrypto_upgrade_20 "ALTER EXTENSION pgcrypto UPDATE TO '2.1'"
 check_version pgcrypto_upgrade_20 2.1
+[[ $(scalar pgcrypto_upgrade_20 "
+    SELECT count(*) FROM pg_proc p
+    JOIN pg_depend d ON d.objid = p.oid AND d.classid = 'pg_proc'::regclass
+    WHERE d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pgcrypto')
+      AND d.refclassid = 'pg_extension'::regclass AND d.deptype = 'e'
+      AND p.pronamespace = (SELECT extnamespace FROM pg_extension WHERE extname = 'pgcrypto')
+      AND p.proname LIKE 'pgp_sign%'") == 6 ]] \
+    || fail "2.1 signing functions are missing after the 2.0 -> 2.1 upgrade"
 
 run pgcrypto_upgrade_fresh "CREATE EXTENSION pgcrypto"
 check_version pgcrypto_upgrade_fresh 2.1
@@ -109,7 +124,7 @@ catalogue pgcrypto_upgrade_20 >"$tmp/from20"
 diff -u "$tmp/fresh" "$tmp/from13" || fail "catalogue differs after the 1.3 upgrade"
 diff -u "$tmp/fresh" "$tmp/from14" || fail "catalogue differs after the 1.4 upgrade"
 diff -u "$tmp/fresh" "$tmp/from20" || fail "catalogue differs after the 2.0 upgrade"
-[[ $(wc -l <"$tmp/fresh") == 37 ]] \
-    || fail "fresh 2.1 install has $(wc -l <"$tmp/fresh") functions, expected 37"
+[[ $(wc -l <"$tmp/fresh") == 45 ]] \
+    || fail "fresh 2.1 install has $(wc -l <"$tmp/fresh") functions, expected 45"
 
 echo "NOTICE:  upgrade path verified: 1.3 -> 2.1, 1.4 -> 2.1, 2.0 -> 2.1, catalogue identical ($(wc -l <"$tmp/fresh") functions)"

@@ -167,6 +167,98 @@ pub(crate) fn pgp(err: crate::pgp::Error) -> ! {
     );
 }
 
+/// Errors from the extension-only SQL 2.1 signing and verification API.
+///
+/// Malformed options and digest/curve mismatches are invalid-parameter errors
+/// (`22023`); key, password, parsing and verification errors use the same
+/// external-routine SQLSTATE (`39000`) as the contrib-compatible PGP paths.
+pub(crate) fn signing(err: crate::pgp::SignError) -> ! {
+    use crate::pgp::SignError;
+    let (code, message) = match err {
+        SignError::MalformedOptions => (
+            PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
+            "Malformed signing options".to_owned(),
+        ),
+        SignError::UnknownOption(name) => (
+            PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
+            format!("Unknown signing option \"{name}\""),
+        ),
+        SignError::UnsupportedDigest(name) => (
+            PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
+            format!("Unsupported digest algorithm \"{name}\""),
+        ),
+        SignError::DigestTooWeak { digest, curve } => (
+            PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
+            format!("Digest algorithm \"{digest}\" is too weak for {curve}"),
+        ),
+        SignError::MultipleKeys => (
+            PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+            "Several key blocks given".to_owned(),
+        ),
+        SignError::ExpectSecretKey => (
+            PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+            "Cannot sign with public key".to_owned(),
+        ),
+        SignError::NoSigningKey => (
+            PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+            "No signing key found".to_owned(),
+        ),
+        SignError::MultipleSigningKeys => (
+            PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+            "Several signing keys found".to_owned(),
+        ),
+        SignError::UnsupportedSigningAlgorithm => (
+            PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+            "Unsupported signing algorithm".to_owned(),
+        ),
+        SignError::NeedSecretPassword => (
+            PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+            "Need password for secret key".to_owned(),
+        ),
+        SignError::WrongPassword => (
+            PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+            "Wrong password for secret key".to_owned(),
+        ),
+        SignError::UnsupportedCipher => (
+            PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+            "Unsupported cipher algorithm".to_owned(),
+        ),
+        SignError::CorruptKey => (
+            PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+            "Corrupt key packet".to_owned(),
+        ),
+        SignError::MalformedMessage => (
+            PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+            "Malformed signed message".to_owned(),
+        ),
+        SignError::UnsignedMessage => (
+            PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+            "Message is not signed".to_owned(),
+        ),
+        SignError::UnsupportedSignature => (
+            PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+            "Unsupported signature".to_owned(),
+        ),
+        SignError::MultipleSignatures => (
+            PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+            "Several signatures found".to_owned(),
+        ),
+        SignError::WrongKey => (
+            PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+            "Wrong key".to_owned(),
+        ),
+        SignError::SignatureMismatch => (
+            PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+            "Signature verification failed".to_owned(),
+        ),
+        SignError::SigningFailed => (
+            PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+            "Signing failed".to_owned(),
+        ),
+    };
+    ereport!(ERROR, code, message);
+}
+
 // -- crypt() / gen_salt() ---------------------------------------------------
 
 /// `crypt(3) returned NULL`: the salt prefix was recognized but the specific

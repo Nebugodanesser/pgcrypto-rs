@@ -79,6 +79,10 @@ pub(crate) enum Material {
 pub(crate) struct PublicKey {
     pub(crate) algorithm: u8,
     pub(crate) key_id: [u8; 8],
+    pub(crate) fingerprint: [u8; 20],
+    /// Length of the public part inside the packet body. Used to rebuild a
+    /// public key packet from a secret key packet for verification.
+    pub(crate) public_len: usize,
     pub(crate) can_encrypt: bool,
     pub(crate) material: Material,
 }
@@ -209,25 +213,29 @@ pub(crate) fn parse_public(body: &[u8]) -> Result<PublicKey, Error> {
         _ => return Err(Error::UnknownPubAlgo),
     };
 
+    let public_len = reader.pos;
+    let fingerprint = compute_fingerprint(body, public_len);
+    let mut key_id = [0u8; 8];
+    key_id.copy_from_slice(&fingerprint[12..20]);
+
     Ok(PublicKey {
         algorithm,
-        key_id: compute_key_id(body, reader.pos),
+        key_id,
+        fingerprint,
+        public_len,
         can_encrypt,
         material,
     })
 }
 
-/// `calc_key_id()`: V4 fingerprint prefix `0x99 || len16` over the public
-/// packet body, then the last eight bytes of SHA-1.
-fn compute_key_id(body: &[u8], public_len: usize) -> [u8; 8] {
+/// The V4 fingerprint: `0x99 || len16` over the public packet body, then
+/// SHA-1. `calc_key_id()` is its last eight bytes.
+fn compute_fingerprint(body: &[u8], public_len: usize) -> [u8; 20] {
     let len = public_len as u16;
     let mut digest = Sha1::new();
     digest.update([0x99, (len >> 8) as u8, (len & 0xff) as u8]);
     digest.update(&body[..public_len]);
-    let hash = digest.finalize();
-    let mut key_id = [0u8; 8];
-    key_id.copy_from_slice(&hash[12..20]);
-    key_id
+    digest.finalize().into()
 }
 
 fn read_pubenc_keyid(body: &[u8]) -> Result<[u8; 8], Error> {
@@ -400,52 +408,113 @@ fn unwrap_secret<'a>(
     body: &'a [u8],
     password: Option<&[u8]>,
 ) -> Result<UnwrappedSecret<'a>, Error> {
+    unwrap_secret_with(body, password, false)
+}
+
+/// Like [`unwrap_secret`]. With `cipher_first`, the cipher and S2K header are
+/// parsed before checking for a password, so that an unsupported cipher is
+/// reported as such even when no password was supplied. Contrib's paths keep
+/// the original order (password check first).
+fn unwrap_secret_with<'a>(
+    body: &'a [u8],
+    password: Option<&[u8]>,
+    cipher_first: bool,
+) -> Result<UnwrappedSecret<'a>, Error> {
     let mut reader = Reader::new(body);
     if reader.byte()? != 4 {
         return Err(Error::NotV4Key);
     }
     reader.bytes(4)?;
     let algorithm = reader.byte()?;
-    let public_mpis = match algorithm {
-        ALG_RSA_ENCRYPT_SIGN | ALG_RSA_ENCRYPT | ALG_RSA_SIGN => 2,
-        ALG_ELGAMAL_ENCRYPT => 3,
+    let public = match algorithm {
+        ALG_RSA_ENCRYPT_SIGN | ALG_RSA_ENCRYPT | ALG_RSA_SIGN => (0..2)
+            .map(|_| reader.mpi())
+            .collect::<Result<Vec<_>, _>>()?,
+        ALG_ELGAMAL_ENCRYPT => (0..3)
+            .map(|_| reader.mpi())
+            .collect::<Result<Vec<_>, _>>()?,
+        ALG_DSA => (0..4)
+            .map(|_| reader.mpi())
+            .collect::<Result<Vec<_>, _>>()?,
+        ALG_ECDSA | ALG_EDDSA => vec![reader.oid()?, reader.mpi()?],
+        ALG_ECDH => {
+            let oid = reader.oid()?;
+            let point = reader.mpi()?;
+            let kdf_len = reader.byte()? as usize;
+            if kdf_len != 3 {
+                return Err(Error::CorruptKey);
+            }
+            let kdf = reader.bytes(3)?;
+            if kdf[0] != 1 {
+                return Err(Error::CorruptKey);
+            }
+            vec![oid, point]
+        }
         _ => return Err(Error::CorruptKey),
     };
-    let public = (0..public_mpis)
-        .map(|_| reader.mpi())
-        .collect::<Result<Vec<_>, _>>()?;
 
     let hide_type = reader.byte()?;
     let secret = match hide_type {
         0 => SecretPlain::Borrowed(reader.rest()),
         254 | 255 => {
-            // contrib checks for the password before parsing the S2K header.
-            let Some(password) = password else {
-                return Err(Error::NeedSecretPassword);
-            };
-            let cipher = Cipher::from_code(reader.byte()?)?;
-            let mode = Mode::from_code(reader.byte()?)?;
-            let hash = Hash::from_code(reader.byte()?)?;
-            let mut salt = [0u8; 8];
-            if mode != Mode::Simple {
-                salt.copy_from_slice(reader.bytes(8)?);
-            }
-            let count = if mode == Mode::IteratedAndSalted {
-                reader.byte()?
+            // Parse the S2K header either before or after the password check.
+            // Contrib checks for the password first; the signing validation
+            // checks the cipher first so an unsupported cipher is reported
+            // even when no password was supplied.
+            if cipher_first {
+                let cipher = Cipher::from_code(reader.byte()?)?;
+                let mode = Mode::from_code(reader.byte()?)?;
+                let hash = Hash::from_code(reader.byte()?)?;
+                let mut salt = [0u8; 8];
+                if mode != Mode::Simple {
+                    salt.copy_from_slice(reader.bytes(8)?);
+                }
+                let count = if mode == Mode::IteratedAndSalted {
+                    reader.byte()?
+                } else {
+                    0
+                };
+                let Some(password) = password else {
+                    return Err(Error::NeedSecretPassword);
+                };
+                let params = s2k::Params {
+                    mode,
+                    hash,
+                    salt,
+                    count,
+                };
+                let key = s2k::derive(&params, password, cipher.key_size());
+                let iv = reader.bytes(cipher.block_size())?.to_vec();
+                let mut cfb = Cfb::new_with_iv(cipher, &key, &iv, false)?;
+                SecretPlain::Owned(cfb.decrypt(reader.rest()))
             } else {
-                0
-            };
+                let Some(password) = password else {
+                    return Err(Error::NeedSecretPassword);
+                };
+                let cipher = Cipher::from_code(reader.byte()?)?;
+                let mode = Mode::from_code(reader.byte()?)?;
+                let hash = Hash::from_code(reader.byte()?)?;
+                let mut salt = [0u8; 8];
+                if mode != Mode::Simple {
+                    salt.copy_from_slice(reader.bytes(8)?);
+                }
+                let count = if mode == Mode::IteratedAndSalted {
+                    reader.byte()?
+                } else {
+                    0
+                };
 
-            let params = s2k::Params {
-                mode,
-                hash,
-                salt,
-                count,
-            };
-            let key = s2k::derive(&params, password, cipher.key_size());
-            let iv = reader.bytes(cipher.block_size())?.to_vec();
-            let mut cfb = Cfb::new_with_iv(cipher, &key, &iv, false)?;
-            SecretPlain::Owned(cfb.decrypt(reader.rest()))
+                let params = s2k::Params {
+                    mode,
+                    hash,
+                    salt,
+                    count,
+                };
+                let key = s2k::derive(&params, password, cipher.key_size());
+                let iv = reader.bytes(cipher.block_size())?.to_vec();
+                let mut cfb = Cfb::new_with_iv(cipher, &key, &iv, false)?;
+                SecretPlain::Owned(cfb.decrypt(reader.rest()))
+            }
         }
         _ => return Err(Error::CorruptKey),
     };
@@ -491,6 +560,61 @@ fn verify_secret(
     if !reader.rest().is_empty() {
         return Err(Error::CorruptKey);
     }
+    Ok(())
+}
+
+/// Why a secret key packet could not be unlocked.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SecretError {
+    /// The key is protected and no password was supplied.
+    NeedPassword,
+    /// The key is protected and the supplied password did not unlock it.
+    WrongPassword,
+    /// The packet uses a cipher this implementation does not support.
+    UnsupportedCipher,
+    /// The packet is not a structurally valid V4 secret key.
+    CorruptKey,
+}
+
+fn map_unwrap_error(err: Error) -> SecretError {
+    match err {
+        Error::NeedSecretPassword => SecretError::NeedPassword,
+        Error::UnsupportedCipher => SecretError::UnsupportedCipher,
+        _ => SecretError::CorruptKey,
+    }
+}
+
+/// Validate the protection of a V4 secret key packet and verify its secret
+/// material checksum/digest.
+///
+/// This deliberately runs before rPGP sees the key: rPGP reports every
+/// unlock failure as a generic I/O error, while the SQL API promises distinct
+/// errors for a missing password, a wrong password, an unsupported cipher and
+/// a corrupt packet.
+pub(crate) fn validate_secret(body: &[u8], password: Option<&[u8]>) -> Result<(), SecretError> {
+    let unwrapped = unwrap_secret_with(body, password, true).map_err(map_unwrap_error)?;
+    let count = match unwrapped.algorithm {
+        ALG_RSA_ENCRYPT_SIGN | ALG_RSA_ENCRYPT | ALG_RSA_SIGN => 4,
+        ALG_DSA | ALG_ELGAMAL_ENCRYPT | ALG_ECDH | ALG_ECDSA | ALG_EDDSA => 1,
+        _ => return Err(SecretError::CorruptKey),
+    };
+
+    let protected = unwrapped.hide_type != 0;
+    let mut reader = Reader::new(unwrapped.secret.as_ref());
+    let mpis = read_secret_mpis(&mut reader, count).map_err(|_| {
+        if protected {
+            SecretError::WrongPassword
+        } else {
+            SecretError::CorruptKey
+        }
+    })?;
+    verify_secret(unwrapped.hide_type, &mut reader, &mpis).map_err(|_| {
+        if protected {
+            SecretError::WrongPassword
+        } else {
+            SecretError::CorruptKey
+        }
+    })?;
     Ok(())
 }
 

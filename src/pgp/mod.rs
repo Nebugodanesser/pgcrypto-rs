@@ -12,9 +12,11 @@ mod elgamal;
 mod key;
 mod packet;
 mod pubkey;
+mod sign;
 
 pub(crate) use key::key_id;
 pub(crate) use pubkey::{decrypt as pub_decrypt, encrypt as pub_encrypt};
+pub(crate) use sign::{SignError, sign_message, verify_message};
 mod s2k;
 #[cfg(test)]
 mod vectors;

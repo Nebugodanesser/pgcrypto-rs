@@ -1,0 +1,680 @@
+//! OpenPGP signing and verification for the extension-only 2.1 API.
+//!
+//! rPGP implements the public-key operations (Ed25519, RSA and ECDSA) and
+//! packet parsing. This module owns the parts that are part of the extension
+//! contract: the restricted options grammar, raw key-block inspection and
+//! signing-key selection, secret-key protection validation, exact signature
+//! counting, issuer matching and error mapping.
+
+use ::pgp::bytes::Bytes;
+use ::pgp::composed::{Message, MessageBuilder};
+use ::pgp::crypto::hash::HashAlgorithm;
+use ::pgp::packet::{
+    PacketHeader, PublicKey as RpgpPublicKey, PublicSubkey as RpgpPublicSubkey,
+    SecretKey as RpgpSecretKey, SecretSubkey as RpgpSecretSubkey, Signature, SignatureType,
+    SignatureVersion,
+};
+use ::pgp::types::{KeyDetails, Password, SigningKey, Tag, VerifyingKey};
+
+use super::Error;
+use super::key::{
+    ALG_ECDSA, ALG_EDDSA, ALG_RSA_ENCRYPT_SIGN, ALG_RSA_SIGN, Material, PublicKey, TAG_MARKER,
+    TAG_PUBLIC_KEY, TAG_PUBLIC_SUBKEY, TAG_SECRET_KEY, TAG_SECRET_SUBKEY, TAG_SIGNATURE, TAG_TRUST,
+    TAG_USER_ATTR, TAG_USER_ID, parse_public,
+};
+use super::packet::parse_packets;
+
+const OID_ED25519: &[u8] = &[0x2B, 0x06, 0x01, 0x04, 0x01, 0xDA, 0x47, 0x0F, 0x01];
+const OID_NIST_P256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+const OID_NIST_P384: &[u8] = &[0x2B, 0x81, 0x04, 0x00, 0x22];
+const OID_NIST_P521: &[u8] = &[0x2B, 0x81, 0x04, 0x00, 0x23];
+
+/// Errors reported by the signing and verification SQL API.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum SignError {
+    // Options and digest selection.
+    MalformedOptions,
+    UnknownOption(String),
+    UnsupportedDigest(String),
+    DigestTooWeak {
+        digest: &'static str,
+        curve: &'static str,
+    },
+
+    // Key parsing, selection and protection.
+    MultipleKeys,
+    ExpectSecretKey,
+    NoSigningKey,
+    MultipleSigningKeys,
+    UnsupportedSigningAlgorithm,
+    NeedSecretPassword,
+    WrongPassword,
+    UnsupportedCipher,
+    CorruptKey,
+
+    // Signed message parsing and verification.
+    MalformedMessage,
+    UnsignedMessage,
+    UnsupportedSignature,
+    MultipleSignatures,
+    WrongKey,
+    SignatureMismatch,
+    SigningFailed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SigningAlgorithm {
+    Rsa,
+    EcdsaP256,
+    EcdsaP384,
+    EcdsaP521,
+    Ed25519,
+}
+
+impl SigningAlgorithm {
+    fn default_digest(self) -> HashAlgorithm {
+        match self {
+            Self::Rsa | Self::EcdsaP256 | Self::Ed25519 => HashAlgorithm::Sha256,
+            Self::EcdsaP384 => HashAlgorithm::Sha384,
+            Self::EcdsaP521 => HashAlgorithm::Sha512,
+        }
+    }
+
+    fn curve_name(self) -> &'static str {
+        match self {
+            Self::Rsa => "RSA",
+            Self::EcdsaP256 => "NIST P-256",
+            Self::EcdsaP384 => "NIST P-384",
+            Self::EcdsaP521 => "NIST P-521",
+            Self::Ed25519 => "Ed25519",
+        }
+    }
+
+    fn accepts_digest(self, digest: HashAlgorithm) -> bool {
+        match self {
+            Self::EcdsaP384 => !matches!(digest, HashAlgorithm::Sha256),
+            Self::EcdsaP521 => !matches!(digest, HashAlgorithm::Sha256 | HashAlgorithm::Sha384),
+            Self::Rsa | Self::EcdsaP256 | Self::Ed25519 => true,
+        }
+    }
+}
+
+fn digest_name(digest: HashAlgorithm) -> &'static str {
+    match digest {
+        HashAlgorithm::Sha256 => "sha256",
+        HashAlgorithm::Sha384 => "sha384",
+        HashAlgorithm::Sha512 => "sha512",
+        _ => "unsupported",
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct ParsedOptions {
+    digest: Option<HashAlgorithm>,
+}
+
+/// Parse the signing options grammar.
+///
+/// Only `digest-algo=sha256|sha384|sha512` is accepted. Input is lowercased as
+/// ASCII and truncated at the first NUL byte; a whitespace-only string selects
+/// the defaults.
+fn parse_signing_options(text: Option<&[u8]>) -> Result<ParsedOptions, SignError> {
+    let Some(text) = text else {
+        return Ok(ParsedOptions::default());
+    };
+
+    let text = match text.iter().position(|&b| b == 0) {
+        Some(nul) => &text[..nul],
+        None => text,
+    };
+    if text.iter().all(u8::is_ascii_whitespace) {
+        return Ok(ParsedOptions::default());
+    }
+
+    let lowered: Vec<u8> = text.iter().map(u8::to_ascii_lowercase).collect();
+    let lowered = std::str::from_utf8(&lowered).map_err(|_| SignError::MalformedOptions)?;
+
+    let mut parsed = ParsedOptions::default();
+    for item in lowered.split(',') {
+        let item = item.trim_matches(|c: char| c.is_ascii_whitespace());
+        if item.is_empty() {
+            return Err(SignError::MalformedOptions);
+        }
+        let Some((key, value)) = item.split_once('=') else {
+            return Err(SignError::MalformedOptions);
+        };
+        let key = key.trim_matches(|c: char| c.is_ascii_whitespace());
+        let value = value.trim_matches(|c: char| c.is_ascii_whitespace());
+        if key.is_empty() || value.is_empty() || value.contains('=') {
+            return Err(SignError::MalformedOptions);
+        }
+        match key {
+            "digest-algo" => {
+                parsed.digest = Some(match value {
+                    "sha256" => HashAlgorithm::Sha256,
+                    "sha384" => HashAlgorithm::Sha384,
+                    "sha512" => HashAlgorithm::Sha512,
+                    other => return Err(SignError::UnsupportedDigest(other.to_owned())),
+                });
+            }
+            _ => return Err(SignError::UnknownOption(key.to_owned())),
+        }
+    }
+
+    Ok(parsed)
+}
+
+#[derive(Clone, Debug)]
+struct RawKeyPacket {
+    tag: u8,
+    body: Vec<u8>,
+    public: PublicKey,
+    can_sign: bool,
+}
+
+#[derive(Clone, Debug)]
+struct RawKeyBlock {
+    primary: RawKeyPacket,
+    subkeys: Vec<RawKeyPacket>,
+}
+
+fn map_key_parse_error(error: Error) -> SignError {
+    match error {
+        Error::UnknownPubAlgo => SignError::UnsupportedSigningAlgorithm,
+        _ => SignError::CorruptKey,
+    }
+}
+
+fn parse_key_packet(tag: u8, body: Vec<u8>) -> Result<RawKeyPacket, SignError> {
+    let public = parse_public(&body).map_err(map_key_parse_error)?;
+    if matches!(tag, TAG_PUBLIC_KEY | TAG_PUBLIC_SUBKEY) && public.public_len != body.len() {
+        return Err(SignError::CorruptKey);
+    }
+    Ok(RawKeyPacket {
+        tag,
+        body,
+        public,
+        can_sign: false,
+    })
+}
+
+fn parse_signature(body: &[u8]) -> Result<Signature, SignError> {
+    let len = u32::try_from(body.len()).map_err(|_| SignError::CorruptKey)?;
+    let header = PacketHeader::new_fixed(Tag::Signature, len);
+    Signature::try_from_reader(header, body).map_err(|_| SignError::CorruptKey)
+}
+
+/// Parse key blocks from raw packets.
+///
+/// The packet framing and key IDs come from our own parser, so malformed key
+/// blocks are rejected instead of being silently repaired by rPGP. Key flags
+/// are read from direct key signatures and user certifications for the primary
+/// key, and from subkey binding signatures for subkeys.
+fn parse_key_blocks(data: &[u8]) -> Result<Vec<RawKeyBlock>, SignError> {
+    let packets = parse_packets(data).map_err(|_| SignError::CorruptKey)?;
+    let mut blocks: Vec<RawKeyBlock> = Vec::new();
+    let mut current: Option<RawKeyBlock> = None;
+    let mut subkey_context: Option<usize> = None;
+
+    for packet in packets {
+        match packet.tag {
+            TAG_SECRET_KEY | TAG_PUBLIC_KEY => {
+                if let Some(block) = current.take() {
+                    blocks.push(block);
+                }
+                let primary = parse_key_packet(packet.tag, packet.body)?;
+                current = Some(RawKeyBlock {
+                    primary,
+                    subkeys: Vec::new(),
+                });
+                subkey_context = None;
+            }
+            TAG_SECRET_SUBKEY | TAG_PUBLIC_SUBKEY => {
+                let block = current.as_mut().ok_or(SignError::CorruptKey)?;
+                let subkey = parse_key_packet(packet.tag, packet.body)?;
+                block.subkeys.push(subkey);
+                subkey_context = Some(block.subkeys.len() - 1);
+            }
+            TAG_SIGNATURE => {
+                let block = current.as_mut().ok_or(SignError::CorruptKey)?;
+                let signature = parse_signature(&packet.body)?;
+                let Some(typ) = signature.typ() else {
+                    // Unknown signature versions cannot carry usable key flags.
+                    continue;
+                };
+                let signs = signature.key_flags().sign();
+                if let Some(index) = subkey_context {
+                    if typ == SignatureType::SubkeyBinding && signs {
+                        if let Some(subkey) = block.subkeys.get_mut(index) {
+                            subkey.can_sign = true;
+                        }
+                    }
+                } else if signs {
+                    match typ {
+                        SignatureType::Key
+                        | SignatureType::CertGeneric
+                        | SignatureType::CertPersona
+                        | SignatureType::CertCasual
+                        | SignatureType::CertPositive => {
+                            block.primary.can_sign = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            TAG_USER_ID | TAG_USER_ATTR => {
+                if current.is_none() {
+                    return Err(SignError::CorruptKey);
+                }
+                // User certifications apply to the primary key.
+                subkey_context = None;
+            }
+            TAG_TRUST | TAG_MARKER => {}
+            _ => return Err(SignError::CorruptKey),
+        }
+    }
+
+    if let Some(block) = current {
+        blocks.push(block);
+    }
+    if blocks.is_empty() {
+        return Err(SignError::CorruptKey);
+    }
+    Ok(blocks)
+}
+
+fn signing_algorithm(public: &PublicKey) -> Result<SigningAlgorithm, SignError> {
+    match public.algorithm {
+        ALG_RSA_ENCRYPT_SIGN | ALG_RSA_SIGN => Ok(SigningAlgorithm::Rsa),
+        ALG_EDDSA => match &public.material {
+            Material::Eddsa { oid, .. } if oid.as_slice() == OID_ED25519 => {
+                Ok(SigningAlgorithm::Ed25519)
+            }
+            _ => Err(SignError::UnsupportedSigningAlgorithm),
+        },
+        ALG_ECDSA => match &public.material {
+            Material::Ecdsa { oid, .. } if oid.as_slice() == OID_NIST_P256 => {
+                Ok(SigningAlgorithm::EcdsaP256)
+            }
+            Material::Ecdsa { oid, .. } if oid.as_slice() == OID_NIST_P384 => {
+                Ok(SigningAlgorithm::EcdsaP384)
+            }
+            Material::Ecdsa { oid, .. } if oid.as_slice() == OID_NIST_P521 => {
+                Ok(SigningAlgorithm::EcdsaP521)
+            }
+            _ => Err(SignError::UnsupportedSigningAlgorithm),
+        },
+        _ => Err(SignError::UnsupportedSigningAlgorithm),
+    }
+}
+
+fn effective_digest(
+    algorithm: SigningAlgorithm,
+    options: &ParsedOptions,
+) -> Result<HashAlgorithm, SignError> {
+    let digest = options.digest.unwrap_or_else(|| algorithm.default_digest());
+    if !algorithm.accepts_digest(digest) {
+        return Err(SignError::DigestTooWeak {
+            digest: digest_name(digest),
+            curve: algorithm.curve_name(),
+        });
+    }
+    Ok(digest)
+}
+
+fn map_secret_error(error: super::key::SecretError) -> SignError {
+    match error {
+        super::key::SecretError::NeedPassword => SignError::NeedSecretPassword,
+        super::key::SecretError::WrongPassword => SignError::WrongPassword,
+        super::key::SecretError::UnsupportedCipher => SignError::UnsupportedCipher,
+        super::key::SecretError::CorruptKey => SignError::CorruptKey,
+    }
+}
+
+enum SignerKey {
+    Primary(RpgpSecretKey),
+    Subkey(RpgpSecretSubkey),
+}
+
+impl SignerKey {
+    fn as_signing_key(&self) -> &dyn SigningKey {
+        match self {
+            Self::Primary(key) => key,
+            Self::Subkey(key) => key,
+        }
+    }
+}
+
+fn parse_signer_key(packet: &RawKeyPacket) -> Result<SignerKey, SignError> {
+    let len = u32::try_from(packet.body.len()).map_err(|_| SignError::CorruptKey)?;
+    match packet.tag {
+        TAG_SECRET_KEY => {
+            let header = PacketHeader::new_fixed(Tag::SecretKey, len);
+            let key = RpgpSecretKey::try_from_reader(header, packet.body.as_slice())
+                .map_err(|_| SignError::CorruptKey)?;
+            Ok(SignerKey::Primary(key))
+        }
+        TAG_SECRET_SUBKEY => {
+            let header = PacketHeader::new_fixed(Tag::SecretSubkey, len);
+            let key = RpgpSecretSubkey::try_from_reader(header, packet.body.as_slice())
+                .map_err(|_| SignError::CorruptKey)?;
+            Ok(SignerKey::Subkey(key))
+        }
+        TAG_PUBLIC_KEY | TAG_PUBLIC_SUBKEY => Err(SignError::ExpectSecretKey),
+        _ => Err(SignError::CorruptKey),
+    }
+}
+
+/// Sign `data` as a binary OpenPGP signed message.
+pub(crate) fn sign_message(
+    data: &[u8],
+    key: &[u8],
+    password: Option<&[u8]>,
+    options: Option<&[u8]>,
+) -> Result<Vec<u8>, SignError> {
+    let options = parse_signing_options(options)?;
+    let blocks = parse_key_blocks(key)?;
+    if blocks.len() != 1 {
+        return Err(SignError::MultipleKeys);
+    }
+    let block = &blocks[0];
+
+    let selected = if block.primary.can_sign {
+        &block.primary
+    } else {
+        let mut candidates = block.subkeys.iter().filter(|subkey| subkey.can_sign);
+        let first = candidates.next().ok_or(SignError::NoSigningKey)?;
+        if candidates.next().is_some() {
+            return Err(SignError::MultipleSigningKeys);
+        }
+        first
+    };
+
+    // Algorithm support is checked before password validation so that an
+    // unsupported key always reports that error, even for a protected key.
+    let algorithm = signing_algorithm(&selected.public)?;
+    let digest = effective_digest(algorithm, &options)?;
+
+    if !matches!(selected.tag, TAG_SECRET_KEY | TAG_SECRET_SUBKEY) {
+        return Err(SignError::ExpectSecretKey);
+    }
+
+    let password = password.filter(|pw| !pw.is_empty());
+    super::key::validate_secret(&selected.body, password).map_err(map_secret_error)?;
+
+    let signer = parse_signer_key(selected)?;
+    let key_password = Password::from(password.unwrap_or(&[]));
+    let payload = Bytes::copy_from_slice(data);
+    let mut rng = rand::thread_rng();
+    let mut builder = MessageBuilder::from_bytes("", payload);
+    builder.sign(signer.as_signing_key(), key_password, digest);
+    builder
+        .to_vec(&mut rng)
+        .map_err(|_| SignError::SigningFailed)
+}
+
+enum VerifyKey {
+    Primary(RpgpPublicKey),
+    Subkey(RpgpPublicSubkey),
+}
+
+impl VerifyKey {
+    fn verifying_key(&self) -> &dyn VerifyingKey {
+        match self {
+            Self::Primary(key) => key,
+            Self::Subkey(key) => key,
+        }
+    }
+
+    fn matches_signature(&self, signature: &Signature) -> bool {
+        let issuer_key_ids = signature.issuer_key_id();
+        let issuer_fingerprints = signature.issuer_fingerprint();
+        if issuer_key_ids.is_empty() && issuer_fingerprints.is_empty() {
+            return true;
+        }
+        let (key_id, fingerprint) = match self {
+            Self::Primary(key) => (key.legacy_key_id(), key.fingerprint()),
+            Self::Subkey(key) => (key.legacy_key_id(), key.fingerprint()),
+        };
+        issuer_key_ids.iter().any(|&id| id == &key_id)
+            || issuer_fingerprints.iter().any(|&fp| fp == &fingerprint)
+    }
+}
+
+fn parse_verify_key(packet: &RawKeyPacket) -> Result<VerifyKey, SignError> {
+    let len = u32::try_from(packet.public.public_len).map_err(|_| SignError::CorruptKey)?;
+    let public_body = packet
+        .body
+        .get(..packet.public.public_len)
+        .ok_or(SignError::CorruptKey)?;
+    match packet.tag {
+        TAG_PUBLIC_KEY | TAG_SECRET_KEY => {
+            let header = PacketHeader::new_fixed(Tag::PublicKey, len);
+            let key = RpgpPublicKey::try_from_reader(header, public_body)
+                .map_err(|_| SignError::CorruptKey)?;
+            Ok(VerifyKey::Primary(key))
+        }
+        TAG_PUBLIC_SUBKEY | TAG_SECRET_SUBKEY => {
+            let header = PacketHeader::new_fixed(Tag::PublicSubkey, len);
+            let key = RpgpPublicSubkey::try_from_reader(header, public_body)
+                .map_err(|_| SignError::CorruptKey)?;
+            Ok(VerifyKey::Subkey(key))
+        }
+        _ => Err(SignError::CorruptKey),
+    }
+}
+
+fn collect_verification_keys(data: &[u8]) -> Result<Vec<VerifyKey>, SignError> {
+    let blocks = parse_key_blocks(data).map_err(|err| match err {
+        SignError::UnsupportedSigningAlgorithm => SignError::CorruptKey,
+        other => other,
+    })?;
+    let mut keys = Vec::new();
+    for block in &blocks {
+        keys.push(parse_verify_key(&block.primary)?);
+        for subkey in &block.subkeys {
+            keys.push(parse_verify_key(subkey)?);
+        }
+    }
+    if keys.is_empty() {
+        return Err(SignError::CorruptKey);
+    }
+    Ok(keys)
+}
+
+fn map_verify_error(error: ::pgp::errors::Error) -> SignError {
+    let message = error.to_string().to_ascii_lowercase();
+    if message.contains("unsupported") {
+        SignError::UnsupportedSignature
+    } else {
+        SignError::SignatureMismatch
+    }
+}
+
+/// Parse and verify a signed message, returning its payload only on success.
+pub(crate) fn verify_message(message: &[u8], key: &[u8]) -> Result<Vec<u8>, SignError> {
+    let mut msg = Message::from_bytes(message).map_err(|_| SignError::MalformedMessage)?;
+
+    let mut depth = 0usize;
+    while msg.is_compressed() {
+        depth += 1;
+        if depth > 16 {
+            return Err(SignError::MalformedMessage);
+        }
+        msg = msg.decompress().map_err(|_| SignError::MalformedMessage)?;
+    }
+
+    if !msg.is_signed() {
+        return if msg.is_encrypted() {
+            Err(SignError::UnsupportedSignature)
+        } else {
+            Err(SignError::UnsignedMessage)
+        };
+    }
+
+    let count = match &msg {
+        Message::Signed { reader, .. } => reader
+            .num_signatures()
+            .map_err(|_| SignError::MalformedMessage)?,
+        _ => return Err(SignError::MalformedMessage),
+    };
+    if count == 0 {
+        return Err(SignError::UnsignedMessage);
+    }
+    if count > 1 {
+        return Err(SignError::MultipleSignatures);
+    }
+
+    let keys = collect_verification_keys(key)?;
+    let payload = msg.as_data_vec().map_err(|_| SignError::MalformedMessage)?;
+
+    let matched = {
+        let Message::Signed { reader, .. } = &msg else {
+            return Err(SignError::MalformedMessage);
+        };
+        let signatures = reader
+            .signatures()
+            .map_err(|_| SignError::MalformedMessage)?
+            .ok_or(SignError::MalformedMessage)?;
+        if signatures.len() != 1 {
+            return Err(SignError::MultipleSignatures);
+        }
+        let signature = signatures[0].signature();
+        let config = signature.config().ok_or(SignError::UnsupportedSignature)?;
+        if !matches!(config.typ, SignatureType::Binary | SignatureType::Text) {
+            return Err(SignError::UnsupportedSignature);
+        }
+        if signature.version() != SignatureVersion::V4 {
+            return Err(SignError::UnsupportedSignature);
+        }
+        if !matches!(
+            config.hash_alg,
+            HashAlgorithm::Sha1
+                | HashAlgorithm::Sha256
+                | HashAlgorithm::Sha384
+                | HashAlgorithm::Sha512
+        ) {
+            return Err(SignError::UnsupportedSignature);
+        }
+
+        let mut found = None;
+        let mut matches = 0usize;
+        for (index, candidate) in keys.iter().enumerate() {
+            if candidate.matches_signature(signature) {
+                matches += 1;
+                found = Some(index);
+            }
+        }
+        match matches {
+            0 => return Err(SignError::WrongKey),
+            1 => found.expect("one matching key"),
+            _ => return Err(SignError::MultipleKeys),
+        }
+    };
+
+    msg.verify(keys[matched].verifying_key())
+        .map_err(map_verify_error)?;
+    Ok(payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ED25519_PROT_SEC: &[u8] = include_bytes!("../../tests/keys/ed25519-prot.sec.gpg");
+    const ED25519_PROT_PUB: &[u8] = include_bytes!("../../tests/keys/ed25519-prot.sec.pub.gpg");
+    const ED25519_SUB_SEC: &[u8] = include_bytes!("../../tests/keys/ed25519-sub.sec.gpg");
+    const ED25519_SUB_PUB: &[u8] = include_bytes!("../../tests/keys/ed25519-sub.pub.gpg");
+
+    #[test]
+    fn options_only_accept_digest_algo() {
+        assert_eq!(parse_signing_options(None), Ok(ParsedOptions::default()));
+        assert_eq!(
+            parse_signing_options(Some(b"  \t\n")),
+            Ok(ParsedOptions::default())
+        );
+        assert_eq!(
+            parse_signing_options(Some(b" DIGEST-ALGO=SHA256 ")),
+            Ok(ParsedOptions {
+                digest: Some(HashAlgorithm::Sha256)
+            })
+        );
+        assert_eq!(
+            parse_signing_options(Some(b"digest-algo=sha384\0junk")),
+            Ok(ParsedOptions {
+                digest: Some(HashAlgorithm::Sha384)
+            })
+        );
+        assert_eq!(
+            parse_signing_options(Some(b"text-mode=1")),
+            Err(SignError::UnknownOption("text-mode".to_owned()))
+        );
+        assert_eq!(
+            parse_signing_options(Some(b"digest-algo=sha1")),
+            Err(SignError::UnsupportedDigest("sha1".to_owned()))
+        );
+        assert_eq!(
+            parse_signing_options(Some(b"digest-algo")),
+            Err(SignError::MalformedOptions)
+        );
+    }
+
+    #[test]
+    fn ed25519_protected_round_trip() {
+        let signed = sign_message(b"hello protected", ED25519_PROT_SEC, Some(b"secret"), None)
+            .expect("sign");
+        let payload = verify_message(&signed, ED25519_PROT_PUB).expect("verify");
+        assert_eq!(payload, b"hello protected");
+    }
+
+    #[test]
+    fn ed25519_protected_password_errors() {
+        assert_eq!(
+            sign_message(b"data", ED25519_PROT_SEC, None, None),
+            Err(SignError::NeedSecretPassword)
+        );
+        assert_eq!(
+            sign_message(b"data", ED25519_PROT_SEC, Some(b""), None),
+            Err(SignError::NeedSecretPassword)
+        );
+        assert_eq!(
+            sign_message(b"data", ED25519_PROT_SEC, Some(b"wrong"), None),
+            Err(SignError::WrongPassword)
+        );
+    }
+
+    #[test]
+    fn ed25519_signing_subkey_round_trip() {
+        let signed = sign_message(b"hello subkey", ED25519_SUB_SEC, None, None).expect("sign");
+        let payload = verify_message(&signed, ED25519_SUB_PUB).expect("verify");
+        assert_eq!(payload, b"hello subkey");
+    }
+
+    #[test]
+    fn ed25519_public_key_rejected_and_wrong_key_detected() {
+        assert_eq!(
+            sign_message(b"data", ED25519_PROT_PUB, None, None),
+            Err(SignError::ExpectSecretKey)
+        );
+        let signed = sign_message(b"data", ED25519_SUB_SEC, None, None).expect("sign");
+        assert_eq!(
+            verify_message(&signed, ED25519_PROT_PUB),
+            Err(SignError::WrongKey)
+        );
+    }
+
+    #[test]
+    fn tampered_payload_is_rejected() {
+        let mut signed = sign_message(b"hello protected", ED25519_PROT_SEC, Some(b"secret"), None)
+            .expect("sign");
+        let pos = signed
+            .windows(b"hello protected".len())
+            .position(|window| window == b"hello protected")
+            .expect("payload in message");
+        signed[pos] ^= 1;
+        assert_eq!(
+            verify_message(&signed, ED25519_PROT_PUB),
+            Err(SignError::SignatureMismatch)
+        );
+    }
+}

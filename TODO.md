@@ -396,7 +396,7 @@ Legend as above: `[x]` done, `[~]` in progress, `[ ]` pending, `[!]` blocked.
       verification, exact signature counting and issuer matching
 - [x] SQL wrappers `pgp_sign`, `pgp_sign_bytea`, `pgp_verify`,
       `pgp_verify_bytea` with `STRICT` and volatility/parallel attributes;
-      `scripts/gen-legacy-sql.py` emits the eight overloads into the 2.0--2.1
+      `scripts/gen-legacy-sql.py` emits the signing overloads into the 2.0--2.1
       upgrade script and the frozen 2.0 catalogue stays at 37 functions
 - [x] `src/error.rs`: new signing errors and SQLSTATEs (22023 options/digest,
       39000 key/signature failures), existing contrib messages unchanged
@@ -425,14 +425,18 @@ Legend as above: `[x]` done, `[~]` in progress, `[ ]` pending, `[!]` blocked.
       DSA signatures verify); signing rejects DSA keys with
       `Unsupported signing algorithm`
 
-### Stage 4 — detached signatures and options (next)
+### Stage 4 — detached signatures and options (complete)
 
-- [ ] `pgp_sign_detached_bytea` / `pgp_sign_detached`
-- [ ] `pgp_verify_detached_bytea` / `pgp_verify_detached` returning `boolean`
-- [ ] GnuPG `--detach-sign` and `--verify sig data` interop in both directions
-- [ ] `digest-algo=sha256|sha384|sha512`; reject unsupported options clearly
-- [ ] Optional `text-mode=1` canonical-text CRLF signatures if kept in scope
-- [ ] Document that armor is composed with `armor()`/`dearmor()`
+- [x] `pgp_sign_detached_bytea` / `pgp_sign_detached`
+- [x] `pgp_verify_detached_bytea` / `pgp_verify_detached` returning `boolean`,
+      with `false` for mismatched data/keys and errors for malformed input
+- [x] GnuPG `--detach-sign` and `--verify sig data` interop in both directions
+      (`scripts/interop-pgp-sign.sh`), plus committed `tests/detached/`
+      fixtures including `--textmode`
+- [x] `digest-algo=sha256|sha384|sha512`; reject unsupported options clearly
+- [x] Keep `text-mode=1` rejected for signing (fixed contract) and verify
+      OpenPGP Text signatures from `gpg --textmode` with CRLF canonicalisation
+- [x] Document that armor is composed with `armor()`/`dearmor()`
 
 ### Stage 5 — tests, security and robustness
 

@@ -7,14 +7,19 @@
 //! counting, issuer matching and error mapping.
 
 use ::pgp::bytes::Bytes;
-use ::pgp::composed::{Message, MessageBuilder};
+use ::pgp::composed::{DetachedSignature, Message, MessageBuilder};
 use ::pgp::crypto::hash::HashAlgorithm;
+use ::pgp::crypto::public_key::PublicKeyAlgorithm;
 use ::pgp::packet::{
     PacketHeader, PublicKey as RpgpPublicKey, PublicSubkey as RpgpPublicSubkey,
     SecretKey as RpgpSecretKey, SecretSubkey as RpgpSecretSubkey, Signature, SignatureType,
     SignatureVersion,
 };
-use ::pgp::types::{KeyDetails, Password, SigningKey, Tag, VerifyingKey};
+use ::pgp::ser::Serialize;
+use ::pgp::types::{
+    Fingerprint, KeyDetails, KeyId, KeyVersion, Password, PublicParams, SignatureBytes, SigningKey,
+    Tag, Timestamp, VerifyingKey,
+};
 
 use super::Error;
 use super::key::{
@@ -332,6 +337,7 @@ fn map_secret_error(error: super::key::SecretError) -> SignError {
     }
 }
 
+#[derive(Debug)]
 enum SignerKey {
     Primary(RpgpSecretKey),
     Subkey(RpgpSecretSubkey),
@@ -343,6 +349,51 @@ impl SignerKey {
             Self::Primary(key) => key,
             Self::Subkey(key) => key,
         }
+    }
+}
+
+impl KeyDetails for SignerKey {
+    fn version(&self) -> KeyVersion {
+        self.as_signing_key().version()
+    }
+
+    fn legacy_key_id(&self) -> KeyId {
+        self.as_signing_key().legacy_key_id()
+    }
+
+    fn fingerprint(&self) -> Fingerprint {
+        self.as_signing_key().fingerprint()
+    }
+
+    fn algorithm(&self) -> PublicKeyAlgorithm {
+        self.as_signing_key().algorithm()
+    }
+
+    fn created_at(&self) -> Timestamp {
+        self.as_signing_key().created_at()
+    }
+
+    fn legacy_v3_expiration_days(&self) -> Option<u16> {
+        self.as_signing_key().legacy_v3_expiration_days()
+    }
+
+    fn public_params(&self) -> &PublicParams {
+        self.as_signing_key().public_params()
+    }
+}
+
+impl SigningKey for SignerKey {
+    fn sign(
+        &self,
+        key_pw: &Password,
+        hash: HashAlgorithm,
+        data: &[u8],
+    ) -> ::pgp::errors::Result<SignatureBytes> {
+        self.as_signing_key().sign(key_pw, hash, data)
+    }
+
+    fn hash_alg(&self) -> HashAlgorithm {
+        self.as_signing_key().hash_alg()
     }
 }
 
@@ -366,13 +417,17 @@ fn parse_signer_key(packet: &RawKeyPacket) -> Result<SignerKey, SignError> {
     }
 }
 
-/// Sign `data` as a binary OpenPGP signed message.
-pub(crate) fn sign_message(
-    data: &[u8],
+struct PreparedSigner {
+    signer: SignerKey,
+    password: Password,
+    digest: HashAlgorithm,
+}
+
+fn prepare_signer(
     key: &[u8],
     password: Option<&[u8]>,
     options: Option<&[u8]>,
-) -> Result<Vec<u8>, SignError> {
+) -> Result<PreparedSigner, SignError> {
     let options = parse_signing_options(options)?;
     let blocks = parse_key_blocks(key)?;
     if blocks.len() != 1 {
@@ -405,15 +460,53 @@ pub(crate) fn sign_message(
 
     let signer = parse_signer_key(selected)?;
     let key_password = Password::from(password.unwrap_or(&[]));
+    Ok(PreparedSigner {
+        signer,
+        password: key_password,
+        digest,
+    })
+}
+
+/// Sign `data` as a binary OpenPGP signed message.
+pub(crate) fn sign_message(
+    data: &[u8],
+    key: &[u8],
+    password: Option<&[u8]>,
+    options: Option<&[u8]>,
+) -> Result<Vec<u8>, SignError> {
+    let PreparedSigner {
+        signer,
+        password,
+        digest,
+    } = prepare_signer(key, password, options)?;
     let payload = Bytes::copy_from_slice(data);
     let mut rng = rand::thread_rng();
     let mut builder = MessageBuilder::from_bytes("", payload);
-    builder.sign(signer.as_signing_key(), key_password, digest);
+    builder.sign(signer.as_signing_key(), password, digest);
     builder
         .to_vec(&mut rng)
         .map_err(|_| SignError::SigningFailed)
 }
 
+/// Sign `data` as a binary OpenPGP detached signature packet.
+pub(crate) fn sign_detached(
+    data: &[u8],
+    key: &[u8],
+    password: Option<&[u8]>,
+    options: Option<&[u8]>,
+) -> Result<Vec<u8>, SignError> {
+    let PreparedSigner {
+        signer,
+        password,
+        digest,
+    } = prepare_signer(key, password, options)?;
+    let mut rng = rand::thread_rng();
+    let signature = DetachedSignature::sign_binary_data(&mut rng, &signer, &password, digest, data)
+        .map_err(|_| SignError::SigningFailed)?;
+    signature.to_bytes().map_err(|_| SignError::SigningFailed)
+}
+
+#[derive(Debug)]
 enum VerifyKey {
     Primary(RpgpPublicKey),
     Subkey(RpgpPublicSubkey),
@@ -438,6 +531,47 @@ impl VerifyKey {
             Self::Subkey(key) => (key.legacy_key_id(), key.fingerprint()),
         };
         issuer_key_ids.contains(&&key_id) || issuer_fingerprints.contains(&&fingerprint)
+    }
+}
+
+impl KeyDetails for VerifyKey {
+    fn version(&self) -> KeyVersion {
+        self.verifying_key().version()
+    }
+
+    fn legacy_key_id(&self) -> KeyId {
+        self.verifying_key().legacy_key_id()
+    }
+
+    fn fingerprint(&self) -> Fingerprint {
+        self.verifying_key().fingerprint()
+    }
+
+    fn algorithm(&self) -> PublicKeyAlgorithm {
+        self.verifying_key().algorithm()
+    }
+
+    fn created_at(&self) -> Timestamp {
+        self.verifying_key().created_at()
+    }
+
+    fn legacy_v3_expiration_days(&self) -> Option<u16> {
+        self.verifying_key().legacy_v3_expiration_days()
+    }
+
+    fn public_params(&self) -> &PublicParams {
+        self.verifying_key().public_params()
+    }
+}
+
+impl VerifyingKey for VerifyKey {
+    fn verify(
+        &self,
+        hash: HashAlgorithm,
+        data: &[u8],
+        sig: &SignatureBytes,
+    ) -> ::pgp::errors::Result<()> {
+        self.verifying_key().verify(hash, data, sig)
     }
 }
 
@@ -491,6 +625,64 @@ fn map_verify_error(error: ::pgp::errors::Error) -> SignError {
     }
 }
 
+fn parse_detached_signature(data: &[u8]) -> Result<Signature, SignError> {
+    let packets = parse_packets(data).map_err(|_| SignError::MalformedMessage)?;
+    if packets.is_empty() {
+        return Err(SignError::MalformedMessage);
+    }
+    let mut parsed = None;
+    for packet in &packets {
+        if packet.tag != TAG_SIGNATURE {
+            return Err(SignError::MalformedMessage);
+        }
+        if parsed.is_some() {
+            return Err(SignError::MultipleSignatures);
+        }
+        let len = u32::try_from(packet.body.len()).map_err(|_| SignError::MalformedMessage)?;
+        let header = PacketHeader::new_fixed(Tag::Signature, len);
+        let signature = Signature::try_from_reader(header, packet.body.as_slice())
+            .map_err(|_| SignError::MalformedMessage)?;
+        parsed = Some(signature);
+    }
+    parsed.ok_or(SignError::MalformedMessage)
+}
+
+fn validate_data_signature(signature: &Signature) -> Result<(), SignError> {
+    let config = signature.config().ok_or(SignError::UnsupportedSignature)?;
+    if !matches!(config.typ, SignatureType::Binary | SignatureType::Text) {
+        return Err(SignError::UnsupportedSignature);
+    }
+    if signature.version() != SignatureVersion::V4 {
+        return Err(SignError::UnsupportedSignature);
+    }
+    if !matches!(
+        config.hash_alg,
+        HashAlgorithm::Sha1 | HashAlgorithm::Sha256 | HashAlgorithm::Sha384 | HashAlgorithm::Sha512
+    ) {
+        return Err(SignError::UnsupportedSignature);
+    }
+    Ok(())
+}
+
+fn find_verification_key<'a>(
+    signature: &Signature,
+    keys: &'a [VerifyKey],
+) -> Result<Option<&'a VerifyKey>, SignError> {
+    let mut found = None;
+    let mut matches = 0usize;
+    for candidate in keys {
+        if candidate.matches_signature(signature) {
+            matches += 1;
+            found = Some(candidate);
+        }
+    }
+    match matches {
+        0 => Ok(None),
+        1 => Ok(found),
+        _ => Err(SignError::MultipleKeys),
+    }
+}
+
 /// Parse and verify a signed message, returning its payload only on success.
 pub(crate) fn verify_message(message: &[u8], key: &[u8]) -> Result<Vec<u8>, SignError> {
     let mut msg = Message::from_bytes(message).map_err(|_| SignError::MalformedMessage)?;
@@ -528,7 +720,7 @@ pub(crate) fn verify_message(message: &[u8], key: &[u8]) -> Result<Vec<u8>, Sign
     let keys = collect_verification_keys(key)?;
     let payload = msg.as_data_vec().map_err(|_| SignError::MalformedMessage)?;
 
-    let matched = {
+    {
         let Message::Signed { reader, .. } = &msg else {
             return Err(SignError::MalformedMessage);
         };
@@ -540,41 +732,36 @@ pub(crate) fn verify_message(message: &[u8], key: &[u8]) -> Result<Vec<u8>, Sign
             return Err(SignError::MultipleSignatures);
         }
         let signature = signatures[0].signature();
-        let config = signature.config().ok_or(SignError::UnsupportedSignature)?;
-        if !matches!(config.typ, SignatureType::Binary | SignatureType::Text) {
-            return Err(SignError::UnsupportedSignature);
-        }
-        if signature.version() != SignatureVersion::V4 {
-            return Err(SignError::UnsupportedSignature);
-        }
-        if !matches!(
-            config.hash_alg,
-            HashAlgorithm::Sha1
-                | HashAlgorithm::Sha256
-                | HashAlgorithm::Sha384
-                | HashAlgorithm::Sha512
-        ) {
-            return Err(SignError::UnsupportedSignature);
-        }
-
-        let mut found = None;
-        let mut matches = 0usize;
-        for (index, candidate) in keys.iter().enumerate() {
-            if candidate.matches_signature(signature) {
-                matches += 1;
-                found = Some(index);
-            }
-        }
-        match matches {
-            0 => return Err(SignError::WrongKey),
-            1 => found.expect("one matching key"),
-            _ => return Err(SignError::MultipleKeys),
-        }
-    };
-
-    msg.verify(keys[matched].verifying_key())
-        .map_err(map_verify_error)?;
+        validate_data_signature(signature)?;
+        let key = find_verification_key(signature, &keys)?.ok_or(SignError::WrongKey)?;
+        msg.verify(key.verifying_key()).map_err(map_verify_error)?;
+    }
     Ok(payload)
+}
+
+/// Verify a detached signature over `data`.
+///
+/// A valid detached signature that does not match the data or the supplied key
+/// returns `Ok(false)`; malformed keys, malformed signatures and ambiguous
+/// matching keys are errors.
+pub(crate) fn verify_detached(
+    data: &[u8],
+    signature: &[u8],
+    key: &[u8],
+) -> Result<bool, SignError> {
+    let signature = parse_detached_signature(signature)?;
+    let keys = collect_verification_keys(key)?;
+    validate_data_signature(&signature)?;
+    let Some(key) = find_verification_key(&signature, &keys)? else {
+        return Ok(false);
+    };
+    match signature.verify(key, data) {
+        Ok(()) => Ok(true),
+        Err(err) => match map_verify_error(err) {
+            SignError::UnsupportedSignature => Err(SignError::UnsupportedSignature),
+            _ => Ok(false),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -633,6 +820,28 @@ mod tests {
     const GPG_ECDSA_P384: &[u8] = include_bytes!("../../tests/signed/gpg-ecdsa-p384.bin");
     const GPG_ECDSA_P521: &[u8] = include_bytes!("../../tests/signed/gpg-ecdsa-p521.bin");
     const GPG_DSA2048: &[u8] = include_bytes!("../../tests/signed/gpg-dsa2048.bin");
+    const GPG_DETACHED_ED25519_PRIMARY: &[u8] =
+        include_bytes!("../../tests/detached/gpg-ed25519-primary.sig");
+    const GPG_DETACHED_ED25519_PROTECTED: &[u8] =
+        include_bytes!("../../tests/detached/gpg-ed25519-protected.sig");
+    const GPG_DETACHED_ED25519_SUBKEY: &[u8] =
+        include_bytes!("../../tests/detached/gpg-ed25519-subkey.sig");
+    const GPG_DETACHED_ED25519_TEXTMODE: &[u8] =
+        include_bytes!("../../tests/detached/gpg-ed25519-textmode.sig");
+    const GPG_DETACHED_RSA2048: &[u8] = include_bytes!("../../tests/detached/gpg-rsa2048.sig");
+    const GPG_DETACHED_RSA2048_SHA1: &[u8] =
+        include_bytes!("../../tests/detached/gpg-rsa2048-sha1.sig");
+    const GPG_DETACHED_RSA2048_PROTECTED: &[u8] =
+        include_bytes!("../../tests/detached/gpg-rsa2048-protected.sig");
+    const GPG_DETACHED_RSA3072: &[u8] = include_bytes!("../../tests/detached/gpg-rsa3072.sig");
+    const GPG_DETACHED_RSA4096: &[u8] = include_bytes!("../../tests/detached/gpg-rsa4096.sig");
+    const GPG_DETACHED_ECDSA_P256: &[u8] =
+        include_bytes!("../../tests/detached/gpg-ecdsa-p256.sig");
+    const GPG_DETACHED_ECDSA_P384: &[u8] =
+        include_bytes!("../../tests/detached/gpg-ecdsa-p384.sig");
+    const GPG_DETACHED_ECDSA_P521: &[u8] =
+        include_bytes!("../../tests/detached/gpg-ecdsa-p521.sig");
+    const GPG_DETACHED_DSA2048: &[u8] = include_bytes!("../../tests/detached/gpg-dsa2048.sig");
 
     #[test]
     fn options_only_accept_digest_algo() {
@@ -1188,6 +1397,332 @@ mod tests {
         assert_eq!(
             verify_message(&signed, ED25519_SUB_PUB),
             Err(SignError::MultipleSignatures)
+        );
+    }
+
+    fn detached_config(signature: &[u8]) -> ::pgp::packet::SignatureConfig {
+        let packets = parse_packets(signature).expect("detached packets");
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].tag, TAG_SIGNATURE);
+        parse_signature(&packets[0].body)
+            .expect("signature packet")
+            .config()
+            .expect("signature config")
+            .clone()
+    }
+
+    #[test]
+    fn detached_signatures_round_trip_all_algorithms() {
+        for (secret, public, password, label) in [
+            (ED25519_SUB_SEC, ED25519_SUB_PUB, None, "ed25519-sub"),
+            (
+                ED25519_PROT_SEC,
+                ED25519_PROT_PUB,
+                Some(b"secret".as_slice()),
+                "ed25519-prot",
+            ),
+            (RSA_SEC, RSA_PUB, None, "rsa2048"),
+            (
+                RSA_PROT_SEC,
+                RSA_PROT_PUB,
+                Some(b"secret".as_slice()),
+                "rsa2048-prot",
+            ),
+            (ECDSA_P256_SEC, ECDSA_P256_PUB, None, "p256"),
+            (ECDSA_P384_SEC, ECDSA_P384_PUB, None, "p384"),
+            (ECDSA_P521_SEC, ECDSA_P521_PUB, None, "p521"),
+        ] {
+            let data = format!("detached {label}").into_bytes();
+            let signature = sign_detached(&data, secret, password, None)
+                .unwrap_or_else(|err| panic!("{label} detached sign: {err:?}"));
+            assert_eq!(
+                detached_config(&signature).typ,
+                SignatureType::Binary,
+                "{label} signature type"
+            );
+            assert_eq!(
+                verify_detached(&data, &signature, public),
+                Ok(true),
+                "{label} verify"
+            );
+            assert_eq!(
+                verify_detached(b"different data", &signature, public),
+                Ok(false),
+                "{label} mismatching data"
+            );
+            assert_eq!(
+                verify_detached(&data, &signature, ED25519_PRIMARY_PUB),
+                Ok(false),
+                "{label} mismatching key"
+            );
+        }
+    }
+
+    #[test]
+    fn detached_signatures_use_options_and_curve_digests() {
+        for (secret, public, digest, default) in [
+            (RSA_SEC, RSA_PUB, HashAlgorithm::Sha512, false),
+            (ECDSA_P256_SEC, ECDSA_P256_PUB, HashAlgorithm::Sha384, false),
+            (ECDSA_P384_SEC, ECDSA_P384_PUB, HashAlgorithm::Sha384, true),
+            (ECDSA_P521_SEC, ECDSA_P521_PUB, HashAlgorithm::Sha512, true),
+        ] {
+            let options = if default {
+                None
+            } else {
+                Some(match digest {
+                    HashAlgorithm::Sha384 => b"digest-algo=sha384".as_slice(),
+                    HashAlgorithm::Sha512 => b"digest-algo=sha512".as_slice(),
+                    _ => unreachable!(),
+                })
+            };
+            let signature = sign_detached(b"detached options", secret, None, options)
+                .expect("detached sign with options");
+            assert_eq!(detached_config(&signature).hash_alg, digest);
+            assert_eq!(
+                verify_detached(b"detached options", &signature, public),
+                Ok(true)
+            );
+        }
+        assert_eq!(
+            sign_detached(b"data", ECDSA_P384_SEC, None, Some(b"digest-algo=sha256"),),
+            Err(SignError::DigestTooWeak {
+                digest: "sha256",
+                curve: "NIST P-384",
+            })
+        );
+    }
+
+    #[test]
+    fn detached_signing_errors_match_message_signing() {
+        assert_eq!(
+            sign_detached(b"data", ED25519_PROT_SEC, None, None),
+            Err(SignError::NeedSecretPassword)
+        );
+        assert_eq!(
+            sign_detached(b"data", ED25519_PROT_SEC, Some(b"wrong"), None),
+            Err(SignError::WrongPassword)
+        );
+        assert_eq!(
+            sign_detached(b"data", ED25519_SUB_PUB, None, None),
+            Err(SignError::ExpectSecretKey)
+        );
+        assert_eq!(
+            sign_detached(b"data", DSA_VERIFY_SEC, None, None),
+            Err(SignError::UnsupportedSigningAlgorithm)
+        );
+        assert_eq!(
+            sign_detached(b"data", ED25519_CERTONLY_SEC, None, None),
+            Err(SignError::NoSigningKey)
+        );
+        assert_eq!(
+            sign_detached(b"data", ED25519_MULTISUB_SEC, None, None),
+            Err(SignError::MultipleSigningKeys)
+        );
+        assert_eq!(
+            sign_detached(b"data", ED25519_SUB_SEC, None, Some(b"text-mode=1")),
+            Err(SignError::UnknownOption("text-mode".to_owned()))
+        );
+        assert_eq!(
+            sign_detached(b"data", ED25519_SUB_SEC, None, Some(b"digest-algo=sha1")),
+            Err(SignError::UnsupportedDigest("sha1".to_owned()))
+        );
+        assert_eq!(
+            sign_detached(b"data", ED25519_SUB_SEC, None, Some(b"digest-algo")),
+            Err(SignError::MalformedOptions)
+        );
+        let mut two_blocks = ED25519_PROT_SEC.to_vec();
+        two_blocks.extend_from_slice(ED25519_SUB_SEC);
+        assert_eq!(
+            sign_detached(b"data", &two_blocks, Some(b"secret"), None),
+            Err(SignError::MultipleKeys)
+        );
+    }
+
+    #[test]
+    fn gpg_detached_fixtures_verify() {
+        for (signature, public, payload) in [
+            (
+                GPG_DETACHED_ED25519_PRIMARY,
+                ED25519_PRIMARY_PUB,
+                b"GnuPG Ed25519 primary
+"
+                .as_slice(),
+            ),
+            (
+                GPG_DETACHED_ED25519_PROTECTED,
+                ED25519_PROT_PUB,
+                "GnuPG Ed25519 protected: привет
+"
+                .as_bytes(),
+            ),
+            (
+                GPG_DETACHED_ED25519_SUBKEY,
+                ED25519_SUB_PUB,
+                b"GnuPG Ed25519 subkey
+"
+                .as_slice(),
+            ),
+            (
+                GPG_DETACHED_RSA2048,
+                RSA_PUB,
+                b"GnuPG RSA2048
+"
+                .as_slice(),
+            ),
+            (
+                GPG_DETACHED_RSA2048_SHA1,
+                RSA_PUB,
+                b"GnuPG RSA2048 SHA1
+"
+                .as_slice(),
+            ),
+            (
+                GPG_DETACHED_RSA2048_PROTECTED,
+                RSA_PROT_PUB,
+                b"GnuPG RSA2048 protected
+"
+                .as_slice(),
+            ),
+            (
+                GPG_DETACHED_RSA3072,
+                RSA3072_PUB,
+                b"GnuPG RSA3072
+"
+                .as_slice(),
+            ),
+            (
+                GPG_DETACHED_RSA4096,
+                RSA4096_PUB,
+                b"GnuPG RSA4096
+"
+                .as_slice(),
+            ),
+            (
+                GPG_DETACHED_ECDSA_P256,
+                ECDSA_P256_PUB,
+                b"GnuPG ECDSA P-256
+"
+                .as_slice(),
+            ),
+            (
+                GPG_DETACHED_ECDSA_P384,
+                ECDSA_P384_PUB,
+                b"GnuPG ECDSA P-384
+"
+                .as_slice(),
+            ),
+            (
+                GPG_DETACHED_ECDSA_P521,
+                ECDSA_P521_PUB,
+                b"GnuPG ECDSA P-521
+"
+                .as_slice(),
+            ),
+            (
+                GPG_DETACHED_DSA2048,
+                DSA_VERIFY_PUB,
+                b"GnuPG DSA verify
+"
+                .as_slice(),
+            ),
+        ] {
+            assert_eq!(verify_detached(payload, signature, public), Ok(true));
+            assert_eq!(
+                verify_detached(b"wrong payload", signature, public),
+                Ok(false)
+            );
+        }
+
+        // Verification accepts a secret key block and does not need the password.
+        assert_eq!(
+            verify_detached(
+                "GnuPG Ed25519 protected: привет
+"
+                .as_bytes(),
+                GPG_DETACHED_ED25519_PROTECTED,
+                ED25519_PROT_SEC,
+            ),
+            Ok(true)
+        );
+
+        // GnuPG --textmode signatures canonicalize LF/CRLF line endings.
+        assert_eq!(
+            detached_config(GPG_DETACHED_ED25519_TEXTMODE).typ,
+            SignatureType::Text
+        );
+        for payload in [
+            b"GnuPG Ed25519 text
+",
+            b"GnuPG Ed25519 text
+",
+        ] {
+            assert_eq!(
+                verify_detached(payload, GPG_DETACHED_ED25519_TEXTMODE, ED25519_PRIMARY_PUB),
+                Ok(true)
+            );
+        }
+        assert_eq!(
+            verify_detached(
+                b"GnuPG Ed25519 text",
+                GPG_DETACHED_ED25519_TEXTMODE,
+                ED25519_PRIMARY_PUB
+            ),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn detached_keyring_matching_and_errors() {
+        let data = b"detached keyring";
+        let signature = sign_detached(data, RSA_SEC, None, None).expect("rsa detached sign");
+
+        let mut keyring = ED25519_PRIMARY_PUB.to_vec();
+        keyring.extend_from_slice(RSA_PUB);
+        assert_eq!(verify_detached(data, &signature, &keyring), Ok(true));
+
+        let mut wrong_keyring = ED25519_PRIMARY_PUB.to_vec();
+        wrong_keyring.extend_from_slice(RSA_PROT_PUB);
+        assert_eq!(verify_detached(data, &signature, &wrong_keyring), Ok(false));
+
+        let mut duplicate = RSA_PUB.to_vec();
+        duplicate.extend_from_slice(RSA_PUB);
+        assert_eq!(
+            verify_detached(data, &signature, &duplicate),
+            Err(SignError::MultipleKeys)
+        );
+
+        assert_eq!(
+            verify_detached(data, b"not a signature", RSA_PUB),
+            Err(SignError::MalformedMessage)
+        );
+        assert_eq!(
+            verify_detached(data, b"", RSA_PUB),
+            Err(SignError::MalformedMessage)
+        );
+        assert_eq!(
+            verify_detached(data, &signature[..signature.len() - 1], RSA_PUB),
+            Err(SignError::MalformedMessage)
+        );
+        let signed_message = sign_message(data, RSA_SEC, None, None).expect("signed message");
+        assert_eq!(
+            verify_detached(data, &signed_message, RSA_PUB),
+            Err(SignError::MalformedMessage)
+        );
+
+        let mut two_signatures = signature.clone();
+        two_signatures.extend_from_slice(&signature);
+        assert_eq!(
+            verify_detached(data, &two_signatures, RSA_PUB),
+            Err(SignError::MultipleSignatures)
+        );
+
+        let mut tampered = signature.clone();
+        *tampered.last_mut().expect("signature byte") ^= 1;
+        assert_eq!(verify_detached(data, &tampered, RSA_PUB), Ok(false));
+
+        assert_eq!(
+            verify_detached(data, &signature, b"not a key"),
+            Err(SignError::CorruptKey)
         );
     }
 }

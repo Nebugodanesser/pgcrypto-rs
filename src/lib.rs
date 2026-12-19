@@ -397,6 +397,64 @@ fn pgp_verify_bytea(message: &[u8], key: &[u8]) -> Vec<u8> {
     pgp::verify_message(message, key).unwrap_or_else(|err| error::signing(err))
 }
 
+fn pgp_sign_detached_inner(
+    data: &[u8],
+    key: &[u8],
+    password: Option<&[u8]>,
+    options: Option<&[u8]>,
+) -> Vec<u8> {
+    pgp::sign_detached(data, key, password, options).unwrap_or_else(|err| error::signing(err))
+}
+
+#[pg_extern(volatile, strict, parallel_safe)]
+fn pgp_sign_detached(data: &[u8], key: &[u8]) -> Vec<u8> {
+    pgp_sign_detached_inner(data, key, None, None)
+}
+
+#[pg_extern(name = "pgp_sign_detached", volatile, strict, parallel_safe)]
+fn pgp_sign_detached_password(data: &[u8], key: &[u8], password: &[u8]) -> Vec<u8> {
+    pgp_sign_detached_inner(data, key, Some(password), None)
+}
+
+#[pg_extern(name = "pgp_sign_detached", volatile, strict, parallel_safe)]
+fn pgp_sign_detached_options(data: &[u8], key: &[u8], password: &[u8], options: &[u8]) -> Vec<u8> {
+    pgp_sign_detached_inner(data, key, Some(password), Some(options))
+}
+
+#[pg_extern(volatile, strict, parallel_safe)]
+fn pgp_sign_detached_bytea(data: &[u8], key: &[u8]) -> Vec<u8> {
+    pgp_sign_detached_inner(data, key, None, None)
+}
+
+#[pg_extern(name = "pgp_sign_detached_bytea", volatile, strict, parallel_safe)]
+fn pgp_sign_detached_bytea_password(data: &[u8], key: &[u8], password: &[u8]) -> Vec<u8> {
+    pgp_sign_detached_inner(data, key, Some(password), None)
+}
+
+#[pg_extern(name = "pgp_sign_detached_bytea", volatile, strict, parallel_safe)]
+fn pgp_sign_detached_bytea_options(
+    data: &[u8],
+    key: &[u8],
+    password: &[u8],
+    options: &[u8],
+) -> Vec<u8> {
+    pgp_sign_detached_inner(data, key, Some(password), Some(options))
+}
+
+fn pgp_verify_detached_inner(data: &[u8], signature: &[u8], key: &[u8]) -> bool {
+    pgp::verify_detached(data, signature, key).unwrap_or_else(|err| error::signing(err))
+}
+
+#[pg_extern(immutable, strict, parallel_safe)]
+fn pgp_verify_detached(data: &[u8], signature: &[u8], key: &[u8]) -> bool {
+    pgp_verify_detached_inner(data, signature, key)
+}
+
+#[pg_extern(immutable, strict, parallel_safe)]
+fn pgp_verify_detached_bytea(data: &[u8], signature: &[u8], key: &[u8]) -> bool {
+    pgp_verify_detached_inner(data, signature, key)
+}
+
 /// `parse_key_value_arrays()`: validate the header arrays and pair them up.
 ///
 /// `Array::into_array_type()` is used to recover the dimensionality that
@@ -723,6 +781,46 @@ DROP FUNCTION pgp_verify_bytea(bytea, bytea);
 CREATE FUNCTION pgp_verify_bytea(bytea, bytea) RETURNS bytea
 AS 'MODULE_PATHNAME', 'pgp_verify_bytea_wrapper'
 LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+
+DROP FUNCTION pgp_sign_detached(bytea, bytea);
+CREATE FUNCTION pgp_sign_detached(text, bytea) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sign_detached_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+DROP FUNCTION pgp_sign_detached(bytea, bytea, bytea);
+CREATE FUNCTION pgp_sign_detached(text, bytea, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sign_detached_password_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+DROP FUNCTION pgp_sign_detached(bytea, bytea, bytea, bytea);
+CREATE FUNCTION pgp_sign_detached(text, bytea, text, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sign_detached_options_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+DROP FUNCTION pgp_sign_detached_bytea(bytea, bytea);
+CREATE FUNCTION pgp_sign_detached_bytea(bytea, bytea) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sign_detached_bytea_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+DROP FUNCTION pgp_sign_detached_bytea(bytea, bytea, bytea);
+CREATE FUNCTION pgp_sign_detached_bytea(bytea, bytea, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sign_detached_bytea_password_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+DROP FUNCTION pgp_sign_detached_bytea(bytea, bytea, bytea, bytea);
+CREATE FUNCTION pgp_sign_detached_bytea(bytea, bytea, text, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sign_detached_bytea_options_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+DROP FUNCTION pgp_verify_detached(bytea, bytea, bytea);
+CREATE FUNCTION pgp_verify_detached(text, bytea, bytea) RETURNS boolean
+AS 'MODULE_PATHNAME', 'pgp_verify_detached_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+
+DROP FUNCTION pgp_verify_detached_bytea(bytea, bytea, bytea);
+CREATE FUNCTION pgp_verify_detached_bytea(bytea, bytea, bytea) RETURNS boolean
+AS 'MODULE_PATHNAME', 'pgp_verify_detached_bytea_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
 "#,
     name = "signing_api",
     requires = [
@@ -733,7 +831,15 @@ LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
         pgp_sign_bytea_password,
         pgp_sign_bytea_options,
         pgp_verify,
-        pgp_verify_bytea
+        pgp_verify_bytea,
+        pgp_sign_detached,
+        pgp_sign_detached_password,
+        pgp_sign_detached_options,
+        pgp_sign_detached_bytea,
+        pgp_sign_detached_bytea_password,
+        pgp_sign_detached_bytea_options,
+        pgp_verify_detached,
+        pgp_verify_detached_bytea
     ]
 );
 
@@ -831,7 +937,11 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
             signing,
             "sql/pgcrypto--2.0--2.1.sql is stale"
         );
-        assert_eq!(signing.len(), 8, "SQL 2.1 adds eight signing API functions");
+        assert_eq!(
+            signing.len(),
+            16,
+            "SQL 2.1 adds sixteen signing API functions"
+        );
         let v20 = std::fs::read_to_string(format!("{manifest}/sql/pgcrypto--2.0.sql"))
             .expect("frozen 2.0 script");
         assert!(
@@ -1154,8 +1264,8 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
 
         // contrib's scripts issue no GRANTs: the 37 contrib functions rely on
         // the default PUBLIC EXECUTE privilege (proacl IS NULL) and belong to
-        // the extension.  The 8 extension-only 2.1 signing functions keep the
-        // same default.  An explicit ACL would silently break callers that
+        // the extension.  The 16 extension-only 2.1 signing functions keep
+        // the same default.  An explicit ACL would silently break callers that
         // rely on the default. Restrict to the extension's own schema: a
         // `cargo pgrx test` install also registers the `tests` schema
         // functions as extension members.
@@ -1169,7 +1279,7 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
                    AND p.pronamespace = \
                        (SELECT extnamespace FROM pg_extension WHERE extname = 'pgcrypto')"
             ),
-            "45"
+            "53"
         );
         assert_eq!(
             query_text(
@@ -3097,6 +3207,25 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
     const GPG_ECDSA_P384: &[u8] = include_bytes!("../tests/signed/gpg-ecdsa-p384.bin");
     const GPG_ECDSA_P521: &[u8] = include_bytes!("../tests/signed/gpg-ecdsa-p521.bin");
     const GPG_DSA2048: &[u8] = include_bytes!("../tests/signed/gpg-dsa2048.bin");
+    const GPG_DETACHED_ED25519_PRIMARY: &[u8] =
+        include_bytes!("../tests/detached/gpg-ed25519-primary.sig");
+    const GPG_DETACHED_ED25519_PROTECTED: &[u8] =
+        include_bytes!("../tests/detached/gpg-ed25519-protected.sig");
+    const GPG_DETACHED_ED25519_SUBKEY: &[u8] =
+        include_bytes!("../tests/detached/gpg-ed25519-subkey.sig");
+    const GPG_DETACHED_ED25519_TEXTMODE: &[u8] =
+        include_bytes!("../tests/detached/gpg-ed25519-textmode.sig");
+    const GPG_DETACHED_RSA2048: &[u8] = include_bytes!("../tests/detached/gpg-rsa2048.sig");
+    const GPG_DETACHED_RSA2048_SHA1: &[u8] =
+        include_bytes!("../tests/detached/gpg-rsa2048-sha1.sig");
+    const GPG_DETACHED_RSA2048_PROTECTED: &[u8] =
+        include_bytes!("../tests/detached/gpg-rsa2048-protected.sig");
+    const GPG_DETACHED_RSA3072: &[u8] = include_bytes!("../tests/detached/gpg-rsa3072.sig");
+    const GPG_DETACHED_RSA4096: &[u8] = include_bytes!("../tests/detached/gpg-rsa4096.sig");
+    const GPG_DETACHED_ECDSA_P256: &[u8] = include_bytes!("../tests/detached/gpg-ecdsa-p256.sig");
+    const GPG_DETACHED_ECDSA_P384: &[u8] = include_bytes!("../tests/detached/gpg-ecdsa-p384.sig");
+    const GPG_DETACHED_ECDSA_P521: &[u8] = include_bytes!("../tests/detached/gpg-ecdsa-p521.sig");
+    const GPG_DETACHED_DSA2048: &[u8] = include_bytes!("../tests/detached/gpg-dsa2048.sig");
 
     #[pg_test]
     fn pgp_sign_catalog_matches_api() {
@@ -3116,8 +3245,16 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
              pgp_sign_bytea(bytea, bytea):v:true:s:bytea,\
              pgp_sign_bytea(bytea, bytea, text):v:true:s:bytea,\
              pgp_sign_bytea(bytea, bytea, text, text):v:true:s:bytea,\
+             pgp_sign_detached(text, bytea):v:true:s:bytea,\
+             pgp_sign_detached(text, bytea, text):v:true:s:bytea,\
+             pgp_sign_detached(text, bytea, text, text):v:true:s:bytea,\
+             pgp_sign_detached_bytea(bytea, bytea):v:true:s:bytea,\
+             pgp_sign_detached_bytea(bytea, bytea, text):v:true:s:bytea,\
+             pgp_sign_detached_bytea(bytea, bytea, text, text):v:true:s:bytea,\
              pgp_verify(bytea, bytea):i:true:s:text,\
-             pgp_verify_bytea(bytea, bytea):i:true:s:bytea"
+             pgp_verify_bytea(bytea, bytea):i:true:s:bytea,\
+             pgp_verify_detached(text, bytea, bytea):i:true:s:boolean,\
+             pgp_verify_detached_bytea(bytea, bytea, bytea):i:true:s:boolean"
         );
         assert!(query_bool(
             "SELECT bool_and(proargnames IS NULL) FROM pg_proc \
@@ -3399,6 +3536,421 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
     }
 
     #[pg_test]
+    fn pgp_sign_detached_text_and_bytea_round_trip() {
+        assert!(query_bool(&format!(
+            r#"SELECT pgp_verify_detached(
+                 'привет, мир'::text,
+                 pgp_sign_detached('привет, мир'::text, decode('{}', 'hex')),
+                 decode('{}', 'hex'))"#,
+            hex(ED25519_SUB_SEC),
+            hex(ED25519_SUB_PUB),
+        )));
+        assert!(query_bool(&format!(
+            r#"SELECT pgp_verify_detached_bytea(
+                 convert_to('привет, мир'::text, 'UTF8'),
+                 pgp_sign_detached('привет, мир'::text, decode('{}', 'hex')),
+                 decode('{}', 'hex'))"#,
+            hex(ED25519_SUB_SEC),
+            hex(ED25519_SUB_PUB),
+        )));
+        assert!(query_bool(&format!(
+            r#"SELECT pgp_verify_detached_bytea(
+                 decode('00410d0a', 'hex'),
+                 pgp_sign_detached_bytea(decode('00410d0a', 'hex'),
+                                         decode('{}', 'hex'), ''),
+                 decode('{}', 'hex'))"#,
+            hex(ED25519_SUB_SEC),
+            hex(ED25519_SUB_PUB),
+        )));
+        // Detached signatures are binary; line endings are not canonicalised.
+        assert!(query_bool(&format!(
+            r#"SELECT NOT pgp_verify_detached_bytea(
+                 decode('000a', 'hex'),
+                 pgp_sign_detached_bytea(decode('000d0a', 'hex'),
+                                         decode('{}', 'hex')),
+                 decode('{}', 'hex'))"#,
+            hex(ED25519_SUB_SEC),
+            hex(ED25519_SUB_PUB),
+        )));
+        assert!(query_bool(&format!(
+            r#"SELECT pgp_verify_detached_bytea(
+                 decode('ff00', 'hex'),
+                 pgp_sign_detached_bytea(decode('ff00', 'hex'),
+                                         decode('{}', 'hex')),
+                 decode('{}', 'hex'))"#,
+            hex(ED25519_SUB_SEC),
+            hex(ED25519_SUB_PUB),
+        )));
+    }
+
+    #[pg_test]
+    fn pgp_sign_detached_protected_keys_options_and_null() {
+        assert!(query_bool(&format!(
+            r#"SELECT pgp_verify_detached('protected'::text,
+                 pgp_sign_detached('protected'::text, decode('{}', 'hex'), 'secret'),
+                 decode('{}', 'hex'))"#,
+            hex(ED25519_PROT_SEC),
+            hex(ED25519_PROT_PUB),
+        )));
+        assert!(query_bool(&format!(
+            r#"SELECT pgp_verify_detached('options'::text,
+                 pgp_sign_detached('options'::text, decode('{}', 'hex'), 'secret',
+                                   'digest-algo=sha256'),
+                 decode('{}', 'hex'))"#,
+            hex(ED25519_PROT_SEC),
+            hex(ED25519_PROT_PUB),
+        )));
+        assert!(query_bool(&format!(
+            "SELECT pgp_sign_detached('x'::text, decode('{}', 'hex'), NULL::text) IS NULL",
+            hex(ED25519_SUB_SEC),
+        )));
+        assert!(query_bool(&format!(
+            "SELECT pgp_sign_detached(NULL::text, decode('{}', 'hex')) IS NULL",
+            hex(ED25519_SUB_SEC),
+        )));
+        assert!(query_bool(&format!(
+            r#"SELECT pgp_verify_detached(NULL::text,
+                 pgp_sign_detached('x'::text, decode('{}', 'hex')),
+                 decode('{}', 'hex')) IS NULL"#,
+            hex(ED25519_SUB_SEC),
+            hex(ED25519_SUB_PUB),
+        )));
+    }
+
+    #[pg_test]
+    fn pgp_sign_detached_rsa_and_ecdsa_round_trip() {
+        for (secret, public, password, options, label) in [
+            (RSA_SEC, RSA_PUB, "", "digest-algo=sha512", "rsa2048"),
+            (RSA_PROT_SEC, RSA_PROT_PUB, "secret", "", "rsa2048-prot"),
+            (RSA3072_SEC, RSA3072_PUB, "", "", "rsa3072"),
+            (
+                RSA3072_PROT_SEC,
+                RSA3072_PROT_PUB,
+                "secret",
+                "digest-algo=sha384",
+                "rsa3072-prot",
+            ),
+            (
+                RSA4096_SEC,
+                RSA4096_PUB,
+                "",
+                "digest-algo=sha512",
+                "rsa4096",
+            ),
+            (
+                RSA4096_PROT_SEC,
+                RSA4096_PROT_PUB,
+                "secret",
+                "",
+                "rsa4096-prot",
+            ),
+            (
+                ECDSA_P256_SEC,
+                ECDSA_P256_PUB,
+                "",
+                "digest-algo=sha384",
+                "p256",
+            ),
+            (
+                ECDSA_P256_PROT_SEC,
+                ECDSA_P256_PROT_PUB,
+                "secret",
+                "",
+                "p256-prot",
+            ),
+            (
+                ECDSA_P384_SEC,
+                ECDSA_P384_PUB,
+                "",
+                "digest-algo=sha512",
+                "p384",
+            ),
+            (ECDSA_P521_SEC, ECDSA_P521_PUB, "", "", "p521"),
+            (
+                ED25519_PRIMARY_SUB_SEC,
+                ED25519_PRIMARY_SUB_PUB,
+                "",
+                "",
+                "ed25519-primary-sub",
+            ),
+        ] {
+            assert!(
+                query_bool(&format!(
+                    r#"SELECT pgp_verify_detached('{label}'::text,
+                         pgp_sign_detached('{label}'::text, decode('{}', 'hex'),
+                                           '{password}', '{options}'),
+                         decode('{}', 'hex'))"#,
+                    hex(secret),
+                    hex(public),
+                )),
+                "detached round trip failed for {label}"
+            );
+        }
+    }
+
+    #[pg_test]
+    fn pgp_verify_detached_false_for_wrong_data_or_key() {
+        let sig = format!(
+            "pgp_sign_detached('detached payload'::text, decode('{}', 'hex'))",
+            hex(ED25519_SUB_SEC),
+        );
+        assert!(query_bool(&format!(
+            r#"SELECT NOT pgp_verify_detached('other payload'::text, {sig},
+                                             decode('{}', 'hex'))"#,
+            hex(ED25519_SUB_PUB),
+        )));
+        assert!(query_bool(&format!(
+            r#"SELECT NOT pgp_verify_detached('detached payload'::text, {sig},
+                                             decode('{}', 'hex'))"#,
+            hex(ED25519_PROT_PUB),
+        )));
+
+        // A keyring verifies via the unique issuer match; an unrelated key
+        // returns false, and duplicate matching keys are ambiguous.
+        let keyring = format!("{}{}", hex(ED25519_PRIMARY_PUB), hex(ED25519_SUB_PUB));
+        assert!(query_bool(&format!(
+            r#"SELECT pgp_verify_detached('detached payload'::text, {sig},
+                                         decode('{keyring}', 'hex'))"#
+        )));
+        let wrong_keyring = format!("{}{}", hex(ED25519_PRIMARY_PUB), hex(RSA_PUB));
+        assert!(query_bool(&format!(
+            r#"SELECT NOT pgp_verify_detached('detached payload'::text, {sig},
+                                             decode('{wrong_keyring}', 'hex'))"#
+        )));
+
+        // Verification accepts a secret key block without its password.
+        assert!(query_bool(&format!(
+            r#"SELECT pgp_verify_detached('detached payload'::text, {sig},
+                                         decode('{}', 'hex'))"#,
+            hex(ED25519_SUB_SEC),
+        )));
+        let protected_sig = format!(
+            "pgp_sign_detached('protected block'::text, decode('{}', 'hex'), 'secret')",
+            hex(ED25519_PROT_SEC),
+        );
+        assert!(query_bool(&format!(
+            r#"SELECT pgp_verify_detached('protected block'::text, {protected_sig},
+                                         decode('{}', 'hex'))"#,
+            hex(ED25519_PROT_SEC),
+        )));
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Several key blocks given")]
+    fn pgp_verify_detached_rejects_duplicate_matching_keys() {
+        let sig = format!(
+            "pgp_sign_detached('detached payload'::text, decode('{}', 'hex'))",
+            hex(ED25519_SUB_SEC),
+        );
+        let duplicate = format!("{0}{0}", hex(ED25519_SUB_PUB));
+        let _ = query_text(&format!(
+            r#"SELECT pgp_verify_detached('detached payload'::text, {sig},
+                                         decode('{duplicate}', 'hex'))"#
+        ));
+    }
+
+    #[pg_test]
+    fn pgp_verify_detached_gpg_fixtures() {
+        let cases: &[(&[u8], &[u8], &str, &str)] = &[
+            (
+                GPG_DETACHED_ED25519_PRIMARY,
+                ED25519_PRIMARY_PUB,
+                "GnuPG Ed25519 primary\n",
+                "ed25519-primary",
+            ),
+            (
+                GPG_DETACHED_ED25519_PROTECTED,
+                ED25519_PROT_PUB,
+                "GnuPG Ed25519 protected: привет\n",
+                "ed25519-protected",
+            ),
+            (
+                GPG_DETACHED_ED25519_SUBKEY,
+                ED25519_SUB_PUB,
+                "GnuPG Ed25519 subkey\n",
+                "ed25519-subkey",
+            ),
+            (GPG_DETACHED_RSA2048, RSA_PUB, "GnuPG RSA2048\n", "rsa2048"),
+            (
+                GPG_DETACHED_RSA2048_SHA1,
+                RSA_PUB,
+                "GnuPG RSA2048 SHA1\n",
+                "rsa2048-sha1",
+            ),
+            (
+                GPG_DETACHED_RSA2048_PROTECTED,
+                RSA_PROT_PUB,
+                "GnuPG RSA2048 protected\n",
+                "rsa2048-protected",
+            ),
+            (
+                GPG_DETACHED_RSA3072,
+                RSA3072_PUB,
+                "GnuPG RSA3072\n",
+                "rsa3072",
+            ),
+            (
+                GPG_DETACHED_RSA4096,
+                RSA4096_PUB,
+                "GnuPG RSA4096\n",
+                "rsa4096",
+            ),
+            (
+                GPG_DETACHED_ECDSA_P256,
+                ECDSA_P256_PUB,
+                "GnuPG ECDSA P-256\n",
+                "ecdsa-p256",
+            ),
+            (
+                GPG_DETACHED_ECDSA_P384,
+                ECDSA_P384_PUB,
+                "GnuPG ECDSA P-384\n",
+                "ecdsa-p384",
+            ),
+            (
+                GPG_DETACHED_ECDSA_P521,
+                ECDSA_P521_PUB,
+                "GnuPG ECDSA P-521\n",
+                "ecdsa-p521",
+            ),
+            (
+                GPG_DETACHED_DSA2048,
+                include_bytes!("../tests/keys/dsa2048-verify.pub.gpg"),
+                "GnuPG DSA verify\n",
+                "dsa2048-verify-only",
+            ),
+        ];
+        for (signature, key, payload, label) in cases {
+            assert!(
+                query_bool(&format!(
+                    r#"SELECT pgp_verify_detached_bytea(decode('{}', 'hex'),
+                         decode('{}', 'hex'), decode('{}', 'hex'))"#,
+                    hex(payload.as_bytes()),
+                    hex(signature),
+                    hex(key),
+                )),
+                "GnuPG detached fixture did not verify: {label}"
+            );
+            assert!(
+                query_bool(&format!(
+                    r#"SELECT NOT pgp_verify_detached_bytea(
+                         decode('77726f6e67', 'hex'),
+                         decode('{}', 'hex'), decode('{}', 'hex'))"#,
+                    hex(signature),
+                    hex(key),
+                )),
+                "GnuPG detached fixture verified wrong payload: {label}"
+            );
+        }
+
+        // GnuPG --textmode signatures canonicalise LF and CRLF, and verify as
+        // text and bytea.
+        let lf_hex = hex(b"GnuPG Ed25519 text\n");
+        let crlf_hex = hex(b"GnuPG Ed25519 text\r\n");
+        for payload in [&lf_hex, &crlf_hex] {
+            assert!(query_bool(&format!(
+                r#"SELECT pgp_verify_detached_bytea(decode('{payload}', 'hex'),
+                     decode('{}', 'hex'), decode('{}', 'hex'))"#,
+                hex(GPG_DETACHED_ED25519_TEXTMODE),
+                hex(ED25519_PRIMARY_PUB),
+            )));
+        }
+        assert!(query_bool(&format!(
+            r#"SELECT pgp_verify_detached(E'GnuPG Ed25519 text\n',
+                 decode('{}', 'hex'), decode('{}', 'hex'))"#,
+            hex(GPG_DETACHED_ED25519_TEXTMODE),
+            hex(ED25519_PRIMARY_PUB),
+        )));
+        assert!(query_bool(&format!(
+            r#"SELECT NOT pgp_verify_detached_bytea(
+                 decode('{}', 'hex'), decode('{}', 'hex'),
+                 decode('{}', 'hex'))"#,
+            hex(b"GnuPG Ed25519 text"),
+            hex(GPG_DETACHED_ED25519_TEXTMODE),
+            hex(ED25519_PRIMARY_PUB),
+        )));
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Malformed signed message")]
+    fn pgp_verify_detached_rejects_malformed_signature() {
+        let _ = query_text(&format!(
+            r#"SELECT pgp_verify_detached('x'::text, decode('00', 'hex'),
+                                         decode('{}', 'hex'))"#,
+            hex(ED25519_SUB_PUB),
+        ));
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Several signatures found")]
+    fn pgp_verify_detached_rejects_multiple_signatures() {
+        let _ = query_text(&format!(
+            r#"WITH s AS (SELECT pgp_sign_detached('x'::text, decode('{}', 'hex')) AS sig)
+               SELECT pgp_verify_detached('x'::text, sig || sig,
+                                          decode('{}', 'hex')) FROM s"#,
+            hex(ED25519_SUB_SEC),
+            hex(ED25519_SUB_PUB),
+        ));
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Malformed signed message")]
+    fn pgp_verify_detached_rejects_signed_message_input() {
+        let _ = query_text(&format!(
+            r#"SELECT pgp_verify_detached('x'::text,
+                 pgp_sign('x'::text, decode('{}', 'hex')),
+                 decode('{}', 'hex'))"#,
+            hex(ED25519_SUB_SEC),
+            hex(ED25519_SUB_PUB),
+        ));
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Cannot sign with public key")]
+    fn pgp_sign_detached_rejects_public_key() {
+        let _ = query_text(&format!(
+            "SELECT pgp_sign_detached('x'::text, decode('{}', 'hex'))",
+            hex(ED25519_SUB_PUB),
+        ));
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Need password for secret key")]
+    fn pgp_sign_detached_rejects_missing_password() {
+        let _ = query_text(&format!(
+            "SELECT pgp_sign_detached('x'::text, decode('{}', 'hex'))",
+            hex(ED25519_PROT_SEC),
+        ));
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Unsupported signing algorithm")]
+    fn pgp_sign_detached_rejects_dsa_secret_key() {
+        let _ = query_text(&format!(
+            "SELECT pgp_sign_detached('x'::text, decode('{}', 'hex'))",
+            hex(DSA_VERIFY_SEC),
+        ));
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Digest algorithm \"sha256\" is too weak for NIST P-384")]
+    fn pgp_sign_detached_rejects_weak_ecdsa_digest() {
+        let _ = query_text(&format!(
+            "SELECT pgp_sign_detached('x'::text, decode('{}', 'hex'), '', 'digest-algo=sha256')",
+            hex(ECDSA_P384_SEC),
+        ));
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Unknown signing option \"text-mode\"")]
+    fn pgp_sign_detached_rejects_unknown_option() {
+        let _ = query_text(&format!(
+            "SELECT pgp_sign_detached('x'::text, decode('{}', 'hex'), '', 'text-mode=1')",
+            hex(ED25519_SUB_SEC),
+        ));
+    }
+
+    #[pg_test]
     #[should_panic(expected = "Signature verification failed")]
     fn pgp_verify_rejects_tampered_payload() {
         let sql = format!(
@@ -3549,16 +4101,19 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
     #[pg_test]
     fn pgp_sign_error_sqlstates() {
         for options in ["text-mode=1", "digest-algo=sha1", "digest-algo"] {
-            let option_error = format!(
-                "DO $do$ BEGIN \
-                   PERFORM pgp_sign('x'::text, decode('{}', 'hex'), '', '{}'); \
-                   RAISE EXCEPTION 'expected an invalid-parameter error'; \
-                 EXCEPTION WHEN invalid_parameter_value THEN NULL; END $do$",
-                hex(ED25519_SUB_SEC),
-                options,
-            );
-            Spi::run(&option_error)
-                .unwrap_or_else(|err| panic!("option error {options} has SQLSTATE 22023: {err}"));
+            for function in ["pgp_sign", "pgp_sign_detached"] {
+                let option_error = format!(
+                    "DO $do$ BEGIN \
+                       PERFORM {function}('x'::text, decode('{}', 'hex'), '', '{}'); \
+                       RAISE EXCEPTION 'expected an invalid-parameter error'; \
+                     EXCEPTION WHEN invalid_parameter_value THEN NULL; END $do$",
+                    hex(ED25519_SUB_SEC),
+                    options,
+                );
+                Spi::run(&option_error).unwrap_or_else(|err| {
+                    panic!("{function} option error {options} has SQLSTATE 22023: {err}")
+                });
+            }
         }
 
         let operational = [
@@ -3576,6 +4131,15 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
             ),
             format!(
                 "PERFORM pgp_verify_bytea(decode('00', 'hex'), decode('{}', 'hex'));",
+                hex(ED25519_SUB_PUB),
+            ),
+            format!(
+                "PERFORM pgp_sign_detached('x'::text, decode('{}', 'hex'));",
+                hex(ED25519_SUB_PUB),
+            ),
+            format!(
+                "PERFORM pgp_verify_detached('x'::text, decode('00', 'hex'), \
+                                             decode('{}', 'hex'));",
                 hex(ED25519_SUB_PUB),
             ),
         ];

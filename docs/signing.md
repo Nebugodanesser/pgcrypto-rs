@@ -40,9 +40,9 @@ reference for contrib's documented behaviour.
 - SQL version `2.0` is frozen: its 37 contrib functions, signatures and
   attributes do not change. The verification tests that compare the catalogue
   with contrib stay attached to `2.0`.
-- `2.1` adds the eight signing/verification overloads listed below and
-  nothing else, for 45 functions in total. A database upgraded from `1.3`,
-  `1.4` or `2.0` keeps every existing object.
+- `2.1` adds the sixteen signing/verification and detached-signature overloads
+  listed below and nothing else, for 53 functions in total. A database
+  upgraded from `1.3`, `1.4` or `2.0` keeps every existing object.
 - `CREATE EXTENSION pgcrypto` installs `2.1`; a database may still request
   `VERSION '2.0'`, `'1.4'` or `'1.3'`.
 - Upgrade paths to test: `1.3 -> 2.1`, `1.4 -> 2.1` and `2.0 -> 2.1`, in
@@ -54,7 +54,7 @@ reference for contrib's documented behaviour.
 
 ## API
 
-### Signed message (MVP, 2.1)
+### Signed message (2.1)
 
 | Function | Returns | Attributes |
 | --- | --- | --- |
@@ -83,16 +83,16 @@ Semantics:
 - The `text` variants preserve PostgreSQL text semantics (UTF-8 payload, no
   extra conversion). The `bytea` variants are binary-safe and do not apply
   CRLF canonicalisation. The signing functions always emit binary signature
-  packets; a `text-mode=1` option is not supported in this slice.
+  packets (signature type `0x00`); a `text-mode=1` option is not supported.
+  Verification accepts both binary and OpenPGP text signatures (`0x01`), so
+  `gpg --sign --textmode` output verifies; OpenPGP text signatures follow the
+  standard canonical line-ending rule (LF and CRLF forms match).
 - `pgp_verify` validates the verified payload as database text before
   returning it; `pgp_verify_bytea` returns the raw bytes. A binary payload
   that is not valid text raises the normal PostgreSQL text-conversion error
   only after signature verification has succeeded.
 
-### Detached signatures (later step, not in the current 2.1 slice)
-
-Planned for a subsequent SQL 2.1 step; these functions are **not** created by
-the current 2.1 scripts:
+### Detached signatures (2.1)
 
 | Function | Returns | Attributes |
 | --- | --- | --- |
@@ -101,8 +101,34 @@ the current 2.1 scripts:
 | `pgp_verify_detached_bytea(data bytea, signature bytea, key bytea)` | `boolean` | `IMMUTABLE STRICT PARALLEL SAFE` |
 | `pgp_verify_detached(data text, signature bytea, key bytea)` | `boolean` | `IMMUTABLE STRICT PARALLEL SAFE` |
 
-Detached verification will return `false` for a validly parsed signature
-that does not match the data or key, and raise an error for malformed input.
+Detached signatures use the same positional argument rules as the signed
+message functions: two/three/four arguments mean `(data, key)`,
+`(data, key, password)` and `(data, key, password, options)`, an empty password
+selects an unprotected key, and `NULL` arguments return `NULL` via `STRICT`.
+
+Semantics:
+
+- `pgp_sign_detached*` produces one binary OpenPGP detached signature packet
+  (signature type `0x00`) and does not embed the data. The caller composes
+  ASCII armor with the existing `armor()` / `dearmor()` functions; armor is
+  not a signing option. The key-selection, password, digest, options and curve
+  minimum rules are identical to `pgp_sign*`.
+- `pgp_verify_detached*` parses exactly one detached signature packet, verifies
+  it against `data` and the supplied public or secret key block, and returns
+  `true` only when the signature verifies. A validly parsed, supported
+  signature that does not match the data, whose signature bytes do not verify,
+  or whose issuer key ID/fingerprint matches no key in the supplied block
+  returns `false`.
+- Malformed or truncated signature bytes, non-signature packets, multiple
+  signature packets, unsupported signature versions/types/hashes, ambiguous
+  multiple matching keys and malformed key blocks raise errors rather than
+  returning `false`. The malformed-signature error reuses the
+  `Malformed signed message` message with SQLSTATE `39000`.
+- The `text` variant signs/verifies the database text's UTF-8 bytes exactly and
+  never converts line endings. The `bytea` variant is binary-safe. Both verify
+  OpenPGP text signatures (for example from `gpg --detach-sign --textmode`),
+  whose signature type triggers the standard LF/CRLF canonicalisation; a
+  binary signature from `pgp_sign_detached*` never canonicalises.
 
 ### Options
 
@@ -121,8 +147,10 @@ Parsing rules:
   non-empty key and value; empty items, missing `=` or extra `=` are
   malformed options.
 - Unknown options, including `text-mode`, are rejected with the option name
-  rather than ignored. `armor` is deliberately **not** an option; use
-  `armor()` / `dearmor()`.
+  rather than ignored on both signed-message and detached signing. `armor` is
+  deliberately **not** an option; use `armor()` / `dearmor()`. OpenPGP text
+  signatures from other tools (for example `gpg --textmode`) are accepted by
+  verification, but this API does not yet offer `text-mode=1` signing.
 
 Defaults and curve validation:
 
@@ -147,11 +175,11 @@ two-way GnuPG interoperability tests, including protected keys, signing
 subkeys, primary-key preference, multi-key keyrings, per-curve digest
 minimums and the missing/ambiguous signing-key errors.
 
-DSA (algorithm 17) is accepted on **verification only**: legacy DSA data
-signatures verify when the supplied key block contains the matching key,
-while `pgp_sign*` rejects DSA keys, secret or public, with
-`Unsupported signing algorithm`. DSA key generation/signing is obsolete in
-modern OpenPGP and is not implemented.
+DSA (algorithm 17) is accepted on **verification only**: legacy DSA data and
+detached signatures verify when the supplied key block contains the matching
+key, while `pgp_sign*` / `pgp_sign_detached*` reject DSA keys, secret or
+public, with `Unsupported signing algorithm`. DSA key generation/signing is
+obsolete in modern OpenPGP and is not implemented.
 
 Out of scope for 2.1: RFC 9580 v6 keys (X25519/X448/Ed25519/Ed448 v6),
 Brainpool curves, post-quantum algorithms, and any encryption changes. SHA-1
@@ -173,11 +201,12 @@ with SHA-1 is rejected as an unsupported digest (`22023`).
 - **Verification:** accept a public or secret key block; for a secret key only
   the public part is parsed and the password is never needed. The signature's
   issuer key ID / fingerprint must match exactly one candidate key in the
-  supplied block. A key block without a matching key, or with zero or more than
-  one matching key, raises an error. A message must contain exactly one
-  supported V4 data signature; zero signatures, multiple signatures,
-  unsupported signature versions/algorithms and non-signed messages are
-  rejected.
+  supplied block. For signed messages a missing matching key raises `Wrong
+  key`; for detached signatures it returns `false`. More than one matching key
+  raises `Several key blocks given`. A signed message must contain exactly one
+  supported V4 data signature and a detached signature exactly one supported
+  V4 signature packet; zero signatures, multiple signatures, unsupported
+  signature versions/types/hashes and non-signed messages are rejected.
 - Protected secret keys use the existing S2K unwrapping (modes 0/1/3, checksum
   and SHA-1 hide types) and the supplied password. A missing password, wrong
   password, unsupported cipher and corrupt key packet produce distinct errors.
@@ -198,7 +227,7 @@ use SQLSTATE `22023`; key, password, parsing and verification failures use
 | `22023` | `Unsupported digest algorithm "<name>"` | digest outside `sha256`/`sha384`/`sha512` |
 | `22023` | `Digest algorithm "<digest>" is too weak for <curve>` | curve minimum not met |
 | `39000` | `Several key blocks given` | multiple key blocks (signing) or multiple matching keys (verification) |
-| `39000` | `Cannot sign with public key` | public key passed to `pgp_sign*` |
+| `39000` | `Cannot sign with public key` | public key passed to `pgp_sign*` or `pgp_sign_detached*` |
 | `39000` | `No signing key found` | no primary/subkey carries the signing flag |
 | `39000` | `Several signing keys found` | multiple signing subkeys and no signing primary |
 | `39000` | `Unsupported signing algorithm` | unsupported key algorithm or curve |
@@ -206,13 +235,13 @@ use SQLSTATE `22023`; key, password, parsing and verification failures use
 | `39000` | `Wrong password for secret key` | protected key with an incorrect password |
 | `39000` | `Unsupported cipher algorithm` | protected key using an unsupported S2K cipher |
 | `39000` | `Corrupt key packet` | malformed or truncated key block |
-| `39000` | `Malformed signed message` | truncated/corrupt OpenPGP message or key block in verify |
-| `39000` | `Message is not signed` | valid literal/encrypted message without a data signature |
-| `39000` | `Unsupported signature` | unsupported signature version, type or hash, or encrypted message |
-| `39000` | `Several signatures found` | more than one data signature |
-| `39000` | `Wrong key` | no candidate key in the block matches the issuer |
-| `39000` | `Signature verification failed` | payload or signature bytes do not verify |
-| `39000` | `Signing failed` | rPGP failed to construct the signature/message |
+| `39000` | `Malformed signed message` | truncated/corrupt OpenPGP signed message (`pgp_verify*`) or malformed detached signature packet/non-signature packet (`pgp_verify_detached*`) |
+| `39000` | `Message is not signed` | valid literal message without a data signature (`pgp_verify*`) |
+| `39000` | `Unsupported signature` | unsupported signature version, type or hash, or encrypted signed message |
+| `39000` | `Several signatures found` | more than one data signature in a signed message or detached signature packet |
+| `39000` | `Wrong key` | no candidate key in the block matches the issuer (signed-message verify only; detached verify returns `false`) |
+| `39000` | `Signature verification failed` | payload or signature bytes do not verify (signed-message verify only; detached verify returns `false`) |
+| `39000` | `Signing failed` | rPGP failed to construct the signature/message, including detached signatures |
 
 ### Security notes
 
@@ -253,20 +282,43 @@ The following committed fixtures are GnuPG-signed Ed25519 messages in
 | `gpg-ecdsa-p521.bin` | `ecdsa-p521.sec.gpg` P-521 (SHA-512) | `ecdsa-p521.sec.pub.gpg` | `GnuPG ECDSA P-521\n` |
 | `gpg-dsa2048.bin` | `dsa2048-verify.sec.gpg` DSA 2048 (SHA-256, verify-only) | `dsa2048-verify.pub.gpg` | `GnuPG DSA verify\n` |
 
+`tests/detached/` contains detached binary signature packets produced by
+`gpg --detach-sign` for the same key set, including one `--textmode` OpenPGP
+text signature:
+
+| Fixture | Signing key | GnuPG digest | Payload |
+| --- | --- | --- | --- |
+| `gpg-ed25519-primary.sig` | `cv25519.sec.gpg` primary Ed25519 | SHA-256 | `GnuPG Ed25519 primary\n` |
+| `gpg-ed25519-protected.sig` | `ed25519-prot.sec.gpg` protected primary | SHA-256 | `GnuPG Ed25519 protected: привет\n` |
+| `gpg-ed25519-subkey.sig` | `ed25519-sub.sec.gpg` signing subkey | SHA-256 | `GnuPG Ed25519 subkey\n` |
+| `gpg-ed25519-textmode.sig` | `cv25519.sec.gpg` primary Ed25519, `--textmode` | SHA-256 | `GnuPG Ed25519 text\n` (LF or CRLF) |
+| `gpg-rsa2048.sig` | `rsa2048.sec.gpg` primary RSA 2048 | SHA-256 | `GnuPG RSA2048\n` |
+| `gpg-rsa2048-sha1.sig` | `rsa2048.sec.gpg` primary RSA 2048 | SHA-1 (verify-only) | `GnuPG RSA2048 SHA1\n` |
+| `gpg-rsa2048-protected.sig` | `rsa2048-protected.sec.gpg` protected primary | SHA-256 | `GnuPG RSA2048 protected\n` |
+| `gpg-rsa3072.sig` | `rsa3072.sec.gpg` primary RSA 3072 | SHA-256 | `GnuPG RSA3072\n` |
+| `gpg-rsa4096.sig` | `rsa4096.sec.gpg` primary RSA 4096 | SHA-512 | `GnuPG RSA4096\n` |
+| `gpg-ecdsa-p256.sig` | `ecdsa-p256.sec.gpg` P-256 | SHA-256 | `GnuPG ECDSA P-256\n` |
+| `gpg-ecdsa-p384.sig` | `ecdsa-p384.sec.gpg` P-384 | SHA-384 | `GnuPG ECDSA P-384\n` |
+| `gpg-ecdsa-p521.sig` | `ecdsa-p521.sec.gpg` P-521 | SHA-512 | `GnuPG ECDSA P-521\n` |
+| `gpg-dsa2048.sig` | `dsa2048-verify.sec.gpg` DSA 2048 | SHA-256 (verify-only) | `GnuPG DSA verify\n` |
+
 Both directions are exercised:
 
 - Unit tests and `pg_test` verify the committed GnuPG fixtures with our
   verification path (including protected-key blocks, secret key blocks, the
-  SHA-1 RSA fixture and DSA verification-only).
+  SHA-1 RSA fixture, DSA verification-only and `--textmode` canonicalisation
+  of both the signed-message and detached fixtures).
 - `scripts/interop-pgp-sign.sh` imports the test keys into a temporary
-  `GNUPGHOME`, has GnuPG sign fresh messages which must verify via
-  `pgp_verify` / `pgp_verify_bytea` (Ed25519, RSA 2048/3072/4096 protected and
+  `GNUPGHOME`, has GnuPG sign fresh messages and detached signatures which
+  must verify via `pgp_verify` / `pgp_verify_bytea` and `pgp_verify_detached` /
+  `pgp_verify_detached_bytea` (Ed25519, RSA 2048/3072/4096 protected and
   unprotected, ECDSA P-256/P-384/P-521 including a protected P-256 key, SHA-1
-  verify-only and DSA verify-only), and has `pgp_sign` / `pgp_sign_bytea`
-  sign messages which `gpg --decrypt` must verify and return byte-for-byte for
-  Ed25519, RSA and ECDSA (protected/unprotected keys, UTF-8 text, binary
-  payloads, signing subkey and configured digests). The script runs in CI on
-  PostgreSQL 15–19.
+  verify-only, DSA verify-only and a `--textmode` detached signature), and has
+  `pgp_sign` / `pgp_sign_bytea` and `pgp_sign_detached` /
+  `pgp_sign_detached_bytea` sign fresh messages/signatures which
+  `gpg --decrypt` or `gpg --verify sig data` must verify (protected and
+  unprotected keys, UTF-8 text, binary payloads, signing subkey and configured
+  digests). The script runs in CI on PostgreSQL 15–19.
 
 The keys and the commands used to regenerate the key corpus are documented in
 `tests/keys/README.md`.
@@ -321,8 +373,13 @@ remain ours, consistent with the existing PGP implementation.
    protected/unprotected keys and GnuPG interop. **(complete)**
 4. RSA, then ECDSA P-256/P-384/P-521; expanded subkey/keyring/error tests.
    **(complete)**
-5. Detached signatures and `text-mode` / final options work. **(next)**
+5. Detached signatures, GnuPG `--detach-sign` / `--verify` interop, options
+   review and documentation that armor composes with `armor()` / `dearmor()`.
+   `text-mode=1` stays rejected for signing; OpenPGP Text signatures from
+   GnuPG `--textmode` are verified with standard CRLF canonicalisation.
+   **(complete)**
 6. Test corpus, fuzzing, zeroize, `cargo-deny`, docs and the 1.1.0 release.
+   **(next)**
 
 Each slice updates this document if it changes a decision, and updates the
 checklist in `TODO.md`.

@@ -73,6 +73,26 @@ above); the primary key ID is the one used for signing.
 The fixtures include GnuPG's creation timestamp, so regenerating them changes
 their bytes; the tests verify validity and payload rather than exact bytes.
 
+`tests/detached/` contains binary detached signature packets produced by
+`gpg --detach-sign` for the same keys and payloads, plus one `--textmode`
+OpenPGP text signature:
+
+| Fixture | Signing key | GnuPG digest | Payload |
+| --- | --- | --- | --- |
+| `gpg-ed25519-primary.sig` | `cv25519.sec.gpg` primary Ed25519 | SHA-256 | `GnuPG Ed25519 primary\n` |
+| `gpg-ed25519-protected.sig` | `ed25519-prot.sec.gpg` protected primary | SHA-256 | `GnuPG Ed25519 protected: привет\n` |
+| `gpg-ed25519-subkey.sig` | `ed25519-sub.sec.gpg` signing subkey | SHA-256 | `GnuPG Ed25519 subkey\n` |
+| `gpg-ed25519-textmode.sig` | `cv25519.sec.gpg` primary Ed25519, `--textmode` | SHA-256 | `GnuPG Ed25519 text\n` |
+| `gpg-rsa2048.sig` | `rsa2048.sec.gpg` primary RSA 2048 | SHA-256 | `GnuPG RSA2048\n` |
+| `gpg-rsa2048-sha1.sig` | `rsa2048.sec.gpg` primary RSA 2048 | SHA-1 (verify-only) | `GnuPG RSA2048 SHA1\n` |
+| `gpg-rsa2048-protected.sig` | `rsa2048-protected.sec.gpg` protected primary | SHA-256 | `GnuPG RSA2048 protected\n` |
+| `gpg-rsa3072.sig` | `rsa3072.sec.gpg` primary RSA 3072 | SHA-256 | `GnuPG RSA3072\n` |
+| `gpg-rsa4096.sig` | `rsa4096.sec.gpg` primary RSA 4096 | SHA-512 | `GnuPG RSA4096\n` |
+| `gpg-ecdsa-p256.sig` | `ecdsa-p256.sec.gpg` P-256 | SHA-256 | `GnuPG ECDSA P-256\n` |
+| `gpg-ecdsa-p384.sig` | `ecdsa-p384.sec.gpg` P-384 | SHA-384 | `GnuPG ECDSA P-384\n` |
+| `gpg-ecdsa-p521.sig` | `ecdsa-p521.sec.gpg` P-521 | SHA-512 | `GnuPG ECDSA P-521\n` |
+| `gpg-dsa2048.sig` | `dsa2048-verify.sec.gpg` DSA 2048 | SHA-256 (verify-only) | `GnuPG DSA verify\n` |
+
 ## Regenerating
 
 ```sh
@@ -260,4 +280,41 @@ sign_fixture 6732FC11BECBC09F4608BA0F28518ECD4CDBABA8 '' SHA512 \
     $'GnuPG ECDSA P-521\n' tests/signed/gpg-ecdsa-p521.bin
 sign_fixture 170D2063D839F77F63CF472FBFA604F5E1F8985B '' SHA256 \
     $'GnuPG DSA verify\n' tests/signed/gpg-dsa2048.bin
+
+# GnuPG detached-signature fixtures.
+mkdir -p tests/detached
+detach_fixture() { # fpr passphrase digest payload output [extra gpg args...]
+    local fpr=$1 pass=$2 digest=$3 payload=$4 output=$5
+    shift 5
+    printf '%s' "$payload" > "$tmp/msg.txt"
+    gpg --batch --yes --pinentry-mode loopback --passphrase "$pass" \
+        --digest-algo "$digest" "$@" \
+        --local-user "$fpr!" --output "$output" --detach-sign "$tmp/msg.txt"
+}
+detach_fixture 05E72A622FAE00E42C47F38737DBADC7A5CB9205 '' SHA256 \
+    $'GnuPG Ed25519 primary\n' tests/detached/gpg-ed25519-primary.sig
+detach_fixture B7B9EDE9E9BD0C2259AC32043D7E5EFE1CCBA7F7 secret SHA256 \
+    $'GnuPG Ed25519 protected: привет\n' tests/detached/gpg-ed25519-protected.sig
+detach_fixture E1F587D5023DB72501126628C591D95199EB9B60 '' SHA256 \
+    $'GnuPG Ed25519 subkey\n' tests/detached/gpg-ed25519-subkey.sig
+detach_fixture 05E72A622FAE00E42C47F38737DBADC7A5CB9205 '' SHA256 \
+    $'GnuPG Ed25519 text\n' tests/detached/gpg-ed25519-textmode.sig --textmode
+detach_fixture 24D2D21FBCA29D6043DAB8E59D7B090BFF9D67F9 '' SHA256 \
+    $'GnuPG RSA2048\n' tests/detached/gpg-rsa2048.sig
+detach_fixture 24D2D21FBCA29D6043DAB8E59D7B090BFF9D67F9 '' SHA1 \
+    $'GnuPG RSA2048 SHA1\n' tests/detached/gpg-rsa2048-sha1.sig
+detach_fixture 176CF5C6D79CA2B03CCEE074473DE7A1F37D3877 secret SHA256 \
+    $'GnuPG RSA2048 protected\n' tests/detached/gpg-rsa2048-protected.sig
+detach_fixture 651AC7854CF13D5DF0290E2F8CD0C824009A7979 '' SHA256 \
+    $'GnuPG RSA3072\n' tests/detached/gpg-rsa3072.sig
+detach_fixture B0ADBEFAF0D6A44A891615B78759E2DC89396E79 '' SHA512 \
+    $'GnuPG RSA4096\n' tests/detached/gpg-rsa4096.sig
+detach_fixture EA2B8A528582F0084DD2EBDA6014CA2AC8EC3CD3 '' SHA256 \
+    $'GnuPG ECDSA P-256\n' tests/detached/gpg-ecdsa-p256.sig
+detach_fixture CA508AB3CC0C5F4377EEA18090E24865EC1770DD '' SHA384 \
+    $'GnuPG ECDSA P-384\n' tests/detached/gpg-ecdsa-p384.sig
+detach_fixture 6732FC11BECBC09F4608BA0F28518ECD4CDBABA8 '' SHA512 \
+    $'GnuPG ECDSA P-521\n' tests/detached/gpg-ecdsa-p521.sig
+detach_fixture 170D2063D839F77F63CF472FBFA604F5E1F8985B '' SHA256 \
+    $'GnuPG DSA verify\n' tests/detached/gpg-dsa2048.sig
 ```

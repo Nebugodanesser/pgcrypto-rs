@@ -107,9 +107,9 @@ def generate() -> dict[str, str]:
 -- The frozen 2.0 contrib catalogue stays unchanged.
 """
     signing = signing_api()
-    if len(signing) != 8:
+    if len(signing) != 16:
         raise SystemExit(
-            f"gen-legacy-sql: expected 8 signing functions, found {len(signing)}"
+            f"gen-legacy-sql: expected 16 signing functions, found {len(signing)}"
         )
 
     return {

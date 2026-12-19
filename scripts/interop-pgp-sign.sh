@@ -8,6 +8,10 @@
 #   * pgp_sign / pgp_sign_bytea produce binary signed messages that
 #     `gpg --decrypt` verifies and decrypts to the exact payload, including
 #     the Ed25519 signing subkey and protected keys.
+#   * GnuPG `--detach-sign` signatures verify with pgp_verify_detached /
+#     pgp_verify_detached_bytea (including `--textmode` CRLF canonicalisation),
+#     and pgp_sign_detached / pgp_sign_detached_bytea signatures verify with
+#     `gpg --verify sig data`.
 #
 # Prerequisites:
 #   * a running PostgreSQL with the Rust pgcrypto extension installed
@@ -210,6 +214,105 @@ check_gpg_to_sql dsa2048 dsa2048 \
 
 echo "OK: GnuPG signatures verified by pgp_verify / pgp_verify_bytea"
 
+# -- GnuPG detached signatures -> pgp_verify_detached -----------------------
+
+gpg_detach_sign() { # fpr passphrase digest input output [extra gpg args...]
+    local fpr=$1 pass=$2 digest=$3 input=$4 output=$5
+    shift 5
+    gpg --batch --yes --pinentry-mode loopback --passphrase "$pass" \
+        --digest-algo "$digest" "$@" \
+        --local-user "$fpr!" --output "$output" --detach-sign "$input"
+}
+
+check_gpg_detached_to_sql() { # name key_name fpr passphrase digest payload
+    local name=$1 key_name=$2 fpr=$3 pass=$4 digest=$5 payload=$6
+    local input=$tmp/gpg-detached-$name.txt sig=$tmp/gpg-detached-$name.sig
+    local expected sig_hex
+    printf '%s' "$payload" >"$input"
+    gpg_detach_sign "$fpr" "$pass" "$digest" "$input" "$sig"
+    expected=$(hex "$input")
+    sig_hex=$(hex "$sig")
+
+    [[ $(sql_hex "SELECT pgp_verify_detached_bytea(decode('$expected', 'hex'),
+                decode('$sig_hex', 'hex'),
+                (SELECT pub FROM sign_interop_keys WHERE name = '$key_name'))") == t ]] \
+        || fail "pgp_verify_detached_bytea failed for GnuPG $name signature"
+
+    [[ $(sql_hex "SELECT pgp_verify_detached(
+                convert_from(decode('$expected', 'hex'), 'UTF8'),
+                decode('$sig_hex', 'hex'),
+                (SELECT pub FROM sign_interop_keys WHERE name = '$key_name'))") == t ]] \
+        || fail "pgp_verify_detached failed for GnuPG $name signature"
+
+    [[ $(sql_hex "SELECT NOT pgp_verify_detached_bytea(
+                decode('00', 'hex'), decode('$sig_hex', 'hex'),
+                (SELECT pub FROM sign_interop_keys WHERE name = '$key_name'))") == t ]] \
+        || fail "pgp_verify_detached_bytea accepted wrong data for GnuPG $name signature"
+}
+
+check_gpg_detached_to_sql ed25519-primary ed25519-primary \
+    05E72A622FAE00E42C47F38737DBADC7A5CB9205 '' SHA256 \
+    'GnuPG -> pgp_verify_detached ed25519 primary'
+check_gpg_detached_to_sql ed25519-protected ed25519-protected \
+    B7B9EDE9E9BD0C2259AC32043D7E5EFE1CCBA7F7 secret SHA256 \
+    'GnuPG -> pgp_verify_detached protected: привет'
+check_gpg_detached_to_sql ed25519-subkey ed25519-subkey \
+    E1F587D5023DB72501126628C591D95199EB9B60 '' SHA256 \
+    'GnuPG -> pgp_verify_detached subkey'
+check_gpg_detached_to_sql rsa2048 rsa2048 \
+    24D2D21FBCA29D6043DAB8E59D7B090BFF9D67F9 '' SHA256 \
+    'GnuPG -> pgp_verify_detached rsa2048'
+check_gpg_detached_to_sql rsa2048-sha1 rsa2048 \
+    24D2D21FBCA29D6043DAB8E59D7B090BFF9D67F9 '' SHA1 \
+    'GnuPG -> pgp_verify_detached rsa2048 sha1 verify-only'
+check_gpg_detached_to_sql rsa2048-protected rsa2048-protected \
+    176CF5C6D79CA2B03CCEE074473DE7A1F37D3877 secret SHA256 \
+    'GnuPG -> pgp_verify_detached rsa2048 protected'
+check_gpg_detached_to_sql rsa3072 rsa3072 \
+    651AC7854CF13D5DF0290E2F8CD0C824009A7979 '' SHA256 \
+    'GnuPG -> pgp_verify_detached rsa3072'
+check_gpg_detached_to_sql rsa3072-protected rsa3072-protected \
+    E81D6AC4F0A43A188C095C2281986E94A1310CA9 secret SHA256 \
+    'GnuPG -> pgp_verify_detached rsa3072 protected'
+check_gpg_detached_to_sql rsa4096 rsa4096 \
+    B0ADBEFAF0D6A44A891615B78759E2DC89396E79 '' SHA512 \
+    'GnuPG -> pgp_verify_detached rsa4096'
+check_gpg_detached_to_sql rsa4096-protected rsa4096-protected \
+    73E5075EAFA5BB188B21E4409FC2AD56763F7778 secret SHA512 \
+    'GnuPG -> pgp_verify_detached rsa4096 protected'
+check_gpg_detached_to_sql ecdsa-p256 ecdsa-p256 \
+    EA2B8A528582F0084DD2EBDA6014CA2AC8EC3CD3 '' SHA256 \
+    'GnuPG -> pgp_verify_detached ecdsa p256'
+check_gpg_detached_to_sql ecdsa-p256-protected ecdsa-p256-protected \
+    1944B470E51E6492884C07E8BACDDC8A53B81618 secret SHA256 \
+    'GnuPG -> pgp_verify_detached ecdsa p256 protected'
+check_gpg_detached_to_sql ecdsa-p384 ecdsa-p384 \
+    CA508AB3CC0C5F4377EEA18090E24865EC1770DD '' SHA384 \
+    'GnuPG -> pgp_verify_detached ecdsa p384'
+check_gpg_detached_to_sql ecdsa-p521 ecdsa-p521 \
+    6732FC11BECBC09F4608BA0F28518ECD4CDBABA8 '' SHA512 \
+    'GnuPG -> pgp_verify_detached ecdsa p521'
+check_gpg_detached_to_sql dsa2048 dsa2048 \
+    170D2063D839F77F63CF472FBFA604F5E1F8985B '' SHA256 \
+    'GnuPG -> pgp_verify_detached dsa verify-only'
+
+# GnuPG --textmode emits a Text signature over CRLF-canonicalised content.
+textmode_input=$tmp/gpg-detached-textmode.txt
+textmode_sig=$tmp/gpg-detached-textmode.sig
+printf 'GnuPG detached textmode\n' >"$textmode_input"
+gpg_detach_sign 05E72A622FAE00E42C47F38737DBADC7A5CB9205 '' SHA256 \
+    "$textmode_input" "$textmode_sig" --textmode
+for expected in \
+    $(printf 'GnuPG detached textmode\n' | xxd -p -c 100000) \
+    $(printf 'GnuPG detached textmode\r\n' | xxd -p -c 100000); do
+    [[ $(sql_hex "SELECT pgp_verify_detached_bytea(decode('$expected', 'hex'),
+                decode('$(hex "$textmode_sig")', 'hex'),
+                (SELECT pub FROM sign_interop_keys WHERE name = 'ed25519-primary'))") == t ]] \
+        || fail "pgp_verify_detached_bytea failed for GnuPG --textmode signature"
+done
+
+echo "OK: GnuPG detached signatures verified by pgp_verify_detached / pgp_verify_detached_bytea"
+
 # -- pgp_sign -> gpg --------------------------------------------------------
 
 check_gpg_decrypt() { # label signed expected expected_fpr
@@ -286,3 +389,65 @@ run_sql_sign ecdsa-p521 text ecdsa-p521 '' 'digest-algo=sha512' \
     "$tmp/payload-ecdsa-p521.txt" 6732FC11BECBC09F4608BA0F28518ECD4CDBABA8
 
 echo "OK: pgp_sign / pgp_sign_bytea signatures verified by gpg --decrypt (database: $db)"
+
+# -- pgp_sign_detached -> gpg --verify sig data -----------------------------
+
+check_gpg_verify_detached() { # label signature expected_fpr data
+    local label=$1 sig=$2 fpr=$3 data=$4
+    local status=$tmp/status-detached-$label.txt
+    gpg --batch --yes --trust-model always --status-fd 3 \
+        --verify "$sig" "$data" 3>"$status" 2>/dev/null \
+        || fail "gpg failed to verify our detached signature: $label"
+    grep -q "^\[GNUPG:\] GOODSIG " "$status" \
+        || fail "gpg did not report GOODSIG for detached signature: $label"
+    grep -q "^\[GNUPG:\] VALIDSIG $fpr " "$status" \
+        || fail "gpg did not report VALIDSIG $fpr for detached signature: $label"
+}
+
+run_sql_sign_detached() { # label mode key_name passphrase options payload_file fpr
+    local label=$1 mode=$2 key_name=$3 pass=$4 options=$5 payload=$6 fpr=$7
+    local payload_hex sig_hex sig=$tmp/ours-detached-$label.sig
+    payload_hex=$(hex "$payload")
+    if [[ $mode == text ]]; then
+        sig_hex=$(sql_hex "SELECT encode(pgp_sign_detached(
+            convert_from(decode('$payload_hex', 'hex'), 'UTF8'),
+            (SELECT sec FROM sign_interop_keys WHERE name = '$key_name'),
+            '$pass', '$options'), 'hex')")
+    else
+        sig_hex=$(sql_hex "SELECT encode(pgp_sign_detached_bytea(
+            decode('$payload_hex', 'hex'),
+            (SELECT sec FROM sign_interop_keys WHERE name = '$key_name'),
+            '$pass', '$options'), 'hex')")
+    fi
+    hex_to_file "$sig_hex" "$sig"
+    check_gpg_verify_detached "$label" "$sig" "$fpr" "$payload"
+}
+
+run_sql_sign_detached ed25519-primary text ed25519-primary '' '' \
+    "$tmp/payload-ed-primary.txt" 05E72A622FAE00E42C47F38737DBADC7A5CB9205
+run_sql_sign_detached ed25519-protected text ed25519-protected secret '' \
+    "$tmp/payload-ed-protected.txt" B7B9EDE9E9BD0C2259AC32043D7E5EFE1CCBA7F7
+run_sql_sign_detached ed25519-subkey bytea ed25519-subkey '' '' \
+    "$tmp/payload-ed-subkey.bin" E1F587D5023DB72501126628C591D95199EB9B60
+run_sql_sign_detached rsa2048 text rsa2048 '' '' \
+    "$tmp/payload-rsa2048.txt" 24D2D21FBCA29D6043DAB8E59D7B090BFF9D67F9
+run_sql_sign_detached rsa2048-protected text rsa2048-protected secret '' \
+    "$tmp/payload-rsa2048-protected.txt" 176CF5C6D79CA2B03CCEE074473DE7A1F37D3877
+run_sql_sign_detached rsa3072 text rsa3072 '' 'digest-algo=sha384' \
+    "$tmp/payload-rsa3072.txt" 651AC7854CF13D5DF0290E2F8CD0C824009A7979
+run_sql_sign_detached rsa3072-protected text rsa3072-protected secret '' \
+    "$tmp/payload-rsa3072-protected.txt" E81D6AC4F0A43A188C095C2281986E94A1310CA9
+run_sql_sign_detached rsa4096 text rsa4096 '' 'digest-algo=sha512' \
+    "$tmp/payload-rsa4096.txt" B0ADBEFAF0D6A44A891615B78759E2DC89396E79
+run_sql_sign_detached rsa4096-protected text rsa4096-protected secret 'digest-algo=sha512' \
+    "$tmp/payload-rsa4096-protected.txt" 73E5075EAFA5BB188B21E4409FC2AD56763F7778
+run_sql_sign_detached ecdsa-p256 text ecdsa-p256 '' '' \
+    "$tmp/payload-ecdsa-p256.txt" EA2B8A528582F0084DD2EBDA6014CA2AC8EC3CD3
+run_sql_sign_detached ecdsa-p256-protected text ecdsa-p256-protected secret '' \
+    "$tmp/payload-ecdsa-p256-protected.txt" 1944B470E51E6492884C07E8BACDDC8A53B81618
+run_sql_sign_detached ecdsa-p384 text ecdsa-p384 '' 'digest-algo=sha384' \
+    "$tmp/payload-ecdsa-p384.txt" CA508AB3CC0C5F4377EEA18090E24865EC1770DD
+run_sql_sign_detached ecdsa-p521 text ecdsa-p521 '' 'digest-algo=sha512' \
+    "$tmp/payload-ecdsa-p521.txt" 6732FC11BECBC09F4608BA0F28518ECD4CDBABA8
+
+echo "OK: pgp_sign_detached / pgp_sign_detached_bytea signatures verified by gpg --verify (database: $db)"

@@ -37,3 +37,35 @@ LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
 CREATE FUNCTION pgp_verify_bytea(bytea, bytea) RETURNS bytea
 AS 'MODULE_PATHNAME', 'pgp_verify_bytea_wrapper'
 LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE FUNCTION pgp_sign_detached(text, bytea) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sign_detached_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+CREATE FUNCTION pgp_sign_detached(text, bytea, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sign_detached_password_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+CREATE FUNCTION pgp_sign_detached(text, bytea, text, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sign_detached_options_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+CREATE FUNCTION pgp_sign_detached_bytea(bytea, bytea) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sign_detached_bytea_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+CREATE FUNCTION pgp_sign_detached_bytea(bytea, bytea, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sign_detached_bytea_password_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+CREATE FUNCTION pgp_sign_detached_bytea(bytea, bytea, text, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sign_detached_bytea_options_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+CREATE FUNCTION pgp_verify_detached(text, bytea, bytea) RETURNS boolean
+AS 'MODULE_PATHNAME', 'pgp_verify_detached_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE FUNCTION pgp_verify_detached_bytea(bytea, bytea, bytea) RETURNS boolean
+AS 'MODULE_PATHNAME', 'pgp_verify_detached_bytea_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;

@@ -581,10 +581,17 @@ pub(crate) fn verify_message(message: &[u8], key: &[u8]) -> Result<Vec<u8>, Sign
 mod tests {
     use super::*;
 
+    const ED25519_PRIMARY_PUB: &[u8] = include_bytes!("../../tests/keys/cv25519.pub.gpg");
     const ED25519_PROT_SEC: &[u8] = include_bytes!("../../tests/keys/ed25519-prot.sec.gpg");
     const ED25519_PROT_PUB: &[u8] = include_bytes!("../../tests/keys/ed25519-prot.sec.pub.gpg");
     const ED25519_SUB_SEC: &[u8] = include_bytes!("../../tests/keys/ed25519-sub.sec.gpg");
     const ED25519_SUB_PUB: &[u8] = include_bytes!("../../tests/keys/ed25519-sub.pub.gpg");
+    const ED25519_CERTONLY_SEC: &[u8] = include_bytes!("../../tests/keys/ed25519-certonly.sec.gpg");
+    const ECDSA_P384_SEC: &[u8] = include_bytes!("../../tests/keys/ecdsa-p384.sec.gpg");
+    const GPG_ED25519_PRIMARY: &[u8] = include_bytes!("../../tests/signed/gpg-ed25519-primary.bin");
+    const GPG_ED25519_PROTECTED: &[u8] =
+        include_bytes!("../../tests/signed/gpg-ed25519-protected.bin");
+    const GPG_ED25519_SUBKEY: &[u8] = include_bytes!("../../tests/signed/gpg-ed25519-subkey.bin");
 
     #[test]
     fn options_only_accept_digest_algo() {
@@ -617,6 +624,20 @@ mod tests {
             parse_signing_options(Some(b"digest-algo")),
             Err(SignError::MalformedOptions)
         );
+        assert_eq!(
+            parse_signing_options(Some(b"digest-algo=sha256,")),
+            Err(SignError::MalformedOptions)
+        );
+        assert_eq!(
+            parse_signing_options(Some(b"digest-algo=sha256=1")),
+            Err(SignError::MalformedOptions)
+        );
+        assert_eq!(
+            parse_signing_options(Some(b"digest-algo=sha512")),
+            Ok(ParsedOptions {
+                digest: Some(HashAlgorithm::Sha512)
+            })
+        );
     }
 
     #[test]
@@ -625,6 +646,27 @@ mod tests {
             .expect("sign");
         let payload = verify_message(&signed, ED25519_PROT_PUB).expect("verify");
         assert_eq!(payload, b"hello protected");
+    }
+
+    #[test]
+    fn digest_must_meet_curve_minimum() {
+        assert_eq!(
+            sign_message(b"data", ECDSA_P384_SEC, None, Some(b"digest-algo=sha256")),
+            Err(SignError::DigestTooWeak {
+                digest: "sha256",
+                curve: "NIST P-384",
+            })
+        );
+    }
+
+    #[test]
+    fn multiple_key_blocks_are_rejected() {
+        let mut two_blocks = ED25519_PROT_SEC.to_vec();
+        two_blocks.extend_from_slice(ED25519_SUB_SEC);
+        assert_eq!(
+            sign_message(b"data", &two_blocks, Some(b"secret"), None),
+            Err(SignError::MultipleKeys)
+        );
     }
 
     #[test]
@@ -644,10 +686,81 @@ mod tests {
     }
 
     #[test]
+    fn protected_key_reports_unsupported_cipher_and_corrupt_packet() {
+        // The protected fixture uses S2K usage 254 and AES-128 (cipher 7);
+        // offsets are relative to the key block start (two-byte packet header).
+        let mut unsupported_cipher = ED25519_PROT_SEC.to_vec();
+        assert_eq!(unsupported_cipher[53], 254);
+        assert_eq!(unsupported_cipher[54], 7);
+        unsupported_cipher[54] = 99;
+        assert_eq!(
+            sign_message(b"data", &unsupported_cipher, None, None),
+            Err(SignError::UnsupportedCipher)
+        );
+        assert_eq!(
+            sign_message(b"data", &unsupported_cipher, Some(b"secret"), None),
+            Err(SignError::UnsupportedCipher)
+        );
+
+        let mut corrupt_usage = ED25519_PROT_SEC.to_vec();
+        corrupt_usage[53] = 1;
+        assert_eq!(
+            sign_message(b"data", &corrupt_usage, Some(b"secret"), None),
+            Err(SignError::CorruptKey)
+        );
+        assert_eq!(
+            sign_message(b"data", &ED25519_PROT_SEC[..10], Some(b"secret"), None),
+            Err(SignError::CorruptKey)
+        );
+    }
+
+    #[test]
     fn ed25519_signing_subkey_round_trip() {
         let signed = sign_message(b"hello subkey", ED25519_SUB_SEC, None, None).expect("sign");
+        // The primary key is certify-only; the signature must come from the
+        // signing subkey (key ID C591D95199EB9B60).
+        assert!(
+            signed
+                .windows(8)
+                .any(|window| window == [0xC5, 0x91, 0xD9, 0x51, 0x99, 0xEB, 0x9B, 0x60])
+        );
+        assert!(
+            !signed
+                .windows(8)
+                .any(|window| window == [0xAB, 0x65, 0x40, 0x79, 0x9E, 0x66, 0x11, 0xA7])
+        );
         let payload = verify_message(&signed, ED25519_SUB_PUB).expect("verify");
         assert_eq!(payload, b"hello subkey");
+    }
+
+    #[test]
+    fn key_without_signing_capability_is_rejected() {
+        assert_eq!(
+            sign_message(b"data", ED25519_CERTONLY_SEC, None, None),
+            Err(SignError::NoSigningKey)
+        );
+    }
+
+    #[test]
+    fn gpg_ed25519_signed_messages_verify() {
+        assert_eq!(
+            verify_message(GPG_ED25519_PRIMARY, ED25519_PRIMARY_PUB),
+            Ok(b"GnuPG Ed25519 primary\n".to_vec())
+        );
+        assert_eq!(
+            verify_message(GPG_ED25519_PROTECTED, ED25519_PROT_PUB),
+            Ok("GnuPG Ed25519 protected: привет\n".as_bytes().to_vec())
+        );
+        // Verification accepts a secret key block and only needs its public
+        // part, without unlocking the secret material.
+        assert_eq!(
+            verify_message(GPG_ED25519_PROTECTED, ED25519_PROT_SEC),
+            Ok("GnuPG Ed25519 protected: привет\n".as_bytes().to_vec())
+        );
+        assert_eq!(
+            verify_message(GPG_ED25519_SUBKEY, ED25519_SUB_PUB),
+            Ok(b"GnuPG Ed25519 subkey\n".to_vec())
+        );
     }
 
     #[test]
@@ -675,6 +788,65 @@ mod tests {
         assert_eq!(
             verify_message(&signed, ED25519_PROT_PUB),
             Err(SignError::SignatureMismatch)
+        );
+    }
+
+    #[test]
+    fn tampered_signature_is_rejected() {
+        let mut signed = sign_message(b"hello subkey", ED25519_SUB_SEC, None, None).expect("sign");
+        *signed.last_mut().expect("signature byte") ^= 1;
+        assert_eq!(
+            verify_message(&signed, ED25519_SUB_PUB),
+            Err(SignError::SignatureMismatch)
+        );
+    }
+
+    #[test]
+    fn malformed_and_unsigned_messages_are_rejected() {
+        assert_eq!(
+            verify_message(b"not an OpenPGP message", ED25519_SUB_PUB),
+            Err(SignError::MalformedMessage)
+        );
+        // Literal data packet containing "hi" and no signature packets.
+        let literal = [0xCB, 0x08, b'b', 0x00, 0, 0, 0, 0, b'h', b'i'];
+        assert_eq!(
+            verify_message(&literal, ED25519_SUB_PUB),
+            Err(SignError::UnsignedMessage)
+        );
+    }
+
+    #[test]
+    fn multiple_matching_keys_are_rejected() {
+        let signed = sign_message(b"hello subkey", ED25519_SUB_SEC, None, None).expect("sign");
+        let mut two_blocks = ED25519_SUB_PUB.to_vec();
+        two_blocks.extend_from_slice(ED25519_SUB_PUB);
+        assert_eq!(
+            verify_message(&signed, &two_blocks),
+            Err(SignError::MultipleKeys)
+        );
+    }
+
+    #[test]
+    fn multiple_signatures_are_rejected() {
+        let blocks = parse_key_blocks(ED25519_SUB_SEC).expect("key block");
+        let signer = parse_signer_key(&blocks[0].subkeys[0]).expect("signer");
+        let mut builder = MessageBuilder::from_bytes("", b"two signatures".as_slice());
+        builder.sign(
+            signer.as_signing_key(),
+            Password::empty(),
+            HashAlgorithm::Sha256,
+        );
+        builder.sign(
+            signer.as_signing_key(),
+            Password::empty(),
+            HashAlgorithm::Sha256,
+        );
+        let signed = builder
+            .to_vec(&mut rand::thread_rng())
+            .expect("two-signature message");
+        assert_eq!(
+            verify_message(&signed, ED25519_SUB_PUB),
+            Err(SignError::MultipleSignatures)
         );
     }
 }

@@ -386,28 +386,33 @@ Legend as above: `[x]` done, `[~]` in progress, `[ ]` pending, `[!]` blocked.
       `1.3 -> 2.1`, `1.4 -> 2.1`, `2.0 -> 2.1`
 - [x] Commit versioning separately before adding signing code
 
-### Stage 2 — Ed25519 vertical slice
+### Stage 2 — Ed25519 vertical slice (complete)
 
-- [ ] `src/pgp/key.rs`: signing-key selection (primary / signing subkey),
+- [x] `src/pgp/key.rs`: signing-key selection (primary / signing subkey),
       ECDSA/EdDSA secret packet parsing, S2K/checksum/SHA-1 protection
-- [ ] `src/pgp/sign.rs`: literal-data + signature packet construction,
-      EdDSA signing and verification, payload return only after verification
-- [ ] SQL wrappers `pgp_sign`, `pgp_sign_bytea`, `pgp_verify`,
-      `pgp_verify_bytea` with `STRICT` and volatility/parallel attributes
-- [ ] `src/error.rs`: new signing errors and SQLSTATEs, existing contrib
-      messages unchanged
-- [ ] pg_test: Ed25519 text/bytea, protected key right/wrong password, tampered
-      data/signature, wrong key, missing signing key
-- [ ] GnuPG interop: our signature verified by `gpg --verify`, and
-      `gpg --sign` verified by `pgp_verify*`
+- [x] `src/pgp/sign.rs`: one-pass signature + literal-data + signature packet
+      construction, EdDSA signing and verification, payload return only after
+      verification, exact signature counting and issuer matching
+- [x] SQL wrappers `pgp_sign`, `pgp_sign_bytea`, `pgp_verify`,
+      `pgp_verify_bytea` with `STRICT` and volatility/parallel attributes;
+      `scripts/gen-legacy-sql.py` emits the eight overloads into the 2.0--2.1
+      upgrade script and the frozen 2.0 catalogue stays at 37 functions
+- [x] `src/error.rs`: new signing errors and SQLSTATEs (22023 options/digest,
+      39000 key/signature failures), existing contrib messages unchanged
+- [x] pg_test: Ed25519 text/bytea, protected key right/wrong/missing password,
+      tampered data/signature, wrong key, missing signing key, GPG fixtures,
+      non-UTF8 text handling, option errors and SQLSTATE checks
+- [x] GnuPG interop: committed `tests/signed/gpg-ed25519-*.bin` fixtures
+      verified by `pgp_verify*`; `scripts/interop-pgp-sign.sh` verifies both
+      directions live and runs in CI on PG 15–19
 
 ### Stage 3 — RSA and ECDSA
 
 - [ ] RSA PKCS#1 v1.5 signing/verification with SHA-256/384/512
 - [ ] RSA 2048/3072/4096 keys, unprotected and protected (`rsa2048.sec.gpg`)
 - [ ] ECDSA NIST P-256/P-384/P-521 signing/verification
-- [ ] Generate ECDSA and dedicated Ed25519 signing test keys; document
-      `gpg --quick-generate-key` commands in `tests/keys/README.md`
+- [x] ECDSA NIST and Ed25519 signing test keys are committed and the
+      regeneration commands are documented in `tests/keys/README.md`
 - [ ] Signing subkeys, multi-key keyrings, encryption-only and signing-only
       keys; clear errors for ambiguous/missing signing keys
 - [ ] Decide DSA support separately (verify-only vs deferred)
@@ -423,7 +428,8 @@ Legend as above: `[x]` done, `[~]` in progress, `[ ]` pending, `[!]` blocked.
 
 ### Stage 5 — tests, security and robustness
 
-- [ ] `scripts/interop-pgp-sign.sh` two-way GnuPG interop in CI on PG 15–19
+- [~] `scripts/interop-pgp-sign.sh`: Ed25519 two-way GnuPG interop is in place
+      and in CI on PG 15–19; extend the cases as RSA/ECDSA land
 - [ ] All existing pg_test and contrib differentials still pass unchanged
 - [ ] Fuzz target for `pgp_verify` / signature and signed-message parsers
 - [ ] `zeroize` for private keys, passwords, S2K-derived keys and intermediate

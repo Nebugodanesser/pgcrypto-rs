@@ -3053,10 +3053,16 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
 
     // -- pgp_sign() / pgp_verify() (SQL 2.1, extension-only) -----------------
 
+    const ED25519_PRIMARY_PUB: &[u8] = include_bytes!("../tests/keys/cv25519.pub.gpg");
     const ED25519_PROT_PUB: &[u8] = include_bytes!("../tests/keys/ed25519-prot.sec.pub.gpg");
     const ED25519_PROT_SEC: &[u8] = include_bytes!("../tests/keys/ed25519-prot.sec.gpg");
     const ED25519_SUB_PUB: &[u8] = include_bytes!("../tests/keys/ed25519-sub.pub.gpg");
     const ED25519_SUB_SEC: &[u8] = include_bytes!("../tests/keys/ed25519-sub.sec.gpg");
+    const ED25519_CERTONLY_SEC: &[u8] = include_bytes!("../tests/keys/ed25519-certonly.sec.gpg");
+    const GPG_ED25519_PRIMARY: &[u8] = include_bytes!("../tests/signed/gpg-ed25519-primary.bin");
+    const GPG_ED25519_PROTECTED: &[u8] =
+        include_bytes!("../tests/signed/gpg-ed25519-protected.bin");
+    const GPG_ED25519_SUBKEY: &[u8] = include_bytes!("../tests/signed/gpg-ed25519-subkey.bin");
 
     #[pg_test]
     fn pgp_sign_catalog_matches_api() {
@@ -3133,6 +3139,162 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
     }
 
     #[pg_test]
+    fn pgp_verify_gpg_ed25519_fixtures() {
+        let expected_primary = hex(b"GnuPG Ed25519 primary\n");
+        let expected_protected = hex("GnuPG Ed25519 protected: привет\n".as_bytes());
+        let expected_subkey = hex(b"GnuPG Ed25519 subkey\n");
+        for (message, key, expected) in [
+            (
+                &GPG_ED25519_PRIMARY[..],
+                ED25519_PRIMARY_PUB,
+                expected_primary.as_str(),
+            ),
+            (
+                &GPG_ED25519_PROTECTED[..],
+                ED25519_PROT_PUB,
+                expected_protected.as_str(),
+            ),
+            (
+                &GPG_ED25519_PROTECTED[..],
+                ED25519_PROT_SEC,
+                expected_protected.as_str(),
+            ),
+            (
+                &GPG_ED25519_SUBKEY[..],
+                ED25519_SUB_PUB,
+                expected_subkey.as_str(),
+            ),
+        ] {
+            assert!(
+                query_bool(&format!(
+                    "SELECT encode(pgp_verify_bytea(decode('{}', 'hex'), \
+                                                decode('{}', 'hex')), 'hex') = '{}'",
+                    hex(message),
+                    hex(key),
+                    expected,
+                )),
+                "GnuPG fixture did not verify"
+            );
+        }
+        assert!(query_bool(&format!(
+            "SELECT pgp_verify(decode('{}', 'hex'), decode('{}', 'hex')) = \
+                    'GnuPG Ed25519 protected: привет' || chr(10)",
+            hex(GPG_ED25519_PROTECTED),
+            hex(ED25519_PROT_PUB),
+        )));
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Signature verification failed")]
+    fn pgp_verify_rejects_tampered_payload() {
+        let sql = format!(
+            "WITH s AS (SELECT pgp_sign('tampered payload'::text, \
+                                      decode('{}', 'hex'), 'secret') AS m), \
+             p AS (SELECT m, position(decode('{}', 'hex') IN m) AS pos FROM s) \
+             SELECT pgp_verify_bytea( \
+                 set_byte(m, pos - 1, get_byte(m, pos - 1) # 1), \
+                 decode('{}', 'hex')) FROM p",
+            hex(ED25519_PROT_SEC),
+            hex(b"tampered payload"),
+            hex(ED25519_PROT_PUB),
+        );
+        let _ = query_text(&sql);
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Signature verification failed")]
+    fn pgp_verify_rejects_tampered_signature() {
+        let sql = format!(
+            "WITH s AS (SELECT pgp_sign('tamper signature'::text, \
+                                      decode('{}', 'hex')) AS m) \
+             SELECT pgp_verify_bytea( \
+                 set_byte(m, octet_length(m) - 1, \
+                          get_byte(m, octet_length(m) - 1) # 1), \
+                 decode('{}', 'hex')) FROM s",
+            hex(ED25519_SUB_SEC),
+            hex(ED25519_SUB_PUB),
+        );
+        let _ = query_text(&sql);
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Need password for secret key")]
+    fn pgp_sign_rejects_missing_password() {
+        let _ = query_text(&format!(
+            "SELECT pgp_sign('x'::text, decode('{}', 'hex'))",
+            hex(ED25519_PROT_SEC),
+        ));
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Need password for secret key")]
+    fn pgp_sign_rejects_empty_password_for_protected_key() {
+        let _ = query_text(&format!(
+            "SELECT pgp_sign('x'::text, decode('{}', 'hex'), '')",
+            hex(ED25519_PROT_SEC),
+        ));
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "No signing key found")]
+    fn pgp_sign_rejects_key_without_signing_capability() {
+        let _ = query_text(&format!(
+            "SELECT pgp_sign('x'::text, decode('{}', 'hex'))",
+            hex(ED25519_CERTONLY_SEC),
+        ));
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Unsupported digest algorithm \"sha1\"")]
+    fn pgp_sign_rejects_unsupported_digest() {
+        let _ = query_text(&format!(
+            "SELECT pgp_sign('x'::text, decode('{}', 'hex'), '', 'digest-algo=sha1')",
+            hex(ED25519_SUB_SEC),
+        ));
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Malformed signing options")]
+    fn pgp_sign_rejects_malformed_options() {
+        let _ = query_text(&format!(
+            "SELECT pgp_sign('x'::text, decode('{}', 'hex'), '', 'digest-algo')",
+            hex(ED25519_SUB_SEC),
+        ));
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Malformed signed message")]
+    fn pgp_verify_rejects_malformed_message() {
+        let _ = query_text(&format!(
+            "SELECT pgp_verify_bytea(decode('00', 'hex'), decode('{}', 'hex'))",
+            hex(ED25519_SUB_PUB),
+        ));
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Message is not signed")]
+    fn pgp_verify_rejects_unsigned_message() {
+        let _ = query_text(&format!(
+            "SELECT pgp_verify_bytea(\
+                 decode('cb086200000000006869', 'hex'), \
+                 decode('{}', 'hex'))",
+            hex(ED25519_SUB_PUB),
+        ));
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "invalid byte sequence")]
+    fn pgp_verify_text_rejects_non_utf8_payload() {
+        let _ = query_text(&format!(
+            "SELECT pgp_verify( \
+                 pgp_sign_bytea(decode('ff', 'hex'), decode('{}', 'hex')), \
+                 decode('{}', 'hex'))",
+            hex(ED25519_SUB_SEC),
+            hex(ED25519_SUB_PUB),
+        ));
+    }
+
+    #[pg_test]
     #[should_panic(expected = "Wrong password for secret key")]
     fn pgp_sign_rejects_wrong_password() {
         let _ = query_text(&format!(
@@ -3172,23 +3334,43 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
 
     #[pg_test]
     fn pgp_sign_error_sqlstates() {
-        let option_error = format!(
-            "DO $do$ BEGIN \
-               PERFORM pgp_sign('x'::text, decode('{}', 'hex'), '', 'text-mode=1'); \
-               RAISE EXCEPTION 'expected an invalid-parameter error'; \
-             EXCEPTION WHEN invalid_parameter_value THEN NULL; END $do$",
-            hex(ED25519_SUB_SEC),
-        );
-        Spi::run(&option_error).expect("option error has SQLSTATE 22023");
+        for options in ["text-mode=1", "digest-algo=sha1", "digest-algo"] {
+            let option_error = format!(
+                "DO $do$ BEGIN \
+                   PERFORM pgp_sign('x'::text, decode('{}', 'hex'), '', '{}'); \
+                   RAISE EXCEPTION 'expected an invalid-parameter error'; \
+                 EXCEPTION WHEN invalid_parameter_value THEN NULL; END $do$",
+                hex(ED25519_SUB_SEC),
+                options,
+            );
+            Spi::run(&option_error)
+                .unwrap_or_else(|err| panic!("option error {options} has SQLSTATE 22023: {err}"));
+        }
 
-        let key_error = format!(
-            "DO $do$ BEGIN \
-               PERFORM pgp_sign('x'::text, decode('{}', 'hex')); \
-               RAISE EXCEPTION 'expected an operational error'; \
-             EXCEPTION WHEN external_routine_invocation_exception THEN NULL; END $do$",
-            hex(ED25519_SUB_PUB),
-        );
-        Spi::run(&key_error).expect("key error has SQLSTATE 39000");
+        let operational = [
+            format!(
+                "PERFORM pgp_sign('x'::text, decode('{}', 'hex'));",
+                hex(ED25519_SUB_PUB),
+            ),
+            format!(
+                "PERFORM pgp_sign('x'::text, decode('{}', 'hex'));",
+                hex(ED25519_CERTONLY_SEC),
+            ),
+            format!(
+                "PERFORM pgp_verify_bytea(decode('00', 'hex'), decode('{}', 'hex'));",
+                hex(ED25519_SUB_PUB),
+            ),
+        ];
+        for statement in operational {
+            let key_error = format!(
+                "DO $do$ BEGIN \
+                   {statement} \
+                   RAISE EXCEPTION 'expected an operational error'; \
+                 EXCEPTION WHEN external_routine_invocation_exception THEN NULL; END $do$"
+            );
+            Spi::run(&key_error)
+                .unwrap_or_else(|err| panic!("key error has SQLSTATE 39000: {err}"));
+        }
     }
 }
 

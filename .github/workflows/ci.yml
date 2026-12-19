@@ -166,3 +166,8 @@ jobs:
           ./scripts/differential-pgp-pubkey.sh
         env:
           PG_CONFIG: /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
+
+      - name: Run GnuPG signing interoperability
+        run: ./scripts/interop-pgp-sign.sh
+        env:
+          PG_CONFIG: /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config

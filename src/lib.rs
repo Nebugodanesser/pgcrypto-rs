@@ -1,4 +1,5 @@
 use pgrx::prelude::*;
+use zeroize::{Zeroize, Zeroizing};
 
 ::pgrx::pg_module_magic!(name, version);
 
@@ -19,6 +20,28 @@ mod name;
 mod pgp;
 mod random;
 mod symmetric;
+
+/// Panic-free entry points used by the cargo-fuzz targets. They are hidden
+/// from SQL and from normal builds.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzz {
+    pub fn verify_message(message: &[u8], key: &[u8]) {
+        let _ = crate::pgp::verify_message(message, key);
+    }
+
+    pub fn verify_detached(data: &[u8], signature: &[u8], key: &[u8]) {
+        let _ = crate::pgp::verify_detached(data, signature, key);
+    }
+
+    pub fn parse_detached_signature(signature: &[u8]) -> bool {
+        crate::pgp::fuzz_parse_detached_signature(signature)
+    }
+
+    pub fn parse_key_block(key: &[u8]) -> bool {
+        crate::pgp::fuzz_parse_key_block(key)
+    }
+}
 
 #[pg_extern(name = "digest", immutable, strict, parallel_safe)]
 fn digest_text(data: &str, algorithm: &str) -> Vec<u8> {
@@ -156,7 +179,7 @@ fn pgp_sym_encrypt_inner(
     } else {
         false
     };
-    let data = if unicode {
+    let data = Zeroizing::new(if unicode {
         convert_charset(
             data,
             unsafe { pgrx::pg_sys::GetDatabaseEncoding() },
@@ -164,7 +187,7 @@ fn pgp_sym_encrypt_inner(
         )
     } else {
         data.to_vec()
-    };
+    });
     pgp::sym_encrypt(&data, passphrase, options, text).unwrap_or_else(|err| error::pgp(err))
 }
 
@@ -181,12 +204,14 @@ fn pgp_sym_decrypt_inner(
             message.to_string()
         );
     };
-    let decrypted = pgp::sym_decrypt(data, passphrase, options, text, &mut notice)
+    let mut decrypted = pgp::sym_decrypt(data, passphrase, options, text, &mut notice)
         .unwrap_or_else(|err| error::pgp(err));
     if text && decrypted.unicode {
-        convert_charset(&decrypted.data, PG_UTF8, unsafe {
+        let converted = convert_charset(&decrypted.data, PG_UTF8, unsafe {
             pgrx::pg_sys::GetDatabaseEncoding()
-        })
+        });
+        decrypted.data.zeroize();
+        converted
     } else {
         decrypted.data
     }
@@ -249,7 +274,7 @@ fn pgp_pub_encrypt_inner(data: &[u8], key: &[u8], options: Option<&[u8]>, text: 
     } else {
         false
     };
-    let data = if unicode {
+    let data = Zeroizing::new(if unicode {
         convert_charset(
             data,
             unsafe { pgrx::pg_sys::GetDatabaseEncoding() },
@@ -257,7 +282,7 @@ fn pgp_pub_encrypt_inner(data: &[u8], key: &[u8], options: Option<&[u8]>, text: 
         )
     } else {
         data.to_vec()
-    };
+    });
     pgp::pub_encrypt(&data, key, options, text).unwrap_or_else(|err| error::pgp(err))
 }
 
@@ -275,15 +300,17 @@ fn pgp_pub_decrypt_inner(
             message.to_owned()
         );
     };
-    let decrypted = pgp::pub_decrypt(data, key, password, options, text, &mut notice)
+    let mut decrypted = pgp::pub_decrypt(data, key, password, options, text, &mut notice)
         .unwrap_or_else(|err| error::pgp(err));
     if !text {
         return decrypted.data;
     }
     let data = if decrypted.unicode {
-        convert_charset(&decrypted.data, PG_UTF8, unsafe {
+        let converted = convert_charset(&decrypted.data, PG_UTF8, unsafe {
             pgrx::pg_sys::GetDatabaseEncoding()
-        })
+        });
+        decrypted.data.zeroize();
+        converted
     } else {
         decrypted.data
     };

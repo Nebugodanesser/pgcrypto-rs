@@ -17,6 +17,8 @@ mod sign;
 pub(crate) use key::key_id;
 pub(crate) use pubkey::{decrypt as pub_decrypt, encrypt as pub_encrypt};
 pub(crate) use sign::{SignError, sign_detached, sign_message, verify_detached, verify_message};
+#[cfg(feature = "fuzzing")]
+pub(crate) use sign::{fuzz_parse_detached_signature, fuzz_parse_key_block};
 mod s2k;
 #[cfg(test)]
 mod vectors;
@@ -24,6 +26,7 @@ mod vectors;
 use md5::Md5;
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha384, Sha512};
+use zeroize::Zeroizing;
 
 use cipher::{Cfb, Cipher};
 use compress::Algorithm as Compression;
@@ -490,8 +493,8 @@ fn make_s2k(options: &Options) -> Params {
     }
 }
 
-fn hash_bytes(hash: Hash, parts: &[&[u8]]) -> Vec<u8> {
-    match hash {
+fn hash_bytes(hash: Hash, parts: &[&[u8]]) -> Zeroizing<Vec<u8>> {
+    let digest = match hash {
         Hash::Md5 => {
             let mut h = Md5::new();
             for part in parts {
@@ -534,7 +537,8 @@ fn hash_bytes(hash: Hash, parts: &[&[u8]]) -> Vec<u8> {
             }
             h.finalize().to_vec()
         }
-    }
+    };
+    Zeroizing::new(digest)
 }
 
 /// Build the encrypted data packet (tag 18 or, with `disable-mdc`, tag 9).
@@ -551,30 +555,33 @@ fn encrypt_data(
     } else {
         b't'
     };
-    let payload = if text_mode && options.convert_crlf {
+    let payload = Zeroizing::new(if text_mode && options.convert_crlf {
         crlf_encode(data)
     } else {
         data.to_vec()
-    };
+    });
 
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs() as u32)
         .unwrap_or(0);
 
-    let mut literal = Vec::with_capacity(6 + payload.len());
+    let mut literal = Zeroizing::new(Vec::with_capacity(6 + payload.len()));
     literal.push(literal_type);
     literal.push(0);
     literal.extend_from_slice(&timestamp.to_be_bytes());
     literal.extend_from_slice(&payload);
 
-    let mut inner = Vec::new();
+    let mut inner = Zeroizing::new(Vec::new());
     if options.compress != Compression::None && options.compress_level > 0 {
-        let mut literal_packet = Vec::new();
+        let mut literal_packet = Zeroizing::new(Vec::new());
         packet::write_packet(&mut literal_packet, TAG_LITERAL, &literal);
-        let compressed =
-            compress::compress(options.compress, options.compress_level, &literal_packet)?;
-        let mut body = vec![options.compress.code()];
+        let compressed = Zeroizing::new(compress::compress(
+            options.compress,
+            options.compress_level,
+            &literal_packet,
+        )?);
+        let mut body = Zeroizing::new(vec![options.compress.code()]);
         body.extend_from_slice(&compressed);
         packet::write_packet(&mut inner, TAG_COMPRESSED, &body);
     } else {
@@ -586,7 +593,7 @@ fn encrypt_data(
     prefix.push(prefix[block_size - 2]);
     prefix.push(prefix[block_size - 1]);
 
-    let mut plain = prefix;
+    let mut plain = Zeroizing::new(prefix);
     plain.extend_from_slice(&inner);
 
     let tag = if options.disable_mdc {
@@ -624,11 +631,8 @@ pub(crate) fn sym_encrypt(
 
     let (s2k_key, session_key, use_sess_key) = if options.use_sess_key {
         let s2k_key = s2k::derive(&params, passphrase, s2k_cipher.key_size());
-        (
-            s2k_key,
-            random::strong_random(options.cipher.key_size()),
-            true,
-        )
+        let session_key = Zeroizing::new(random::strong_random(options.cipher.key_size()));
+        (s2k_key, session_key, true)
     } else {
         let key = s2k::derive(&params, passphrase, s2k_cipher.key_size());
         (key.clone(), key, false)
@@ -642,7 +646,7 @@ pub(crate) fn sym_encrypt(
         skesk.push(params.count);
     }
     if use_sess_key {
-        let mut plain = Vec::with_capacity(1 + session_key.len());
+        let mut plain = Zeroizing::new(Vec::with_capacity(1 + session_key.len()));
         plain.push(options.cipher.code());
         plain.extend_from_slice(&session_key);
         let mut cfb = Cfb::new(s2k_cipher, &s2k_key, false)?;
@@ -659,7 +663,7 @@ pub(crate) fn sym_encrypt(
 
 struct Session {
     cipher: Cipher,
-    key: Vec<u8>,
+    key: Zeroizing<Vec<u8>>,
     s2k_mode: u8,
     s2k_count: i32,
     s2k_cipher: Cipher,
@@ -705,9 +709,9 @@ fn parse_skesk(body: &[u8], passphrase: &[u8]) -> Result<Session, Error> {
             return Err(Error::CorruptData);
         }
         let mut cfb = Cfb::new(s2k_cipher, &s2k_key, false)?;
-        let plain = cfb.decrypt(rest);
+        let plain = Zeroizing::new(cfb.decrypt(rest));
         let algorithm = plain[0];
-        let key = plain[1..].to_vec();
+        let key = Zeroizing::new(plain[1..].to_vec());
         let cipher = Cipher::from_code(algorithm).map_err(|_| Error::CorruptData)?;
         if cipher.key_size() != key.len() {
             return Err(Error::CorruptData);
@@ -727,7 +731,7 @@ fn parse_skesk(body: &[u8], passphrase: &[u8]) -> Result<Session, Error> {
 }
 
 struct Literal {
-    data: Vec<u8>,
+    data: Zeroizing<Vec<u8>>,
     unicode: bool,
     unexpected_binary: bool,
 }
@@ -754,11 +758,11 @@ fn parse_literal(
             &format!("parse_literal_data: data type={}", kind as char),
         );
     }
-    let data = if text_mode && convert_crlf {
+    let data = Zeroizing::new(if text_mode && convert_crlf {
         crlf_decode(payload)
     } else {
         payload.to_vec()
-    };
+    });
     Ok(Literal {
         data,
         unicode: kind == b'u',
@@ -768,7 +772,7 @@ fn parse_literal(
 
 #[derive(Default)]
 struct Inner {
-    data: Vec<u8>,
+    data: Zeroizing<Vec<u8>>,
     unicode: bool,
     unexpected_binary: bool,
     unsupported_compression: bool,
@@ -820,7 +824,8 @@ fn process_inner(
                         result.unexpected_binary |= inner.unexpected_binary;
                     }
                     Compression::Zip | Compression::Zlib => {
-                        let decompressed = compress::decompress(algo, cursor.rest())?;
+                        let decompressed =
+                            Zeroizing::new(compress::decompress(algo, cursor.rest())?);
                         let inner = process_inner(
                             &decompressed,
                             text_mode,
@@ -872,10 +877,10 @@ fn decrypt_data(
             return Err(Error::CorruptData);
         }
         let mut cfb = Cfb::new(session.cipher, &session.key, false)?;
-        (cfb.decrypt(ciphertext), true)
+        (Zeroizing::new(cfb.decrypt(ciphertext)), true)
     } else {
         let mut cfb = Cfb::new(session.cipher, &session.key, true)?;
-        (cfb.decrypt(body), false)
+        (Zeroizing::new(cfb.decrypt(body)), false)
     };
 
     if plain.len() < block_size + 2 {
@@ -915,7 +920,7 @@ fn decrypt_data(
         }
         let expected = &plain[inner_end + 2..];
         let actual = hash_bytes(Hash::Sha1, &[&plain[..inner_end + 2]]);
-        if actual != expected {
+        if actual.as_slice() != expected {
             debug(debug_enabled, notice, "mdcbuf_finish: MDC does not match");
             return Err(Error::CorruptData);
         }
@@ -1009,7 +1014,7 @@ fn finish_decrypt(
     options: &Options,
     expect: &Expect,
     session: &Session,
-    result: Inner,
+    mut result: Inner,
     data_was_sed: bool,
     notice: &mut dyn FnMut(&str),
 ) -> Result<Decrypted, Error> {
@@ -1043,8 +1048,9 @@ fn finish_decrypt(
         return Err(Error::NotText);
     }
 
+    let data = std::mem::take(&mut *result.data);
     Ok(Decrypted {
-        data: result.data,
+        data,
         unicode: result.unicode,
     })
 }

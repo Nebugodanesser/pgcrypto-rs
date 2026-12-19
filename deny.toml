@@ -1,0 +1,114 @@
+# cargo-deny policy for pgcrypto.
+#
+# The extension's cryptography comes from RustCrypto crates and rPGP. The
+# bans below keep OpenSSL, C crypto stacks and native compression libraries out
+# of the dependency graph. Ring is only a build-time dependency of pgrx's
+# proc-macro crate (it is not linked into pgcrypto.so) and is listed in
+# SECURITY.md rather than banned here.
+
+[graph]
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+]
+
+[advisories]
+# These advisories are in transitive dependencies pinned by rPGP 0.22.1.
+# They are tracked in SECURITY.md under "Dependency policy"; remove the
+# ignores as soon as a compatible rPGP release allows upgrading.
+ignore = [
+  { id = "RUSTSEC-2023-0071", reason = "rsa 0.9.10 is pinned by rPGP 0.22.1; an update requires rPGP to move to rsa 0.10." },
+  { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 is pinned by elliptic-curve/cx448 in rPGP 0.22.1; fixed in 0.7.x." },
+  { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 is pinned by rPGP 0.22.1; the AVX-512 backend is nightly-only and not enabled on stable builds." },
+]
+
+[licenses]
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "MIT",
+  "Unicode-3.0",
+  "Zlib",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+[[bans.deny]]
+name = "openssl"
+reason = "OpenSSL is forbidden; pgcrypto uses RustCrypto and rPGP."
+[[bans.deny]]
+name = "openssl-sys"
+reason = "OpenSSL is forbidden; pgcrypto uses RustCrypto and rPGP."
+[[bans.deny]]
+name = "openssl-probe"
+reason = "OpenSSL is forbidden; pgcrypto uses RustCrypto and rPGP."
+[[bans.deny]]
+name = "openssl-macros"
+reason = "OpenSSL is forbidden; pgcrypto uses RustCrypto and rPGP."
+[[bans.deny]]
+name = "openssl-src"
+reason = "OpenSSL is forbidden; pgcrypto uses RustCrypto and rPGP."
+[[bans.deny]]
+name = "boring"
+reason = "C/BoringSSL crypto stacks are forbidden."
+[[bans.deny]]
+name = "boring-sys"
+reason = "C/BoringSSL crypto stacks are forbidden."
+[[bans.deny]]
+name = "aws-lc-rs"
+reason = "C/aws-lc crypto stacks are forbidden."
+[[bans.deny]]
+name = "aws-lc-sys"
+reason = "C/aws-lc crypto stacks are forbidden."
+[[bans.deny]]
+name = "mbedtls"
+reason = "C crypto stacks are forbidden."
+[[bans.deny]]
+name = "mbedtls-sys-auto"
+reason = "C crypto stacks are forbidden."
+[[bans.deny]]
+name = "wolfssl"
+reason = "C crypto stacks are forbidden."
+[[bans.deny]]
+name = "wolfssl-sys"
+reason = "C crypto stacks are forbidden."
+[[bans.deny]]
+name = "libressl-sys"
+reason = "C crypto stacks are forbidden."
+[[bans.deny]]
+name = "libsodium-sys"
+reason = "C crypto stacks are forbidden."
+[[bans.deny]]
+name = "libgcrypt-sys"
+reason = "C crypto stacks are forbidden."
+[[bans.deny]]
+name = "nettle-sys"
+reason = "C crypto stacks are forbidden."
+[[bans.deny]]
+name = "gnutls-sys"
+reason = "C crypto stacks are forbidden."
+[[bans.deny]]
+name = "libz-sys"
+reason = "Native C compression libraries are forbidden."
+[[bans.deny]]
+name = "bzip2-sys"
+reason = "Native C compression libraries are forbidden."
+[[bans.deny]]
+name = "zstd-sys"
+reason = "Native C compression libraries are forbidden."
+[[bans.deny]]
+name = "lzma-sys"
+reason = "Native C compression libraries are forbidden."
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

@@ -14,6 +14,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  hardening:
+    name: Dependency policy
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.3
+
+      - name: Check deny.toml policy
+        run: cargo deny check
+
   test:
     name: PostgreSQL ${{ matrix.pg }}
     runs-on: ubuntu-22.04
@@ -89,6 +103,10 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --features pg${{ matrix.pg }} --no-default-features -- -D warnings
+
+      - name: Check fuzz targets compile
+        if: matrix.pg == 19
+        run: cargo check --locked --manifest-path fuzz/Cargo.toml --bins
 
       - name: Run the pg_test suite
         run: cargo pgrx test pg${{ matrix.pg }}

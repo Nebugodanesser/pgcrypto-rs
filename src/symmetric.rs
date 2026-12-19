@@ -15,6 +15,7 @@ use cipher::{
     Block, BlockCipherDecrypt, BlockCipherEncrypt, BlockSizeUser, KeyInit, typenum::Unsigned,
 };
 use des::{Des, TdesEde3};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error;
 use crate::name::normalize;
@@ -171,7 +172,7 @@ fn encrypt_with(spec: &Spec, data: &[u8], key: &[u8], iv: &[u8]) -> Option<Vec<u
             let input = if spec.pkcs {
                 pkcs7_pad(data, spec.block_size)
             } else if data.len().is_multiple_of(spec.block_size) {
-                data.to_vec()
+                Zeroizing::new(data.to_vec())
             } else {
                 return None;
             };
@@ -195,15 +196,15 @@ fn decrypt_with(spec: &Spec, data: &[u8], key: &[u8], iv: &[u8]) -> Option<Vec<u
     if !data.len().is_multiple_of(spec.block_size) {
         return None;
     }
-    let plain = match spec.mode {
+    let mut plain = Zeroizing::new(match spec.mode {
         Mode::Cbc => cbc_decrypt(cipher.as_ref(), &iv, data),
         Mode::Ecb => ecb_decrypt(cipher.as_ref(), data),
         Mode::Cfb => unreachable!(),
-    };
+    });
     if spec.pkcs {
         pkcs7_unpad(&plain, spec.block_size).map(<[u8]>::to_vec)
     } else {
-        Some(plain)
+        Some(std::mem::take(&mut *plain))
     }
 }
 
@@ -215,9 +216,9 @@ fn decrypt_with(spec: &Spec, data: &[u8], key: &[u8], iv: &[u8]) -> Option<Vec<u
 /// DES/3DES pad to 8/24 bytes, CAST5 pads short keys with zeros, and
 /// Blowfish cycles the key bytes, so a 1-byte key behaves like a repeated key
 /// of any length that is a multiple of one.
-fn key_material(spec: &Spec, key: &[u8]) -> Vec<u8> {
+fn key_material(spec: &Spec, key: &[u8]) -> Zeroizing<Vec<u8>> {
     let key = &key[..key.len().min(spec.max_key)];
-    match spec.kind {
+    Zeroizing::new(match spec.kind {
         Kind::Aes => {
             let size = if key.len() <= 16 {
                 16
@@ -249,7 +250,7 @@ fn key_material(spec: &Spec, key: &[u8]) -> Vec<u8> {
                 key.to_vec()
             }
         }
-    }
+    })
 }
 
 fn iv_material(spec: &Spec, iv: &[u8]) -> Vec<u8> {
@@ -263,9 +264,9 @@ fn zero_pad(bytes: &[u8], size: usize) -> Vec<u8> {
     out
 }
 
-fn pkcs7_pad(data: &[u8], block_size: usize) -> Vec<u8> {
+fn pkcs7_pad(data: &[u8], block_size: usize) -> Zeroizing<Vec<u8>> {
     let padding = block_size - data.len() % block_size;
-    let mut out = data.to_vec();
+    let mut out = Zeroizing::new(data.to_vec());
     out.extend(std::iter::repeat_n(padding as u8, padding));
     out
 }
@@ -287,7 +288,7 @@ fn pkcs7_unpad(data: &[u8], block_size: usize) -> Option<&[u8]> {
 fn ecb_encrypt(cipher: &dyn BlockCipher, data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     for chunk in data.chunks(cipher.block_size()) {
-        let mut block = chunk.to_vec();
+        let mut block = Zeroizing::new(chunk.to_vec());
         cipher.encrypt_block(&mut block);
         out.extend_from_slice(&block);
     }
@@ -297,7 +298,7 @@ fn ecb_encrypt(cipher: &dyn BlockCipher, data: &[u8]) -> Vec<u8> {
 fn ecb_decrypt(cipher: &dyn BlockCipher, data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     for chunk in data.chunks(cipher.block_size()) {
-        let mut block = chunk.to_vec();
+        let mut block = Zeroizing::new(chunk.to_vec());
         cipher.decrypt_block(&mut block);
         out.extend_from_slice(&block);
     }
@@ -308,7 +309,7 @@ fn cbc_encrypt(cipher: &dyn BlockCipher, iv: &[u8], data: &[u8]) -> Vec<u8> {
     let mut chain = iv.to_vec();
     let mut out = Vec::with_capacity(data.len());
     for chunk in data.chunks(cipher.block_size()) {
-        let mut block = chunk.to_vec();
+        let mut block = Zeroizing::new(chunk.to_vec());
         for (byte, prev) in block.iter_mut().zip(&chain) {
             *byte ^= prev;
         }
@@ -323,7 +324,7 @@ fn cbc_decrypt(cipher: &dyn BlockCipher, iv: &[u8], data: &[u8]) -> Vec<u8> {
     let mut chain = iv.to_vec();
     let mut out = Vec::with_capacity(data.len());
     for chunk in data.chunks(cipher.block_size()) {
-        let mut block = chunk.to_vec();
+        let mut block = Zeroizing::new(chunk.to_vec());
         cipher.decrypt_block(&mut block);
         for (byte, prev) in block.iter_mut().zip(&chain) {
             *byte ^= prev;
@@ -343,10 +344,15 @@ fn cfb_encrypt(cipher: &dyn BlockCipher, iv: &[u8], data: &[u8]) -> Vec<u8> {
     let mut feedback = iv.to_vec();
     let mut out = Vec::with_capacity(data.len());
     for chunk in data.chunks(block_size) {
-        let mut keystream = feedback.clone();
+        let mut keystream = Zeroizing::new(feedback.clone());
         cipher.encrypt_block(&mut keystream);
         let start = out.len();
-        out.extend(chunk.iter().zip(&keystream).map(|(byte, key)| byte ^ key));
+        out.extend(
+            chunk
+                .iter()
+                .zip(keystream.iter())
+                .map(|(byte, key)| byte ^ key),
+        );
         if chunk.len() == block_size {
             feedback.copy_from_slice(&out[start..]);
         }
@@ -359,9 +365,14 @@ fn cfb_decrypt(cipher: &dyn BlockCipher, iv: &[u8], data: &[u8]) -> Vec<u8> {
     let mut feedback = iv.to_vec();
     let mut out = Vec::with_capacity(data.len());
     for chunk in data.chunks(block_size) {
-        let mut keystream = feedback.clone();
+        let mut keystream = Zeroizing::new(feedback.clone());
         cipher.encrypt_block(&mut keystream);
-        out.extend(chunk.iter().zip(&keystream).map(|(byte, key)| byte ^ key));
+        out.extend(
+            chunk
+                .iter()
+                .zip(keystream.iter())
+                .map(|(byte, key)| byte ^ key),
+        );
         if chunk.len() == block_size {
             feedback.copy_from_slice(chunk);
         }
@@ -387,12 +398,14 @@ where
         let mut array = Block::<C>::try_from(&*block).expect("block size");
         BlockCipherEncrypt::encrypt_block(self, &mut array);
         block.copy_from_slice(&array);
+        array.as_mut_slice().zeroize();
     }
 
     fn decrypt_block(&self, block: &mut [u8]) {
         let mut array = Block::<C>::try_from(&*block).expect("block size");
         BlockCipherDecrypt::decrypt_block(self, &mut array);
         block.copy_from_slice(&array);
+        array.as_mut_slice().zeroize();
     }
 }
 

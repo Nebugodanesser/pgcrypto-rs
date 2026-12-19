@@ -443,13 +443,18 @@ Legend as above: `[x]` done, `[~]` in progress, `[ ]` pending, `[!]` blocked.
 - [x] `scripts/interop-pgp-sign.sh`: Ed25519, RSA 2048/3072/4096 and ECDSA
       P-256/P-384/P-521 two-way GnuPG interop, plus SHA-1 and DSA verify-only;
       runs in CI on PG 15–19
-- [ ] All existing pg_test and contrib differentials still pass unchanged
-- [ ] Fuzz target for `pgp_verify` / signature and signed-message parsers
-- [ ] `zeroize` for private keys, passwords, S2K-derived keys and intermediate
-      buffers
-- [ ] `cargo-deny` + `deny.toml` (forbid OpenSSL and C crypto stacks)
-- [ ] Update `SECURITY.md` threat model: signing key/password exposure, SHA-1
-      verification policy, nonce generation, constant-time checks
+- [x] All existing pg_test and contrib differentials still pass unchanged
+- [x] Fuzz target for `pgp_verify` / signature and signed-message parsers
+      (`fuzz/` crate: `verify_message`, `detached_signature`, `parse_key_block`;
+      compile-checked in CI on PostgreSQL 19)
+- [x] `zeroize` for private keys, passwords, S2K-derived keys and intermediate
+      buffers (parsed packet/key bodies, secret-key unwrapping and MPIs,
+      session keys/PKESK payloads, CFB/CBC/ECB buffers and plaintext
+      intermediates; residual caveats documented)
+- [x] `cargo-deny` + `deny.toml` (forbid OpenSSL and C crypto stacks; CI job)
+- [x] Update `SECURITY.md` threat model: signing key/password exposure, SHA-1
+      verification policy, nonce generation, constant-time checks (plus
+      zeroization limits, ignored upstream advisories and fuzzing coverage)
 
 ### Stage 6 — documentation and 1.1.0 release
 

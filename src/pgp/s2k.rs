@@ -7,6 +7,8 @@ use ripemd::Ripemd160;
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
+use zeroize::Zeroizing;
+
 use super::Error;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -144,9 +146,9 @@ pub(crate) struct Params {
 }
 
 /// `pgp_s2k_process()`: stretch `passphrase` into `key_len` bytes.
-pub(crate) fn derive(params: &Params, passphrase: &[u8], key_len: usize) -> Vec<u8> {
+pub(crate) fn derive(params: &Params, passphrase: &[u8], key_len: usize) -> Zeroizing<Vec<u8>> {
     let count = decode_count(params.count);
-    let mut out = Vec::with_capacity(key_len);
+    let mut out = Zeroizing::new(Vec::with_capacity(key_len));
     let mut preload = 0usize;
 
     while out.len() < key_len {
@@ -174,11 +176,11 @@ pub(crate) fn derive(params: &Params, passphrase: &[u8], key_len: usize) -> Vec<
                 // few large chunks is equivalent to contrib's byte-at-a-time
                 // loop, but avoids millions of tiny `update` calls.
                 if curcnt < count as usize {
-                    let mut unit = Vec::with_capacity(8 + passphrase.len());
+                    let mut unit = Zeroizing::new(Vec::with_capacity(8 + passphrase.len()));
                     unit.extend_from_slice(&params.salt);
                     unit.extend_from_slice(passphrase);
 
-                    let mut chunk = Vec::with_capacity(4096 + unit.len());
+                    let mut chunk = Zeroizing::new(Vec::with_capacity(4096 + unit.len()));
                     while chunk.len() < 4096 {
                         chunk.extend_from_slice(&unit);
                     }
@@ -195,7 +197,7 @@ pub(crate) fn derive(params: &Params, passphrase: &[u8], key_len: usize) -> Vec<
             }
         }
 
-        let digest = md.finish();
+        let digest = Zeroizing::new(md.finish());
         let take = (key_len - out.len()).min(digest.len());
         out.extend_from_slice(&digest[..take]);
     }

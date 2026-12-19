@@ -111,7 +111,7 @@ Milestone M6 is complete — public-key OpenPGP:
   packet framing, options, session-key checksum and error mapping stay ours so
   the output and the messages match contrib byte for byte
 
-ElGamal is implemented locally on top of `num-bigint` because rPGP does not
+ElGamal is implemented locally on top of `num-bigint-dig` because rPGP does not
 implement it: V4 ElGamal encryption keys (algorithm 16), the secret-key
 protection unwrapping, EME-PKCS1-v1_5 padding and contrib's `decide_k_bits()`
 rule are all in `src/pgp/elgamal.rs` and `src/pgp/key.rs`. Encryption computes
@@ -627,6 +627,8 @@ in [SECURITY.md](SECURITY.md).
 
 MIT. See [LICENSE](LICENSE).
 
-All dependencies are permissively licensed (MIT or Apache-2.0); the
-cryptographic crates come from RustCrypto and rPGP, and no C or OpenSSL code is
-linked.
+All dependencies are permissively licensed; the cryptographic crates come
+from RustCrypto and rPGP, and no C or OpenSSL crypto code is linked. Secret
+material is zeroized on drop where practical (`zeroize`), the dependency policy
+is enforced by `cargo deny check` (`deny.toml`), and libFuzzer targets for the
+signing parsers live in `fuzz/`; see [SECURITY.md](SECURITY.md).

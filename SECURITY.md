@@ -54,15 +54,66 @@ a superuser, read the server memory or the WAL can read keys and plaintext.
 - **Passwords and keys are passed as SQL arguments**, so they appear in
   `pg_stat_activity`, statement logs and `pg_stat_statements` if those are
   enabled. Prefer parameterised queries and review your logging configuration.
-- **Signing is out of scope.** contrib `pgcrypto` has no signature functions and
-  neither does this extension; it is an encryption and hashing extension.
+  This applies to encryption passphrases, private key blocks and the password
+  argument of `pgp_sign*` / `pgp_sign_detached*`; signing arguments can also
+  appear in query history and error reports.
+- **Signing expands the trusted code and key-handling surface.** The extension
+  SQL 2.1 API signs and verifies OpenPGP messages and detached signatures with
+  the supplied V4 keys. It does not evaluate key expiration, revocation or
+  owner trust, so callers must enforce key lifecycle policy. Verification
+  accepts public or secret key blocks, does not need a password and never
+  returns unverified payload bytes. Signing requires an unlocked secret key;
+  missing, wrong and unsupported-cipher passwords/keys fail with distinct
+  errors as documented in [docs/signing.md](docs/signing.md).
+- **SHA-1 is verification-only.** `pgp_sign*` and `pgp_sign_detached*` accept
+  only `sha256`, `sha384` and `sha512`. Verification still accepts legacy
+  SHA-1 signatures (and DSA keys in verify-only mode) for old OpenPGP data,
+  because refusing them would break interoperability with existing messages.
+  SHA-1 collision resistance is broken and DSA is obsolete; treat SHA-1/DSA
+  verification as compatibility support only and never as a reason to create
+  new signatures with them. Curve minimums (P-384 rejects SHA-256, P-521
+  rejects SHA-256/SHA-384) are enforced before signing.
+- **Nonces and randomness.** ECDSA signing through rPGP uses the RustCrypto
+  deterministic RFC 6979 nonce path (`sign_prehash`); RSA PKCS#1 v1.5 and
+  Ed25519 signing are deterministic. Randomness for symmetric session keys,
+  ElGamal ephemeral values and PKCS#1 padding comes from PostgreSQL's
+  `pg_strong_random()`, the same source contrib uses; rPGP also receives a
+  process RNG (`rand::thread_rng()`) for any packet-level randomness.
+  `pg_strong_random()` failure is reported as an error, not replaced with
+  weaker randomness. A compromised OS/PostgreSQL RNG compromises those values.
+- **Constant-time guarantees are limited.** Signature verification is delegated
+  to rPGP/RustCrypto primitives (RSA, ECDSA, Ed25519 and DSA verification), and
+  those libraries use constant-time verification paths where their
+  implementations provide them. The local packet framing/options/key-selection
+  code, legacy checksum and MDC comparisons, S2K/password handling, and legacy
+  RSA/ElGamal modular exponentiation via `num-bigint-dig` are **not**
+  constant-time. Timing side channels and the upstream advisories listed under
+  "Dependency policy" are therefore residual risks; do not expose signing or
+  decryption timing to untrusted remote clients where that matters.
+- **Zeroization is best-effort.** Secret material is cleared on drop with
+  `zeroize`/`Zeroizing` where practical: parsed packet bodies and partial
+  packet accumulators, secret-key unwrapping buffers and S2K derived keys
+  (including intermediate S2K chunks/digests), decrypted secret MPIs and
+  RSA/ElGamal secret exponents, session keys and PKESK payloads, CFB state and
+  block/keystream buffers, and intermediate plaintext/compression/MDC
+  buffers. rPGP's `Password`, secret key/subkey structs and session-key types
+  zeroize internally. Residual copies remain unavoidable or unaddressed:
+  PostgreSQL owns the SQL argument buffers and returned plaintext; the compiler,
+  allocator and OS may keep copies; hash digest state and block-cipher key
+  schedules behind `Box<dyn BlockCipher>` do not expose a zeroize hook through
+  the trait; and `zeroize` cannot protect against an attacker who can read
+  process memory before drop. Treat this as defence in depth, not a memory
+  disclosure guarantee.
 - **Legacy public-key operations are not constant-time.** RSA and ElGamal
-  PKESK decryption use `num-bigint` modular exponentiation (`BigUint::modpow`),
-  which makes no constant-time guarantee; contrib's raw `BN_mod_exp` calls
-  have the same caveat. ElGamal is an old OpenPGP algorithm (key algorithm 16)
-  kept for contrib compatibility — prefer RSA or ECDH for new keys.
-- **Randomness** comes from PostgreSQL's `pg_strong_random()`, the same source
-  contrib uses.
+  PKESK decryption uses `num-bigint-dig` modular exponentiation
+  (`BigUint::modpow`), which makes no constant-time guarantee; contrib's raw
+  `BN_mod_exp` calls have the same caveat. ElGamal is an old OpenPGP algorithm
+  (key algorithm 16) kept for contrib compatibility — prefer RSA or ECDH for
+  new keys. rPGP's ECDH decryption and RSA/ECDSA/EdDSA signing inherit the
+  upstream timing and implementation notes in its RustCrypto dependencies.
+- **Randomness** for the existing API comes from PostgreSQL's
+  `pg_strong_random()`, the same source contrib uses; see the signing bullet
+  for how it is used by the 2.1 API.
 
 ## CVE-2026-14663
 
@@ -80,9 +131,38 @@ has no effect; contrib likewise rejects the CVE sample when the cipher is
 available. The sample is covered with and without the option in the pg_test
 suite and in `scripts/differential-pgp.sh`.
 
-## Dependency policy
+## Dependency policy and hardening checks
 
-Only permissively licensed crates (MIT or Apache-2.0) are used. The build does
-not link C or OpenSSL code; `cargo tree` should show no `openssl`, `bzip2`,
-`libz-sys` or `zstd-sys`. Brainpool curves stay unsupported until rPGP accepts
-them, rather than pulling in a second cryptography stack.
+- Dependencies come from crates.io and are allow-listed by `deny.toml`
+  (permissive licenses: MIT, Apache-2.0 with LLVM exception, BSD-2/3-Clause,
+  ISC, Unicode-3.0 and Zlib). `cargo deny check` runs in CI.
+- `deny.toml` forbids OpenSSL and C crypto stacks (`openssl`, `openssl-sys`,
+  `boring`, `aws-lc-*`, `mbedtls*`, `wolfssl*`, `libressl-sys`,
+  `libsodium-sys`, `libgcrypt-sys`, `nettle-sys`, `gnutls-sys`) and native
+  compression libraries (`libz-sys`, `bzip2-sys`, `zstd-sys`, `lzma-sys`).
+  The build does not link C or OpenSSL crypto code; `flate2` uses the pure-Rust
+  `zlib-rs`/`miniz_oxide` backends. `ring` appears only as a build-time
+  dependency of pgrx's proc-macro/bindgen tooling and is not linked into
+  `pgcrypto.so`.
+- Three transitive advisories are explicitly ignored in `deny.toml` because
+  rPGP 0.22.1 pins the affected versions; they will be removed as soon as a
+  compatible rPGP release permits an update:
+  - `RUSTSEC-2023-0071` — `rsa` 0.9.10 Marvin timing side channel (fixed in
+    `rsa` 0.10, which rPGP does not yet allow);
+  - `RUSTSEC-2026-0387` — `crypto-bigint` 0.5.5 constant-time operation
+    issues (fixed in 0.7.x, pinned by `elliptic-curve`/`cx448`);
+  - `RUSTSEC-2026-0620` — `curve25519-dalek` 4.1.3 AVX-512 backend arithmetic
+    bug. The AVX-512 backend requires nightly and is not enabled by the stable
+    build used here, but the advisory is ignored only until rPGP can update.
+  These residuals are part of the threat model above; do not assume upstream
+  constant-time guarantees cover them.
+- `fuzz/` contains `cargo-fuzz`/libFuzzer targets for the signed-message
+  verification parser (`verify_message`), detached-signature parsing and
+  verification (`detached_signature`), and key-block parsing
+  (`parse_key_block`), backed by feature-gated entry points in
+  `pgcrypto::fuzz`. CI compiles the targets on PostgreSQL 19; run them locally
+  with nightly and `cargo fuzz`. Fuzzing is a defect-finding aid, not a proof
+  of safety.
+- Brainpool curves stay unsupported until rPGP accepts them, rather than
+  pulling in a second cryptography stack. RFC 9580 v6 keys and post-quantum
+  algorithms are out of scope for 1.x.

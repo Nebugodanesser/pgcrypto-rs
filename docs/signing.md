@@ -250,16 +250,32 @@ use SQLSTATE `22023`; key, password, parsing and verification failures use
   SQL API and matches contrib's warning for `pgp_pub_encrypt` /
   `pgp_sym_encrypt`; applications should pass keys from a controlled source
   and avoid logging queries.
-- Secret material (private key packets, S2K-derived keys, decrypted key
-  material, intermediate buffers) is intended to be zeroized on drop where
-  practical; explicit `zeroize` support is scheduled for the Stage 5
-  hardening pass.
+- Secret material is cleared on drop with `zeroize`/`Zeroizing` where
+  practical: parsed key/secret packet bodies, decrypted secret key material and
+  secret MPIs, S2K-derived keys and intermediate S2K chunks, session keys,
+  PKESK payloads, CFB/CBC/ECB block and keystream buffers, and intermediate
+  plaintext/compression/MDC buffers. rPGP's `Password` and secret-key/session
+  types zeroize internally. This is best-effort defence in depth: PostgreSQL
+  owns SQL argument buffers and returned payloads, compiler/allocator copies
+  may remain, and block-cipher key schedules/hash states do not expose a
+  zeroize hook through `Box<dyn BlockCipher>`. See `SECURITY.md`.
 - Signature verification does not release payload bytes until verification
-  succeeds, and comparison of digests/signatures uses constant-time equality
-  where the underlying primitive provides it.
-- Signing uses the process RNG for randomized algorithms (ECDSA nonces) and
-  rPGP's signing implementation; do not reuse keys or nonces outside the
-  library's control.
+  succeeds. Verification is delegated to rPGP/RustCrypto primitives; local
+  packet parsing, key selection, checksum/MDC comparisons and legacy bigint
+  arithmetic are not constant-time, and the upstream advisories tracked in
+  `SECURITY.md` remain residual risks.
+- SHA-1 signatures and DSA keys are accepted for verification only. Signing
+  accepts only `sha256`, `sha384` and `sha512`; do not treat legacy SHA-1/DSA
+  support as a recommendation for new signatures.
+- ECDSA signing through rPGP uses RustCrypto's deterministic RFC 6979 nonce
+  path (`sign_prehash`); RSA PKCS#1 v1.5 and Ed25519 are deterministic too.
+  Session keys and ElGamal ephemeral values/padding use PostgreSQL
+  `pg_strong_random()`, and rPGP receives the process RNG for packet-level
+  randomness. Never reuse keys outside the library's control.
+- `SECURITY.md` documents the full threat model. The `fuzz/` crate contains
+  libFuzzer targets for the signed-message verifier/parser, detached-signature
+  parser/verifier and key-block parser; `deny.toml` plus `cargo deny check`
+  enforce the dependency policy.
 
 ## GnuPG interoperability and fixtures
 
@@ -379,7 +395,8 @@ remain ours, consistent with the existing PGP implementation.
    GnuPG `--textmode` are verified with standard CRLF canonicalisation.
    **(complete)**
 6. Test corpus, fuzzing, zeroize, `cargo-deny`, docs and the 1.1.0 release.
-   **(next)**
+   **(in progress: hardening, security docs and dependency checks done; release
+   packaging remains)**
 
 Each slice updates this document if it changes a decision, and updates the
 checklist in `TODO.md`.

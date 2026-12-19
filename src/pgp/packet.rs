@@ -5,6 +5,8 @@
 //! contrib's streaming writer, so the output stays within the 16 MiB per-chunk
 //! limit that contrib's parser enforces.
 
+use zeroize::Zeroizing;
+
 use super::Error;
 
 /// `MAX_CHUNK` from contrib's `pgp-decrypt.c`.
@@ -46,7 +48,7 @@ fn write_new_len(out: &mut Vec<u8>, len: usize) {
 
 pub(crate) struct Packet {
     pub(crate) tag: u8,
-    pub(crate) body: Vec<u8>,
+    pub(crate) body: Zeroizing<Vec<u8>>,
 }
 
 /// Parse every packet in `data`. Packet bodies are copied so that chained
@@ -77,7 +79,9 @@ fn parse_packets_with(mut data: &[u8], allow_indeterminate: bool) -> Result<Vec<
 /// Parse a single packet from the front of `data`, returning the remaining
 /// bytes. `allow_indeterminate` permits old-format indeterminate-length
 /// packets, which consume the rest of the input (contrib's `PKT_CONTEXT`).
-fn parse_one(data: &[u8], allow_indeterminate: bool) -> Result<(u8, Vec<u8>, &[u8]), Error> {
+type ParsedPacket<'a> = (u8, Zeroizing<Vec<u8>>, &'a [u8]);
+
+fn parse_one(data: &[u8], allow_indeterminate: bool) -> Result<ParsedPacket<'_>, Error> {
     let (&first, mut rest) = data.split_first().ok_or(Error::CorruptData)?;
     if first & 0x80 == 0 {
         return Err(Error::CorruptData);
@@ -85,7 +89,7 @@ fn parse_one(data: &[u8], allow_indeterminate: bool) -> Result<(u8, Vec<u8>, &[u
 
     if first & 0x40 != 0 {
         let tag = first & 0x3f;
-        let mut body = Vec::new();
+        let mut body = Zeroizing::new(Vec::new());
         loop {
             let (&len, tail) = rest.split_first().ok_or(Error::CorruptData)?;
             rest = tail;
@@ -130,25 +134,25 @@ fn parse_one(data: &[u8], allow_indeterminate: bool) -> Result<(u8, Vec<u8>, &[u
         0 => {
             let (&len, tail) = rest.split_first().ok_or(Error::CorruptData)?;
             let (body, rest) = take(tail, len as usize)?;
-            Ok((tag, body.to_vec(), rest))
+            Ok((tag, Zeroizing::new(body.to_vec()), rest))
         }
         1 => {
             let (bytes, tail) = take(rest, 2)?;
             let len = u16::from_be_bytes(bytes.try_into().expect("2 bytes")) as usize;
             let (body, rest) = take(tail, len)?;
-            Ok((tag, body.to_vec(), rest))
+            Ok((tag, Zeroizing::new(body.to_vec()), rest))
         }
         2 => {
             let (bytes, tail) = take(rest, 4)?;
             let len = u32::from_be_bytes(bytes.try_into().expect("4 bytes")) as usize;
             let (body, rest) = take(tail, len)?;
-            Ok((tag, body.to_vec(), rest))
+            Ok((tag, Zeroizing::new(body.to_vec()), rest))
         }
         _ => {
             if !allow_indeterminate {
                 return Err(Error::CorruptData);
             }
-            Ok((tag, rest.to_vec(), &[]))
+            Ok((tag, Zeroizing::new(rest.to_vec()), &[]))
         }
     }
 }
@@ -219,7 +223,7 @@ mod tests {
         let packets = parse_packets(&out).unwrap();
         assert_eq!(packets.len(), 1);
         assert_eq!(packets[0].tag, 11);
-        assert_eq!(packets[0].body, body);
+        assert_eq!(packets[0].body.as_slice(), body.as_slice());
     }
 
     #[test]
@@ -227,6 +231,6 @@ mod tests {
         // Old-format tag 11, one-octet length, body "abc".
         let packets = parse_packets(&[0xac, 3, b'a', b'b', b'c']).unwrap();
         assert_eq!(packets[0].tag, 11);
-        assert_eq!(packets[0].body, b"abc");
+        assert_eq!(packets[0].body.as_slice(), b"abc");
     }
 }

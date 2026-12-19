@@ -9,6 +9,7 @@
 //! used as a superset of contrib, which only understands RSA, ElGamal and DSA.
 
 use sha1::{Digest, Sha1};
+use zeroize::Zeroizing;
 
 use super::Error;
 use super::cipher::{Cfb, Cipher};
@@ -301,7 +302,7 @@ pub(crate) fn key_id(data: &[u8]) -> Result<KeyId, Error> {
 
 /// A subkey packet selected for public-key encryption or decryption.
 pub(crate) struct Subkey {
-    pub(crate) body: Vec<u8>,
+    pub(crate) body: Zeroizing<Vec<u8>>,
     pub(crate) key: PublicKey,
 }
 
@@ -352,20 +353,20 @@ pub(crate) fn encryption_subkey(data: &[u8], secret: bool) -> Result<Subkey, Err
 /// An unlocked ElGamal secret key.
 pub(crate) struct ElgamalSecret {
     pub(crate) p: Vec<u8>,
-    pub(crate) x: Vec<u8>,
+    pub(crate) x: Zeroizing<Vec<u8>>,
 }
 
 /// An unlocked RSA secret key.
 pub(crate) struct RsaSecret {
     pub(crate) n: Vec<u8>,
-    pub(crate) d: Vec<u8>,
+    pub(crate) d: Zeroizing<Vec<u8>>,
 }
 
 /// The secret-key bytes after the hide-type byte: borrowed from the packet for
 /// clear keys, decrypted into a fresh buffer for S2K-protected keys.
 enum SecretPlain<'a> {
     Borrowed(&'a [u8]),
-    Owned(Vec<u8>),
+    Owned(Zeroizing<Vec<u8>>),
 }
 
 impl AsRef<[u8]> for SecretPlain<'_> {
@@ -379,9 +380,9 @@ impl AsRef<[u8]> for SecretPlain<'_> {
 
 /// `pgp_mpi_read()` keeping the packet's bit count, which the secret-key
 /// checksums cover verbatim.
-fn mpi_with_bits(reader: &mut Reader) -> Result<(u16, Vec<u8>), Error> {
+fn mpi_with_bits(reader: &mut Reader) -> Result<(u16, Zeroizing<Vec<u8>>), Error> {
     let bits = u16::from_be_bytes(reader.bytes(2)?.try_into().expect("2 bytes"));
-    let bytes = reader.bytes(bits.div_ceil(8) as usize)?.to_vec();
+    let bytes = Zeroizing::new(reader.bytes(bits.div_ceil(8) as usize)?.to_vec());
     Ok((bits, bytes))
 }
 
@@ -486,7 +487,7 @@ fn unwrap_secret_with<'a>(
                 let key = s2k::derive(&params, password, cipher.key_size());
                 let iv = reader.bytes(cipher.block_size())?.to_vec();
                 let mut cfb = Cfb::new_with_iv(cipher, &key, &iv, false)?;
-                SecretPlain::Owned(cfb.decrypt(reader.rest()))
+                SecretPlain::Owned(Zeroizing::new(cfb.decrypt(reader.rest())))
             } else {
                 let Some(password) = password else {
                     return Err(Error::NeedSecretPassword);
@@ -513,7 +514,7 @@ fn unwrap_secret_with<'a>(
                 let key = s2k::derive(&params, password, cipher.key_size());
                 let iv = reader.bytes(cipher.block_size())?.to_vec();
                 let mut cfb = Cfb::new_with_iv(cipher, &key, &iv, false)?;
-                SecretPlain::Owned(cfb.decrypt(reader.rest()))
+                SecretPlain::Owned(Zeroizing::new(cfb.decrypt(reader.rest())))
             }
         }
         _ => return Err(Error::CorruptKey),
@@ -526,31 +527,29 @@ fn unwrap_secret_with<'a>(
     })
 }
 
-fn read_secret_mpis(reader: &mut Reader<'_>, count: usize) -> Result<Vec<(u16, Vec<u8>)>, Error> {
+type SecretMpis = Vec<(u16, Zeroizing<Vec<u8>>)>;
+
+fn read_secret_mpis(reader: &mut Reader<'_>, count: usize) -> Result<SecretMpis, Error> {
     (0..count).map(|_| mpi_with_bits(reader)).collect()
 }
 
 /// `check_key_cksum()` / `check_key_sha1()`: the digest or 16-bit checksum
 /// covers every secret MPI's bit count and value, in packet order.
-fn verify_secret(
-    hide_type: u8,
-    reader: &mut Reader<'_>,
-    mpis: &[(u16, Vec<u8>)],
-) -> Result<(), Error> {
+fn verify_secret(hide_type: u8, reader: &mut Reader<'_>, mpis: &SecretMpis) -> Result<(), Error> {
     if hide_type == 254 {
         let mut digest = Sha1::new();
         for (bits, value) in mpis {
             digest.update(bits.to_be_bytes());
-            digest.update(value);
+            digest.update(value.as_slice());
         }
-        let expected: [u8; 20] = digest.finalize().into();
-        if reader.bytes(20)? != expected {
+        let expected = Zeroizing::new(<[u8; 20]>::from(digest.finalize()));
+        if reader.bytes(20)? != expected.as_slice() {
             return Err(Error::CorruptKey);
         }
     } else {
         let sum: u32 = mpis
             .iter()
-            .map(|&(bits, ref value)| mpi_checksum(bits, value))
+            .map(|(bits, value)| mpi_checksum(*bits, value.as_slice()))
             .sum();
         let got = u16::from_be_bytes(reader.bytes(2)?.try_into().expect("2 bytes"));
         if got != (sum & 0xffff) as u16 {
@@ -631,7 +630,7 @@ pub(crate) fn elgamal_secret(body: &[u8], password: Option<&[u8]>) -> Result<Elg
     verify_secret(unwrapped.hide_type, &mut reader, &mpis)?;
     Ok(ElgamalSecret {
         p: unwrapped.public[0].clone(),
-        x: mpis[0].1.clone(),
+        x: mpis.into_iter().next().ok_or(Error::CorruptKey)?.1,
     })
 }
 
@@ -655,7 +654,7 @@ pub(crate) fn rsa_secret(body: &[u8], password: Option<&[u8]>) -> Result<RsaSecr
     verify_secret(unwrapped.hide_type, &mut reader, &mpis)?;
     Ok(RsaSecret {
         n: unwrapped.public[0].clone(),
-        d: mpis[0].1.clone(),
+        d: mpis.into_iter().next().ok_or(Error::CorruptKey)?.1,
     })
 }
 

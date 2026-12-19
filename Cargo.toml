@@ -12,7 +12,7 @@ keywords = ["postgresql", "pgcrypto", "cryptography", "pgrx"]
 categories = ["database", "cryptography"]
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [features]
 default = ["pg19"]
@@ -22,6 +22,7 @@ pg17 = ["pgrx/pg17", "pgrx-tests/pg17"]
 pg18 = ["pgrx/pg18", "pgrx-tests/pg18"]
 pg19 = ["pgrx/pg19", "pgrx-tests/pg19"]
 pg_test = []
+fuzzing = []
 
 [dependencies]
 pgrx = "=0.20.1"
@@ -44,8 +45,9 @@ cipher = "0.5.2"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 pgp = { version = "0.22.1", default-features = false }
 rand = "0.8"
-num-bigint = "0.4"
+num-bigint = { package = "num-bigint-dig", version = "0.8", features = ["zeroize"] }
 num-traits = "0.2"
+zeroize = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 pgrx-tests = "=0.20.1"

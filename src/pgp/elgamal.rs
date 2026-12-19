@@ -1,4 +1,4 @@
-//! ElGamal for OpenPGP, implemented directly on `num-bigint`.
+//! ElGamal for OpenPGP, implemented directly on `num-bigint-dig`.
 //!
 //! rPGP deliberately leaves ElGamal encryption unimplemented, but contrib's
 //! public-key functions accept it, so a drop-in replacement needs it. The
@@ -7,6 +7,7 @@
 
 use num_bigint::BigUint;
 use num_traits::Zero;
+use zeroize::Zeroizing;
 
 use super::Error;
 use super::packet::Cursor;
@@ -47,15 +48,15 @@ fn k_bits(p_bits: usize) -> usize {
     }
 }
 
-fn random_scalar(bits: usize) -> BigUint {
+fn random_scalar(bits: usize) -> Zeroizing<BigUint> {
     let len = bits.div_ceil(8);
-    let mut bytes = random::strong_random(len);
+    let mut bytes = Zeroizing::new(random::strong_random(len));
     let excess = len * 8 - bits;
     if excess > 0 {
         bytes[0] &= 0xff >> excess;
     }
     bytes[0] |= 0x80 >> excess;
-    BigUint::from_bytes_be(&bytes)
+    Zeroizing::new(BigUint::from_bytes_be(&bytes))
 }
 
 /// `pad_eme_pkcs1_v15()`: `02 || non-zero pad || 00 || msg`.
@@ -66,14 +67,14 @@ fn pad_pkcs1(
     message: &[u8],
     res_len: usize,
     mut random_byte: impl FnMut() -> u8,
-) -> Result<Vec<u8>, Error> {
+) -> Result<Zeroizing<Vec<u8>>, Error> {
     let pad_len = res_len
         .checked_sub(2 + message.len())
         .ok_or(Error::PgpKeyTooBig)?;
     if pad_len < 8 {
         return Err(Error::PgpKeyTooBig);
     }
-    let mut out = Vec::with_capacity(res_len);
+    let mut out = Zeroizing::new(Vec::with_capacity(res_len));
     out.push(2);
     while out.len() < 1 + pad_len {
         let byte = random_byte();
@@ -101,18 +102,18 @@ pub(super) fn encrypt_pkesk(
     let y_int = BigUint::from_bytes_be(y);
 
     let checksum: u32 = session_key.iter().map(|&b| u32::from(b)).sum();
-    let mut secret = Vec::with_capacity(session_key.len() + 3);
+    let mut secret = Zeroizing::new(Vec::with_capacity(session_key.len() + 3));
     secret.push(cipher_code);
     secret.extend_from_slice(session_key);
     secret.extend_from_slice(&(checksum as u16).to_be_bytes());
 
     let full_bytes = mpi_bytes(&p_int).len() - 1;
     let padded = pad_pkcs1(&secret, full_bytes, || random::strong_random(1)[0])?;
-    let message = BigUint::from_bytes_be(&padded);
+    let message = Zeroizing::new(BigUint::from_bytes_be(&padded));
 
-    let k = random_scalar(k_bits(p_int.bits() as usize));
+    let k = random_scalar(k_bits(p_int.bits()));
     let c1 = g_int.modpow(&k, &p_int);
-    let c2 = (message * y_int.modpow(&k, &p_int)) % &p_int;
+    let c2 = (&*message * y_int.modpow(&k, &p_int)) % &p_int;
 
     let mut body = Vec::with_capacity(11 + 2 * (2 + p.len()));
     body.push(3);
@@ -141,7 +142,7 @@ fn unpad_pkcs1(data: &[u8]) -> Result<&[u8], Error> {
 /// contrib's post-unpadding checks, shared by RSA and ElGamal: the checksum
 /// covers the session key but not the algorithm byte, and the PKESK must end
 /// right after the MPIs.
-fn finish_pkesk(plain: &[u8], cursor: &Cursor<'_>) -> Result<(u8, Vec<u8>), Error> {
+fn finish_pkesk(plain: &[u8], cursor: &Cursor<'_>) -> Result<(u8, Zeroizing<Vec<u8>>), Error> {
     if plain.len() < 3 {
         return Err(Error::WrongKey);
     }
@@ -162,12 +163,16 @@ fn finish_pkesk(plain: &[u8], cursor: &Cursor<'_>) -> Result<(u8, Vec<u8>), Erro
     if !cursor.rest().is_empty() {
         return Err(Error::CorruptData);
     }
-    Ok((plain[0], plain[1..1 + key_len].to_vec()))
+    Ok((plain[0], Zeroizing::new(plain[1..1 + key_len].to_vec())))
 }
 
 /// Decrypt a PKESK body (`[3][key id][16][MPI c1][MPI c2]`) with the ElGamal
 /// secret exponent `x`, returning the symmetric algorithm and session key.
-pub(super) fn decrypt_pkesk(p: &[u8], x: &[u8], body: &[u8]) -> Result<(u8, Vec<u8>), Error> {
+pub(super) fn decrypt_pkesk(
+    p: &[u8],
+    x: &[u8],
+    body: &[u8],
+) -> Result<(u8, Zeroizing<Vec<u8>>), Error> {
     let mut cursor = Cursor::new(body);
     if cursor.byte()? != 3 {
         return Err(Error::CorruptData);
@@ -180,13 +185,13 @@ pub(super) fn decrypt_pkesk(p: &[u8], x: &[u8], body: &[u8]) -> Result<(u8, Vec<
     let c2 = read_mpi(&mut cursor)?;
 
     let p_int = BigUint::from_bytes_be(p);
-    let x_int = BigUint::from_bytes_be(x);
-    let shared = c1.modpow(&x_int, &p_int);
+    let x_int = Zeroizing::new(BigUint::from_bytes_be(x));
+    let shared = Zeroizing::new(c1.modpow(&x_int, &p_int));
     if shared.is_zero() {
         return Err(Error::WrongKey);
     }
-    let message = (c2 * shared.modpow(&(&p_int - 2u8), &p_int)) % &p_int;
-    let bytes = message.to_bytes_be();
+    let message = Zeroizing::new((c2 * shared.modpow(&(&p_int - 2u8), &p_int)) % &p_int);
+    let bytes = Zeroizing::new(message.to_bytes_be());
     let plain = unpad_pkcs1(&bytes)?;
     finish_pkesk(plain, &cursor)
 }
@@ -194,7 +199,11 @@ pub(super) fn decrypt_pkesk(p: &[u8], x: &[u8], body: &[u8]) -> Result<(u8, Vec<
 /// Decrypt an RSA PKESK body with contrib's raw modular exponentiation and
 /// EME-PKCS1-v1_5 handling. The ciphertext MPI is decrypted as `c^d mod n`;
 /// its big-endian value loses leading zero bytes exactly like `bn_to_mpi()`.
-pub(super) fn decrypt_rsa_pkesk(n: &[u8], d: &[u8], body: &[u8]) -> Result<(u8, Vec<u8>), Error> {
+pub(super) fn decrypt_rsa_pkesk(
+    n: &[u8],
+    d: &[u8],
+    body: &[u8],
+) -> Result<(u8, Zeroizing<Vec<u8>>), Error> {
     let mut cursor = Cursor::new(body);
     if cursor.byte()? != 3 {
         return Err(Error::CorruptData);
@@ -209,8 +218,9 @@ pub(super) fn decrypt_rsa_pkesk(n: &[u8], d: &[u8], body: &[u8]) -> Result<(u8, 
     let c = read_mpi(&mut cursor)?;
 
     let modulus = BigUint::from_bytes_be(n);
-    let message = c.modpow(&BigUint::from_bytes_be(d), &modulus);
-    let bytes = message.to_bytes_be();
+    let d_int = Zeroizing::new(BigUint::from_bytes_be(d));
+    let message = Zeroizing::new(c.modpow(&d_int, &modulus));
+    let bytes = Zeroizing::new(message.to_bytes_be());
     let plain = unpad_pkcs1(&bytes)?;
     finish_pkesk(plain, &cursor)
 }

@@ -3,6 +3,8 @@
 //! resynchronising variant of the old Symmetrically Encrypted Data packet
 //! (tag 9). This is a direct port of contrib's `pgp-cfb.c`.
 
+use zeroize::{Zeroize, Zeroizing};
+
 use crate::symmetric::{BlockCipher, pgp_cipher};
 
 use super::Error;
@@ -75,8 +77,8 @@ impl Cipher {
     fn load(self, key: &[u8]) -> Result<Box<dyn BlockCipher>, Error> {
         let boxed = match self {
             Self::Twofish => None,
-            Self::TripleDes => pgp_cipher(2, &pad(key, 24)),
-            Self::Cast5 => pgp_cipher(3, &pad(key, 16)),
+            Self::TripleDes => pgp_cipher(2, pad(key, 24).as_slice()),
+            Self::Cast5 => pgp_cipher(3, pad(key, 16).as_slice()),
             Self::Blowfish => pgp_cipher(4, key),
             Self::Aes128 | Self::Aes192 | Self::Aes256 => {
                 let size = match key.len() {
@@ -90,16 +92,17 @@ impl Cipher {
                     24 => 8,
                     _ => 9,
                 };
-                pgp_cipher(code, &pad(key, size))
+                pgp_cipher(code, pad(key, size).as_slice())
             }
         };
         boxed.ok_or(Error::UnsupportedCipher)
     }
 }
 
-/// OpenSSL's fixed-size key buffers are zero-filled before the copy.
-fn pad(key: &[u8], size: usize) -> Vec<u8> {
-    let mut out = vec![0u8; size];
+/// OpenSSL's fixed-size key buffers are zero-filled before the copy and
+/// cleared again on drop.
+fn pad(key: &[u8], size: usize) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(vec![0u8; size]);
     let n = key.len().min(size);
     out[..n].copy_from_slice(&key[..n]);
     out
@@ -206,7 +209,7 @@ impl Cfb {
                 let n = (2 - self.pos).min(data.len() - at);
                 self.mix_block(&mut out, &mut at, data, n, encrypt);
                 if self.pos == 2 {
-                    let tail = self.encbuf[2..self.block_size].to_vec();
+                    let tail = Zeroizing::new(self.encbuf[2..self.block_size].to_vec());
                     self.fr[..self.block_size - 2].copy_from_slice(&tail);
                     self.fr[self.block_size - 2..].copy_from_slice(&self.encbuf[..2]);
                     self.pos = 0;
@@ -223,6 +226,14 @@ impl Cfb {
         }
 
         out
+    }
+}
+
+impl Drop for Cfb {
+    fn drop(&mut self) {
+        self.fr.zeroize();
+        self.fre.zeroize();
+        self.encbuf.zeroize();
     }
 }
 

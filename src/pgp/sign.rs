@@ -21,6 +21,8 @@ use ::pgp::types::{
     Tag, Timestamp, VerifyingKey,
 };
 
+use zeroize::Zeroizing;
+
 use super::Error;
 use super::key::{
     ALG_ECDSA, ALG_EDDSA, ALG_RSA_ENCRYPT_SIGN, ALG_RSA_SIGN, Material, PublicKey, TAG_MARKER,
@@ -169,15 +171,15 @@ fn parse_signing_options(text: Option<&[u8]>) -> Result<ParsedOptions, SignError
     Ok(parsed)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct RawKeyPacket {
     tag: u8,
-    body: Vec<u8>,
+    body: Zeroizing<Vec<u8>>,
     public: PublicKey,
     can_sign: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct RawKeyBlock {
     primary: RawKeyPacket,
     subkeys: Vec<RawKeyPacket>,
@@ -190,7 +192,7 @@ fn map_key_parse_error(error: Error) -> SignError {
     }
 }
 
-fn parse_key_packet(tag: u8, body: Vec<u8>) -> Result<RawKeyPacket, SignError> {
+fn parse_key_packet(tag: u8, body: Zeroizing<Vec<u8>>) -> Result<RawKeyPacket, SignError> {
     let public = parse_public(&body).map_err(map_key_parse_error)?;
     if matches!(tag, TAG_PUBLIC_KEY | TAG_PUBLIC_SUBKEY) && public.public_len != body.len() {
         return Err(SignError::CorruptKey);
@@ -762,6 +764,16 @@ pub(crate) fn verify_detached(
             _ => Ok(false),
         },
     }
+}
+
+#[cfg(feature = "fuzzing")]
+pub(crate) fn fuzz_parse_detached_signature(signature: &[u8]) -> bool {
+    parse_detached_signature(signature).is_ok()
+}
+
+#[cfg(feature = "fuzzing")]
+pub(crate) fn fuzz_parse_key_block(key: &[u8]) -> bool {
+    parse_key_blocks(key).is_ok()
 }
 
 #[cfg(test)]

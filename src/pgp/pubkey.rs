@@ -12,6 +12,7 @@ use ::pgp::crypto::sym::SymmetricKeyAlgorithm;
 use ::pgp::packet::{PacketHeader, PublicKeyEncryptedSessionKey, PublicSubkey, SecretSubkey};
 use ::pgp::ser::Serialize;
 use ::pgp::types::{DecryptionKey, EskType, Password, Tag};
+use zeroize::Zeroizing;
 
 use super::cipher::Cipher;
 use super::elgamal;
@@ -44,7 +45,7 @@ pub(crate) fn encrypt(
     let (options, _) = super::parse_options(options_text)?;
     let subkey = key::encryption_subkey(key, false)?;
 
-    let session_key = random::strong_random(options.cipher.key_size());
+    let session_key = Zeroizing::new(random::strong_random(options.cipher.key_size()));
     let body = match &subkey.key.material {
         Material::Elgamal { p, g, y } => elgamal::encrypt_pkesk(
             &subkey.key.key_id,
@@ -145,7 +146,7 @@ fn decrypt_session_key(
     body: &[u8],
     subkey: &Subkey,
     password: Option<&[u8]>,
-) -> Result<(Cipher, Vec<u8>), Error> {
+) -> Result<(Cipher, Zeroizing<Vec<u8>>), Error> {
     let (key_id, algorithm) = pkesk_header(body)?;
     if key_id != [0u8; 8] && key_id != subkey.key.key_id {
         return Err(Error::WrongKey);
@@ -214,7 +215,7 @@ fn decrypt_session_key(
         return Err(Error::CorruptData);
     };
     let cipher = Cipher::from_code(u8::from(sym_alg)).map_err(|_| Error::UnsupportedCipher)?;
-    let key: Vec<u8> = key.as_ref().to_vec();
+    let key = Zeroizing::new(key.as_ref().to_vec());
     if key.len() > 32 {
         return Err(Error::PgpKeyTooBig);
     }

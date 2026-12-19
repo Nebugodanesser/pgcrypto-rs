@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Two-way GnuPG interoperability check for the SQL 2.1 signing API.
 #
-#   * GnuPG signs messages (Ed25519 primary, protected primary, signing subkey)
-#     and pgp_verify / pgp_verify_bytea return the exact payload.
+#   * GnuPG signs messages with Ed25519, RSA (2048/3072/4096, protected and
+#     unprotected), ECDSA P-256/P-384/P-521 and DSA; pgp_verify /
+#     pgp_verify_bytea return the exact payload. The SHA-1 and DSA cases cover
+#     verification-only support.
 #   * pgp_sign / pgp_sign_bytea produce binary signed messages that
-#     `gpg --decrypt` verifies and decrypts to the exact payload.
+#     `gpg --decrypt` verifies and decrypts to the exact payload, including
+#     the Ed25519 signing subkey and protected keys.
 #
 # Prerequisites:
 #   * a running PostgreSQL with the Rust pgcrypto extension installed
@@ -73,34 +76,53 @@ sql_hex() {
 gpg --batch --quiet --import \
     "$keys/cv25519.sec.gpg" \
     "$keys/ed25519-prot.sec.gpg" \
-    "$keys/ed25519-sub.sec.gpg"
+    "$keys/ed25519-sub.sec.gpg" \
+    "$keys/rsa2048.sec.gpg" \
+    "$keys/rsa2048-protected.sec.gpg" \
+    "$keys/rsa3072.sec.gpg" \
+    "$keys/rsa3072-protected.sec.gpg" \
+    "$keys/rsa4096.sec.gpg" \
+    "$keys/rsa4096-protected.sec.gpg" \
+    "$keys/ecdsa-p256.sec.gpg" \
+    "$keys/ecdsa-p256-protected.sec.gpg" \
+    "$keys/ecdsa-p384.sec.gpg" \
+    "$keys/ecdsa-p521.sec.gpg" \
+    "$keys/dsa2048-verify.sec.gpg"
 
 "${psql[@]}" -d postgres -c "DROP DATABASE IF EXISTS \"$db\"" >/dev/null
 "${psql[@]}" -d postgres -c "CREATE DATABASE \"$db\"" >/dev/null
 
-"${psql[@]}" -d "$db" \
-    -v primary_pub="$(hex "$keys/cv25519.pub.gpg")" \
-    -v primary_sec="$(hex "$keys/cv25519.sec.gpg")" \
-    -v protected_pub="$(hex "$keys/ed25519-prot.sec.pub.gpg")" \
-    -v protected_sec="$(hex "$keys/ed25519-prot.sec.gpg")" \
-    -v subkey_pub="$(hex "$keys/ed25519-sub.pub.gpg")" \
-    -v subkey_sec="$(hex "$keys/ed25519-sub.sec.gpg")" \
-    <<'SQL'
-CREATE EXTENSION pgcrypto;
-
-CREATE TABLE sign_interop_keys (
-    name text PRIMARY KEY,
-    pub  bytea NOT NULL,
-    sec  bytea NOT NULL
-);
-
-INSERT INTO sign_interop_keys VALUES
-    ('primary',   decode(:'primary_pub', 'hex'),   decode(:'primary_sec', 'hex')),
-    ('protected', decode(:'protected_pub', 'hex'), decode(:'protected_sec', 'hex')),
-    ('subkey',    decode(:'subkey_pub', 'hex'),    decode(:'subkey_sec', 'hex'));
-
--- Assertions used from the shell; failure aborts the script.
-
+setup=$tmp/setup.sql
+{
+    echo "CREATE EXTENSION pgcrypto;"
+    echo "CREATE TABLE sign_interop_keys ("
+    echo "    name text PRIMARY KEY,"
+    echo "    pub  bytea NOT NULL,"
+    echo "    sec  bytea NOT NULL"
+    echo ");"
+    while IFS='|' read -r name pubfile secfile; do
+        [[ -n $name ]] || continue
+        pub=$(hex "$keys/$pubfile")
+        sec=$(hex "$keys/$secfile")
+        echo "INSERT INTO sign_interop_keys VALUES ('$name',"
+        echo "    decode('$pub', 'hex'), decode('$sec', 'hex'));"
+    done <<'KEYS'
+ed25519-primary|cv25519.pub.gpg|cv25519.sec.gpg
+ed25519-protected|ed25519-prot.sec.pub.gpg|ed25519-prot.sec.gpg
+ed25519-subkey|ed25519-sub.pub.gpg|ed25519-sub.sec.gpg
+rsa2048|rsa2048.pub.gpg|rsa2048.sec.gpg
+rsa2048-protected|rsa2048-protected.pub.gpg|rsa2048-protected.sec.gpg
+rsa3072|rsa3072.pub.gpg|rsa3072.sec.gpg
+rsa3072-protected|rsa3072-protected.pub.gpg|rsa3072-protected.sec.gpg
+rsa4096|rsa4096.pub.gpg|rsa4096.sec.gpg
+rsa4096-protected|rsa4096-protected.pub.gpg|rsa4096-protected.sec.gpg
+ecdsa-p256|ecdsa-p256.sec.pub.gpg|ecdsa-p256.sec.gpg
+ecdsa-p256-protected|ecdsa-p256-protected.sec.pub.gpg|ecdsa-p256-protected.sec.gpg
+ecdsa-p384|ecdsa-p384.sec.pub.gpg|ecdsa-p384.sec.gpg
+ecdsa-p521|ecdsa-p521.sec.pub.gpg|ecdsa-p521.sec.gpg
+dsa2048|dsa2048-verify.pub.gpg|dsa2048-verify.sec.gpg
+KEYS
+    cat <<'SQL'
 CREATE FUNCTION assert_text_signature(
     message bytea, key_name text, expected_hex text, label text
 ) RETURNS void LANGUAGE plpgsql AS $$
@@ -112,40 +134,79 @@ BEGIN
     END IF;
 END $$;
 SQL
+} >"$setup"
+"${psql[@]}" -d "$db" -f "$setup" >/dev/null
 
 # -- GnuPG -> pgp_verify ----------------------------------------------------
 
-primary_fpr=05E72A622FAE00E42C47F38737DBADC7A5CB9205
-protected_fpr=B7B9EDE9E9BD0C2259AC32043D7E5EFE1CCBA7F7
-subkey_fpr=E1F587D5023DB72501126628C591D95199EB9B60
-
-gpg_sign() { # fpr passphrase input output
+gpg_sign() { # fpr passphrase digest input output
     gpg --batch --yes --pinentry-mode loopback --passphrase "$2" \
-        --compress-algo ZIP --digest-algo SHA256 \
-        --local-user "$1!" --output "$4" --sign "$3"
+        --compress-algo ZIP --digest-algo "$3" \
+        --local-user "$1!" --output "$5" --sign "$4"
 }
 
-printf '%s' 'GnuPG -> pgp_verify primary' >"$tmp/gpg-primary.txt"
-printf '%s' 'GnuPG -> pgp_verify protected: привет' >"$tmp/gpg-protected.txt"
-printf '%s' 'GnuPG -> pgp_verify subkey' >"$tmp/gpg-subkey.txt"
-
-gpg_sign "$primary_fpr" '' "$tmp/gpg-primary.txt" "$tmp/gpg-primary.bin"
-gpg_sign "$protected_fpr" secret "$tmp/gpg-protected.txt" "$tmp/gpg-protected.bin"
-gpg_sign "$subkey_fpr" '' "$tmp/gpg-subkey.txt" "$tmp/gpg-subkey.bin"
-
-for case in primary protected subkey; do
-    input=$tmp/gpg-$case.txt
-    signed=$tmp/gpg-$case.bin
+check_gpg_to_sql() { # name key_name fpr passphrase digest payload
+    local name=$1 key_name=$2 fpr=$3 pass=$4 digest=$5 payload=$6
+    local input=$tmp/gpg-$name.txt signed=$tmp/gpg-$name.bin
+    local expected signed_hex got
+    printf '%s' "$payload" >"$input"
+    gpg_sign "$fpr" "$pass" "$digest" "$input" "$signed"
     expected=$(hex "$input")
     signed_hex=$(hex "$signed")
 
     got=$(sql_hex "SELECT encode(pgp_verify_bytea(decode('$signed_hex', 'hex'),
-                (SELECT pub FROM sign_interop_keys WHERE name = '$case')), 'hex')")
-    [[ $got == "$expected" ]] || fail "pgp_verify_bytea mismatch for GnuPG $case signature"
+                (SELECT pub FROM sign_interop_keys WHERE name = '$key_name')), 'hex')")
+    [[ $got == "$expected" ]] || fail "pgp_verify_bytea mismatch for GnuPG $name signature"
 
     "${psql[@]}" -d "$db" -At -c \
-        "SELECT assert_text_signature(decode('$signed_hex', 'hex'), '$case', '$expected', '$case')" >/dev/null
-done
+        "SELECT assert_text_signature(decode('$signed_hex', 'hex'), '$key_name', '$expected', '$name')" >/dev/null
+}
+
+check_gpg_to_sql ed25519-primary ed25519-primary \
+    05E72A622FAE00E42C47F38737DBADC7A5CB9205 '' SHA256 \
+    'GnuPG -> pgp_verify ed25519 primary'
+check_gpg_to_sql ed25519-protected ed25519-protected \
+    B7B9EDE9E9BD0C2259AC32043D7E5EFE1CCBA7F7 secret SHA256 \
+    'GnuPG -> pgp_verify protected: привет'
+check_gpg_to_sql ed25519-subkey ed25519-subkey \
+    E1F587D5023DB72501126628C591D95199EB9B60 '' SHA256 \
+    'GnuPG -> pgp_verify subkey'
+check_gpg_to_sql rsa2048 rsa2048 \
+    24D2D21FBCA29D6043DAB8E59D7B090BFF9D67F9 '' SHA256 \
+    'GnuPG -> pgp_verify rsa2048'
+check_gpg_to_sql rsa2048-sha1 rsa2048 \
+    24D2D21FBCA29D6043DAB8E59D7B090BFF9D67F9 '' SHA1 \
+    'GnuPG -> pgp_verify rsa2048 sha1 verify-only'
+check_gpg_to_sql rsa2048-protected rsa2048-protected \
+    176CF5C6D79CA2B03CCEE074473DE7A1F37D3877 secret SHA256 \
+    'GnuPG -> pgp_verify rsa2048 protected'
+check_gpg_to_sql rsa3072 rsa3072 \
+    651AC7854CF13D5DF0290E2F8CD0C824009A7979 '' SHA256 \
+    'GnuPG -> pgp_verify rsa3072'
+check_gpg_to_sql rsa3072-protected rsa3072-protected \
+    E81D6AC4F0A43A188C095C2281986E94A1310CA9 secret SHA256 \
+    'GnuPG -> pgp_verify rsa3072 protected'
+check_gpg_to_sql rsa4096 rsa4096 \
+    B0ADBEFAF0D6A44A891615B78759E2DC89396E79 '' SHA512 \
+    'GnuPG -> pgp_verify rsa4096'
+check_gpg_to_sql rsa4096-protected rsa4096-protected \
+    73E5075EAFA5BB188B21E4409FC2AD56763F7778 secret SHA512 \
+    'GnuPG -> pgp_verify rsa4096 protected'
+check_gpg_to_sql ecdsa-p256 ecdsa-p256 \
+    EA2B8A528582F0084DD2EBDA6014CA2AC8EC3CD3 '' SHA256 \
+    'GnuPG -> pgp_verify ecdsa p256'
+check_gpg_to_sql ecdsa-p256-protected ecdsa-p256-protected \
+    1944B470E51E6492884C07E8BACDDC8A53B81618 secret SHA256 \
+    'GnuPG -> pgp_verify ecdsa p256 protected'
+check_gpg_to_sql ecdsa-p384 ecdsa-p384 \
+    CA508AB3CC0C5F4377EEA18090E24865EC1770DD '' SHA384 \
+    'GnuPG -> pgp_verify ecdsa p384'
+check_gpg_to_sql ecdsa-p521 ecdsa-p521 \
+    6732FC11BECBC09F4608BA0F28518ECD4CDBABA8 '' SHA512 \
+    'GnuPG -> pgp_verify ecdsa p521'
+check_gpg_to_sql dsa2048 dsa2048 \
+    170D2063D839F77F63CF472FBFA604F5E1F8985B '' SHA256 \
+    'GnuPG -> pgp_verify dsa verify-only'
 
 echo "OK: GnuPG signatures verified by pgp_verify / pgp_verify_bytea"
 
@@ -153,7 +214,7 @@ echo "OK: GnuPG signatures verified by pgp_verify / pgp_verify_bytea"
 
 check_gpg_decrypt() { # label signed expected expected_fpr
     local label=$1 signed=$2 expected=$3 fpr=$4
-    local status=$tmp/status.txt out=$tmp/decrypted.bin
+    local status=$tmp/status-$label.txt out=$tmp/decrypted-$label.bin
     gpg --batch --yes --trust-model always --status-fd 3 \
         --decrypt --output "$out" "$signed" 3>"$status" 2>/dev/null \
         || fail "gpg failed to verify our signature: $label"
@@ -164,29 +225,64 @@ check_gpg_decrypt() { # label signed expected expected_fpr
         || fail "gpg did not report VALIDSIG $fpr: $label"
 }
 
-# Primary (unprotected) text signing.
-printf '%s' 'pgp_sign -> GnuPG primary' >"$tmp/ours-primary.txt"
-signed_hex=$(sql_hex "SELECT encode(pgp_sign(
-    convert_from(decode('$(hex "$tmp/ours-primary.txt")', 'hex'), 'UTF8'),
-    (SELECT sec FROM sign_interop_keys WHERE name = 'primary')), 'hex')")
-hex_to_file "$signed_hex" "$tmp/ours-primary.bin"
-check_gpg_decrypt primary-unsigned "$tmp/ours-primary.bin" "$tmp/ours-primary.txt" "$primary_fpr"
+run_sql_sign() { # label mode key_name passphrase options payload_file fpr
+    local label=$1 mode=$2 key_name=$3 pass=$4 options=$5 payload=$6 fpr=$7
+    local payload_hex signed_hex signed=$tmp/ours-$label.bin
+    payload_hex=$(hex "$payload")
+    if [[ $mode == text ]]; then
+        signed_hex=$(sql_hex "SELECT encode(pgp_sign(
+            convert_from(decode('$payload_hex', 'hex'), 'UTF8'),
+            (SELECT sec FROM sign_interop_keys WHERE name = '$key_name'),
+            '$pass', '$options'), 'hex')")
+    else
+        signed_hex=$(sql_hex "SELECT encode(pgp_sign_bytea(
+            decode('$payload_hex', 'hex'),
+            (SELECT sec FROM sign_interop_keys WHERE name = '$key_name'),
+            '$pass', '$options'), 'hex')")
+    fi
+    hex_to_file "$signed_hex" "$signed"
+    check_gpg_decrypt "$label" "$signed" "$payload" "$fpr"
+}
 
-# Protected text signing with UTF-8 payload.
-printf '%s' 'pgp_sign -> GnuPG protected: привет' >"$tmp/ours-protected.txt"
-signed_hex=$(sql_hex "SELECT encode(pgp_sign(
-    convert_from(decode('$(hex "$tmp/ours-protected.txt")', 'hex'), 'UTF8'),
-    (SELECT sec FROM sign_interop_keys WHERE name = 'protected'), 'secret'), 'hex')")
-hex_to_file "$signed_hex" "$tmp/ours-protected.bin"
-check_gpg_decrypt protected "$tmp/ours-protected.bin" "$tmp/ours-protected.txt" "$protected_fpr"
+printf '%s' 'pgp_sign -> GnuPG Ed25519 primary' >"$tmp/payload-ed-primary.txt"
+printf '%s' 'pgp_sign -> GnuPG protected: привет' >"$tmp/payload-ed-protected.txt"
+printf '\x00\x01\x02\x0a\x0d\xff\x7f\x80' >"$tmp/payload-ed-subkey.bin"
+printf '%s' 'pgp_sign -> GnuPG RSA2048' >"$tmp/payload-rsa2048.txt"
+printf '%s' 'pgp_sign -> GnuPG RSA2048 protected' >"$tmp/payload-rsa2048-protected.txt"
+printf '%s' 'pgp_sign -> GnuPG RSA3072' >"$tmp/payload-rsa3072.txt"
+printf '%s' 'pgp_sign -> GnuPG RSA3072 protected' >"$tmp/payload-rsa3072-protected.txt"
+printf '%s' 'pgp_sign -> GnuPG RSA4096' >"$tmp/payload-rsa4096.txt"
+printf '%s' 'pgp_sign -> GnuPG RSA4096 protected' >"$tmp/payload-rsa4096-protected.txt"
+printf '%s' 'pgp_sign -> GnuPG ECDSA P-256' >"$tmp/payload-ecdsa-p256.txt"
+printf '%s' 'pgp_sign -> GnuPG ECDSA P-256 protected' >"$tmp/payload-ecdsa-p256-protected.txt"
+printf '%s' 'pgp_sign -> GnuPG ECDSA P-384' >"$tmp/payload-ecdsa-p384.txt"
+printf '%s' 'pgp_sign -> GnuPG ECDSA P-521' >"$tmp/payload-ecdsa-p521.txt"
 
-# Binary bytea signing; the signature must come from the signing subkey and
-# must preserve the bytes without CRLF canonicalisation.
-printf '\x00\x01\x02\x0a\x0d\xff\x7f\x80' >"$tmp/ours-subkey.bin.txt"
-signed_hex=$(sql_hex "SELECT encode(pgp_sign_bytea(
-    decode('$(hex "$tmp/ours-subkey.bin.txt")', 'hex'),
-    (SELECT sec FROM sign_interop_keys WHERE name = 'subkey')), 'hex')")
-hex_to_file "$signed_hex" "$tmp/ours-subkey.bin"
-check_gpg_decrypt subkey "$tmp/ours-subkey.bin" "$tmp/ours-subkey.bin.txt" "$subkey_fpr"
+run_sql_sign ed25519-primary text ed25519-primary '' '' \
+    "$tmp/payload-ed-primary.txt" 05E72A622FAE00E42C47F38737DBADC7A5CB9205
+run_sql_sign ed25519-protected text ed25519-protected secret '' \
+    "$tmp/payload-ed-protected.txt" B7B9EDE9E9BD0C2259AC32043D7E5EFE1CCBA7F7
+run_sql_sign ed25519-subkey bytea ed25519-subkey '' '' \
+    "$tmp/payload-ed-subkey.bin" E1F587D5023DB72501126628C591D95199EB9B60
+run_sql_sign rsa2048 text rsa2048 '' '' \
+    "$tmp/payload-rsa2048.txt" 24D2D21FBCA29D6043DAB8E59D7B090BFF9D67F9
+run_sql_sign rsa2048-protected text rsa2048-protected secret '' \
+    "$tmp/payload-rsa2048-protected.txt" 176CF5C6D79CA2B03CCEE074473DE7A1F37D3877
+run_sql_sign rsa3072 text rsa3072 '' 'digest-algo=sha384' \
+    "$tmp/payload-rsa3072.txt" 651AC7854CF13D5DF0290E2F8CD0C824009A7979
+run_sql_sign rsa3072-protected text rsa3072-protected secret '' \
+    "$tmp/payload-rsa3072-protected.txt" E81D6AC4F0A43A188C095C2281986E94A1310CA9
+run_sql_sign rsa4096 text rsa4096 '' 'digest-algo=sha512' \
+    "$tmp/payload-rsa4096.txt" B0ADBEFAF0D6A44A891615B78759E2DC89396E79
+run_sql_sign rsa4096-protected text rsa4096-protected secret 'digest-algo=sha512' \
+    "$tmp/payload-rsa4096-protected.txt" 73E5075EAFA5BB188B21E4409FC2AD56763F7778
+run_sql_sign ecdsa-p256 text ecdsa-p256 '' '' \
+    "$tmp/payload-ecdsa-p256.txt" EA2B8A528582F0084DD2EBDA6014CA2AC8EC3CD3
+run_sql_sign ecdsa-p256-protected text ecdsa-p256-protected secret '' \
+    "$tmp/payload-ecdsa-p256-protected.txt" 1944B470E51E6492884C07E8BACDDC8A53B81618
+run_sql_sign ecdsa-p384 text ecdsa-p384 '' 'digest-algo=sha384' \
+    "$tmp/payload-ecdsa-p384.txt" CA508AB3CC0C5F4377EEA18090E24865EC1770DD
+run_sql_sign ecdsa-p521 text ecdsa-p521 '' 'digest-algo=sha512' \
+    "$tmp/payload-ecdsa-p521.txt" 6732FC11BECBC09F4608BA0F28518ECD4CDBABA8
 
 echo "OK: pgp_sign / pgp_sign_bytea signatures verified by gpg --decrypt (database: $db)"

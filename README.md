@@ -12,8 +12,9 @@ including modern hash names and elliptic curves.
 
 > **New SQL 2.1 API in development — not compatible with contrib.**
 > The 1.1 development line adds OpenPGP signing and verification
-> (`pgp_sign*` / `pgp_verify*`) as extension SQL version **2.1**; the Ed25519
-> signed-message slice is implemented on `main`, with RSA/ECDSA coverage next.
+> (`pgp_sign*` / `pgp_verify*`) as extension SQL version **2.1**; Ed25519,
+> RSA (2048/3072/4096) and ECDSA (NIST P-256/P-384/P-521) signed messages are
+> implemented on `main`, with detached signatures next.
 > These functions do not exist in contrib `pgcrypto`. A database that uses
 > them cannot be downgraded or restored against contrib. The existing `2.0`
 > surface stays unchanged and contrib-compatible; see
@@ -121,9 +122,9 @@ the PKESK to end after the second MPI. The secret key's checksum/SHA-1
 protection is verified locally with the same failures as contrib. Contrib's
 `pgcrypto` exposes no signature functions, so signing and verification are not
 part of the contrib compatibility surface. They are added as an extension-only
-SQL 2.1 API in the 1.1 development line; the Ed25519 signed-message slice is
-implemented on `main`, and RSA/ECDSA coverage is next. See
-[docs/signing.md](docs/signing.md).
+SQL 2.1 API in the 1.1 development line; Ed25519, RSA (2048/3072/4096) and
+ECDSA (NIST P-256/P-384/P-521) signed messages are implemented on `main`,
+with detached signatures next. See [docs/signing.md](docs/signing.md).
 
 Milestone M7 is complete — install and upgrade scripts:
 
@@ -587,11 +588,15 @@ malformed key/packet/option cases, checks the 10-function catalogue and
 `pgp_key_id()` on both implementations' output, and round-trips the ECDH curves
 against themselves.
 
-The signing API adds pg_test coverage for Ed25519 text/bytea round-trips,
-protected/unprotected keys, signing-subkey selection, wrong/missing passwords,
-tampered payloads/signatures, wrong/missing keys, option/SQLSTATE errors and
+The signing API adds pg_test coverage for Ed25519, RSA 2048/3072/4096 and
+ECDSA P-256/P-384/P-521 text/bytea round-trips, protected and unprotected
+keys, per-curve digest minimums, signing-subkey selection and primary-key
+preference, multi-key keyrings, missing/ambiguous/encryption-only signing-key
+errors, wrong/missing passwords, tampered payloads/signatures, wrong/missing
+keys, DSA and SHA-1 verification-only cases, option/SQLSTATE errors and
 committed GnuPG-signed fixtures. `scripts/interop-pgp-sign.sh` checks both
-directions live against GnuPG (and runs in CI on PostgreSQL 15–19).
+directions live against GnuPG for Ed25519, RSA and ECDSA (and runs in CI on
+PostgreSQL 15–19).
 
 The full matrix covers all raw cipher and mode combinations, all OpenPGP
 symmetric ciphers, RSA and ElGamal in both directions against contrib, and every

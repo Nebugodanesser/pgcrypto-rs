@@ -142,15 +142,16 @@ The signing implementation covers:
 - ECDSA over NIST P-256, P-384 and P-521 (key algorithm 19).
 - EdDSA / Ed25519 V4 keys (key algorithm 22, Ed25519 OID).
 
-Ed25519 is the currently completed and GnuPG-interoperability-tested vertical
-slice, including protected keys, the no-signing-key case and signing subkey
-selection. RSA and the NIST ECDSA curves use the same framing and key-selection
-code and are expanded with their full key-size/curve test matrix in the next
-stage.
+All three algorithms are implemented and covered by unit/`pg_test` and
+two-way GnuPG interoperability tests, including protected keys, signing
+subkeys, primary-key preference, multi-key keyrings, per-curve digest
+minimums and the missing/ambiguous signing-key errors.
 
-DSA (algorithm 17) is decided separately after the three MVP algorithms; if
-added, it is verify-first because generating new DSA keys is obsolete in
-modern OpenPGP.
+DSA (algorithm 17) is accepted on **verification only**: legacy DSA data
+signatures verify when the supplied key block contains the matching key,
+while `pgp_sign*` rejects DSA keys, secret or public, with
+`Unsupported signing algorithm`. DSA key generation/signing is obsolete in
+modern OpenPGP and is not implemented.
 
 Out of scope for 2.1: RFC 9580 v6 keys (X25519/X448/Ed25519/Ed448 v6),
 Brainpool curves, post-quantum algorithms, and any encryption changes. SHA-1
@@ -239,20 +240,33 @@ The following committed fixtures are GnuPG-signed Ed25519 messages in
 
 | Fixture | Signing key | Verified by | Payload |
 | --- | --- | --- | --- |
-| `gpg-ed25519-primary.bin` | `cv25519.sec.gpg` primary Ed25519 (unprotected) | `cv25519.pub.gpg` | `GnuPG Ed25519 primary\n` |
-| `gpg-ed25519-protected.bin` | `ed25519-prot.sec.gpg` protected primary | `ed25519-prot.sec.pub.gpg` | `GnuPG Ed25519 protected: привет\n` |
-| `gpg-ed25519-subkey.bin` | `ed25519-sub.sec.gpg` signing subkey | `ed25519-sub.pub.gpg` | `GnuPG Ed25519 subkey\n` |
+| `gpg-ed25519-primary.bin` | `cv25519.sec.gpg` primary Ed25519 (unprotected, SHA-256) | `cv25519.pub.gpg` | `GnuPG Ed25519 primary\n` |
+| `gpg-ed25519-protected.bin` | `ed25519-prot.sec.gpg` protected primary (SHA-256) | `ed25519-prot.sec.pub.gpg` | `GnuPG Ed25519 protected: привет\n` |
+| `gpg-ed25519-subkey.bin` | `ed25519-sub.sec.gpg` signing subkey (SHA-256) | `ed25519-sub.pub.gpg` | `GnuPG Ed25519 subkey\n` |
+| `gpg-rsa2048.bin` | `rsa2048.sec.gpg` primary RSA 2048 (SHA-256) | `rsa2048.pub.gpg` | `GnuPG RSA2048\n` |
+| `gpg-rsa2048-sha1.bin` | `rsa2048.sec.gpg` primary RSA 2048 (SHA-1, verify-only) | `rsa2048.pub.gpg` | `GnuPG RSA2048 SHA1\n` |
+| `gpg-rsa2048-protected.bin` | `rsa2048-protected.sec.gpg` protected primary (SHA-256) | `rsa2048-protected.pub.gpg` | `GnuPG RSA2048 protected\n` |
+| `gpg-rsa3072.bin` | `rsa3072.sec.gpg` primary RSA 3072 (SHA-256) | `rsa3072.pub.gpg` | `GnuPG RSA3072\n` |
+| `gpg-rsa4096.bin` | `rsa4096.sec.gpg` primary RSA 4096 (SHA-512) | `rsa4096.pub.gpg` | `GnuPG RSA4096\n` |
+| `gpg-ecdsa-p256.bin` | `ecdsa-p256.sec.gpg` P-256 (SHA-256) | `ecdsa-p256.sec.pub.gpg` | `GnuPG ECDSA P-256\n` |
+| `gpg-ecdsa-p384.bin` | `ecdsa-p384.sec.gpg` P-384 (SHA-384) | `ecdsa-p384.sec.pub.gpg` | `GnuPG ECDSA P-384\n` |
+| `gpg-ecdsa-p521.bin` | `ecdsa-p521.sec.gpg` P-521 (SHA-512) | `ecdsa-p521.sec.pub.gpg` | `GnuPG ECDSA P-521\n` |
+| `gpg-dsa2048.bin` | `dsa2048-verify.sec.gpg` DSA 2048 (SHA-256, verify-only) | `dsa2048-verify.pub.gpg` | `GnuPG DSA verify\n` |
 
 Both directions are exercised:
 
 - Unit tests and `pg_test` verify the committed GnuPG fixtures with our
-  verification path (including verification against a secret key block).
+  verification path (including protected-key blocks, secret key blocks, the
+  SHA-1 RSA fixture and DSA verification-only).
 - `scripts/interop-pgp-sign.sh` imports the test keys into a temporary
   `GNUPGHOME`, has GnuPG sign fresh messages which must verify via
-  `pgp_verify` / `pgp_verify_bytea`, and has `pgp_sign` / `pgp_sign_bytea`
-  sign messages which `gpg --decrypt` must verify and return byte-for-byte
-  (unprotected primary, protected UTF-8 text, binary payload via the signing
-  subkey). The script runs in CI on PostgreSQL 15–19.
+  `pgp_verify` / `pgp_verify_bytea` (Ed25519, RSA 2048/3072/4096 protected and
+  unprotected, ECDSA P-256/P-384/P-521 including a protected P-256 key, SHA-1
+  verify-only and DSA verify-only), and has `pgp_sign` / `pgp_sign_bytea`
+  sign messages which `gpg --decrypt` must verify and return byte-for-byte for
+  Ed25519, RSA and ECDSA (protected/unprotected keys, UTF-8 text, binary
+  payloads, signing subkey and configured digests). The script runs in CI on
+  PostgreSQL 15–19.
 
 The keys and the commands used to regenerate the key corpus are documented in
 `tests/keys/README.md`.
@@ -306,8 +320,8 @@ remain ours, consistent with the existing PGP implementation.
 3. Ed25519 signed-message vertical slice (`pgp_sign*`, `pgp_verify*`) with
    protected/unprotected keys and GnuPG interop. **(complete)**
 4. RSA, then ECDSA P-256/P-384/P-521; expanded subkey/keyring/error tests.
-   **(next)**
-5. Detached signatures and `text-mode` / final options work.
+   **(complete)**
+5. Detached signatures and `text-mode` / final options work. **(next)**
 6. Test corpus, fuzzing, zeroize, `cargo-deny`, docs and the 1.1.0 release.
 
 Each slice updates this document if it changes a decision, and updates the

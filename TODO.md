@@ -246,8 +246,9 @@ where contrib supports the same feature.
 - [x] Two-way differential against contrib (`scripts/differential-pgp-pubkey.sh`)
 - [x] pg_test coverage: RSA/ElGamal/ECDH round-trips, protected keys, error paths
 - [x] ECDSA / EdDSA key parsing is done
-- [~] ECDSA / EdDSA signing is being added as extension-only SQL 2.1 API in
-      1.1.0 (contrib has no signature functions); see the signing section below
+- [x] ECDSA / EdDSA / RSA signing and verification are added as the
+      extension-only SQL 2.1 API in 1.1.0; DSA is verification-only (contrib
+      has no signature functions); see the signing section below
 - [!] Brainpool P256r1/P384r1/P512r1: rPGP reports them as unsupported, so
       they stay rejected until upstream support lands
 - [ ] RFC 9580 v6 keys (X25519, X448, Ed25519, Ed448): rPGP supports the
@@ -406,18 +407,25 @@ Legend as above: `[x]` done, `[~]` in progress, `[ ]` pending, `[!]` blocked.
       verified by `pgp_verify*`; `scripts/interop-pgp-sign.sh` verifies both
       directions live and runs in CI on PG 15–19
 
-### Stage 3 — RSA and ECDSA
+### Stage 3 — RSA and ECDSA (complete)
 
-- [ ] RSA PKCS#1 v1.5 signing/verification with SHA-256/384/512
-- [ ] RSA 2048/3072/4096 keys, unprotected and protected (`rsa2048.sec.gpg`)
-- [ ] ECDSA NIST P-256/P-384/P-521 signing/verification
+- [x] RSA PKCS#1 v1.5 signing/verification with SHA-256/384/512
+- [x] RSA 2048/3072/4096 keys, unprotected and protected
+      (`rsa2048*.sec.gpg`, `rsa3072*.sec.gpg`, `rsa4096*.sec.gpg`)
+- [x] ECDSA NIST P-256/P-384/P-521 signing/verification, including protected
+      key handling and per-curve digest minimums
 - [x] ECDSA NIST and Ed25519 signing test keys are committed and the
       regeneration commands are documented in `tests/keys/README.md`
-- [ ] Signing subkeys, multi-key keyrings, encryption-only and signing-only
-      keys; clear errors for ambiguous/missing signing keys
-- [ ] Decide DSA support separately (verify-only vs deferred)
+- [x] Signing subkeys, multi-key keyrings, encryption-only and signing-only
+      keys; clear errors for ambiguous/missing signing keys (cert-only primary,
+      multiple signing subkeys, signing primary preferred over subkey)
+- [x] Extend unit/pg_test and `scripts/interop-pgp-sign.sh` to RSA and ECDSA
+      in both directions with GnuPG
+- [x] Decide DSA support separately: accepted on verification only (legacy
+      DSA signatures verify); signing rejects DSA keys with
+      `Unsupported signing algorithm`
 
-### Stage 4 — detached signatures and options
+### Stage 4 — detached signatures and options (next)
 
 - [ ] `pgp_sign_detached_bytea` / `pgp_sign_detached`
 - [ ] `pgp_verify_detached_bytea` / `pgp_verify_detached` returning `boolean`
@@ -428,8 +436,9 @@ Legend as above: `[x]` done, `[~]` in progress, `[ ]` pending, `[!]` blocked.
 
 ### Stage 5 — tests, security and robustness
 
-- [~] `scripts/interop-pgp-sign.sh`: Ed25519 two-way GnuPG interop is in place
-      and in CI on PG 15–19; extend the cases as RSA/ECDSA land
+- [x] `scripts/interop-pgp-sign.sh`: Ed25519, RSA 2048/3072/4096 and ECDSA
+      P-256/P-384/P-521 two-way GnuPG interop, plus SHA-1 and DSA verify-only;
+      runs in CI on PG 15–19
 - [ ] All existing pg_test and contrib differentials still pass unchanged
 - [ ] Fuzz target for `pgp_verify` / signature and signed-message parsers
 - [ ] `zeroize` for private keys, passwords, S2K-derived keys and intermediate

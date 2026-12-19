@@ -587,11 +587,52 @@ mod tests {
     const ED25519_SUB_SEC: &[u8] = include_bytes!("../../tests/keys/ed25519-sub.sec.gpg");
     const ED25519_SUB_PUB: &[u8] = include_bytes!("../../tests/keys/ed25519-sub.pub.gpg");
     const ED25519_CERTONLY_SEC: &[u8] = include_bytes!("../../tests/keys/ed25519-certonly.sec.gpg");
+    const RSA_SEC: &[u8] = include_bytes!("../../tests/keys/rsa2048.sec.gpg");
+    const RSA_PUB: &[u8] = include_bytes!("../../tests/keys/rsa2048.pub.gpg");
+    const RSA_PROT_SEC: &[u8] = include_bytes!("../../tests/keys/rsa2048-protected.sec.gpg");
+    const RSA_PROT_PUB: &[u8] = include_bytes!("../../tests/keys/rsa2048-protected.pub.gpg");
+    const RSA3072_SEC: &[u8] = include_bytes!("../../tests/keys/rsa3072.sec.gpg");
+    const RSA3072_PUB: &[u8] = include_bytes!("../../tests/keys/rsa3072.pub.gpg");
+    const RSA3072_PROT_SEC: &[u8] = include_bytes!("../../tests/keys/rsa3072-protected.sec.gpg");
+    const RSA3072_PROT_PUB: &[u8] = include_bytes!("../../tests/keys/rsa3072-protected.pub.gpg");
+    const RSA4096_SEC: &[u8] = include_bytes!("../../tests/keys/rsa4096.sec.gpg");
+    const RSA4096_PUB: &[u8] = include_bytes!("../../tests/keys/rsa4096.pub.gpg");
+    const RSA4096_PROT_SEC: &[u8] = include_bytes!("../../tests/keys/rsa4096-protected.sec.gpg");
+    const RSA4096_PROT_PUB: &[u8] = include_bytes!("../../tests/keys/rsa4096-protected.pub.gpg");
+    const RSA_SIGN_ONLY_PUB: &[u8] = include_bytes!("../../tests/keys/signonly.pub.gpg");
+    const DSA_PUB: &[u8] = include_bytes!("../../tests/keys/dsa2048.pub.gpg");
+    const DSA_VERIFY_SEC: &[u8] = include_bytes!("../../tests/keys/dsa2048-verify.sec.gpg");
+    const DSA_VERIFY_PUB: &[u8] = include_bytes!("../../tests/keys/dsa2048-verify.pub.gpg");
+    const ECDSA_P256_SEC: &[u8] = include_bytes!("../../tests/keys/ecdsa-p256.sec.gpg");
+    const ECDSA_P256_PUB: &[u8] = include_bytes!("../../tests/keys/ecdsa-p256.sec.pub.gpg");
+    const ECDSA_P256_PROT_SEC: &[u8] =
+        include_bytes!("../../tests/keys/ecdsa-p256-protected.sec.gpg");
+    const ECDSA_P256_PROT_PUB: &[u8] =
+        include_bytes!("../../tests/keys/ecdsa-p256-protected.sec.pub.gpg");
     const ECDSA_P384_SEC: &[u8] = include_bytes!("../../tests/keys/ecdsa-p384.sec.gpg");
+    const ECDSA_P384_PUB: &[u8] = include_bytes!("../../tests/keys/ecdsa-p384.sec.pub.gpg");
+    const ECDSA_P521_SEC: &[u8] = include_bytes!("../../tests/keys/ecdsa-p521.sec.gpg");
+    const ECDSA_P521_PUB: &[u8] = include_bytes!("../../tests/keys/ecdsa-p521.sec.pub.gpg");
+    const ENCRYPT_ONLY_SEC: &[u8] = include_bytes!("../../tests/keys/encrypt-only.sec.gpg");
+    const ED25519_MULTISUB_SEC: &[u8] = include_bytes!("../../tests/keys/ed25519-multisub.sec.gpg");
+    const ED25519_PRIMARY_SUB_SEC: &[u8] =
+        include_bytes!("../../tests/keys/ed25519-primary-sub.sec.gpg");
+    const ED25519_PRIMARY_SUB_PUB: &[u8] =
+        include_bytes!("../../tests/keys/ed25519-primary-sub.pub.gpg");
     const GPG_ED25519_PRIMARY: &[u8] = include_bytes!("../../tests/signed/gpg-ed25519-primary.bin");
     const GPG_ED25519_PROTECTED: &[u8] =
         include_bytes!("../../tests/signed/gpg-ed25519-protected.bin");
     const GPG_ED25519_SUBKEY: &[u8] = include_bytes!("../../tests/signed/gpg-ed25519-subkey.bin");
+    const GPG_RSA2048: &[u8] = include_bytes!("../../tests/signed/gpg-rsa2048.bin");
+    const GPG_RSA2048_SHA1: &[u8] = include_bytes!("../../tests/signed/gpg-rsa2048-sha1.bin");
+    const GPG_RSA2048_PROTECTED: &[u8] =
+        include_bytes!("../../tests/signed/gpg-rsa2048-protected.bin");
+    const GPG_RSA3072: &[u8] = include_bytes!("../../tests/signed/gpg-rsa3072.bin");
+    const GPG_RSA4096: &[u8] = include_bytes!("../../tests/signed/gpg-rsa4096.bin");
+    const GPG_ECDSA_P256: &[u8] = include_bytes!("../../tests/signed/gpg-ecdsa-p256.bin");
+    const GPG_ECDSA_P384: &[u8] = include_bytes!("../../tests/signed/gpg-ecdsa-p384.bin");
+    const GPG_ECDSA_P521: &[u8] = include_bytes!("../../tests/signed/gpg-ecdsa-p521.bin");
+    const GPG_DSA2048: &[u8] = include_bytes!("../../tests/signed/gpg-dsa2048.bin");
 
     #[test]
     fn options_only_accept_digest_algo() {
@@ -638,6 +679,306 @@ mod tests {
                 digest: Some(HashAlgorithm::Sha512)
             })
         );
+    }
+
+    fn signed_digest(message: &[u8]) -> HashAlgorithm {
+        let packets = parse_packets(message).expect("signed message packets");
+        let signature = packets
+            .iter()
+            .find(|packet| packet.tag == TAG_SIGNATURE)
+            .expect("signature packet");
+        parse_signature(&signature.body)
+            .expect("signature")
+            .config()
+            .expect("signature config")
+            .hash_alg
+    }
+
+    fn assert_digest(algorithm: &str) -> HashAlgorithm {
+        match algorithm {
+            "sha256" => HashAlgorithm::Sha256,
+            "sha384" => HashAlgorithm::Sha384,
+            "sha512" => HashAlgorithm::Sha512,
+            other => panic!("unexpected digest {other}"),
+        }
+    }
+
+    #[test]
+    fn rsa_round_trip_all_digests_and_protected_key() {
+        for digest in ["sha256", "sha384", "sha512"] {
+            let options = format!("digest-algo={digest}");
+            let signed = sign_message(b"rsa data", RSA_SEC, None, Some(options.as_bytes()))
+                .expect("rsa sign");
+            assert_eq!(signed_digest(&signed), assert_digest(digest));
+            assert_eq!(
+                verify_message(&signed, RSA_PUB).expect("rsa verify"),
+                b"rsa data"
+            );
+        }
+
+        let signed = sign_message(b"rsa default", RSA_SEC, None, None).expect("rsa default");
+        assert_eq!(signed_digest(&signed), HashAlgorithm::Sha256);
+
+        let signed = sign_message(b"rsa protected", RSA_PROT_SEC, Some(b"secret"), None)
+            .expect("protected rsa sign");
+        assert_eq!(
+            verify_message(&signed, RSA_PROT_PUB).expect("protected rsa verify"),
+            b"rsa protected"
+        );
+        assert_eq!(
+            sign_message(b"data", RSA_PROT_SEC, None, None),
+            Err(SignError::NeedSecretPassword)
+        );
+        assert_eq!(
+            sign_message(b"data", RSA_PROT_SEC, Some(b"wrong"), None),
+            Err(SignError::WrongPassword)
+        );
+
+        let mut tampered = sign_message(b"rsa tamper", RSA_SEC, None, None).expect("sign");
+        let pos = tampered
+            .windows(b"rsa tamper".len())
+            .position(|window| window == b"rsa tamper")
+            .expect("payload in message");
+        tampered[pos] ^= 1;
+        assert_eq!(
+            verify_message(&tampered, RSA_PUB),
+            Err(SignError::SignatureMismatch)
+        );
+    }
+
+    #[test]
+    fn ecdsa_round_trip_and_digest_minimums() {
+        for (secret, public, default) in [
+            (ECDSA_P256_SEC, ECDSA_P256_PUB, HashAlgorithm::Sha256),
+            (ECDSA_P384_SEC, ECDSA_P384_PUB, HashAlgorithm::Sha384),
+            (ECDSA_P521_SEC, ECDSA_P521_PUB, HashAlgorithm::Sha512),
+        ] {
+            let signed = sign_message(b"ecdsa default", secret, None, None).expect("ecdsa sign");
+            assert_eq!(signed_digest(&signed), default);
+            assert_eq!(
+                verify_message(&signed, public).expect("ecdsa verify"),
+                b"ecdsa default"
+            );
+        }
+
+        for digest in ["sha256", "sha384", "sha512"] {
+            let options = format!("digest-algo={digest}");
+            let signed = sign_message(b"p256", ECDSA_P256_SEC, None, Some(options.as_bytes()))
+                .expect("p256 sign");
+            assert_eq!(signed_digest(&signed), assert_digest(digest));
+            assert_eq!(
+                verify_message(&signed, ECDSA_P256_PUB).expect("p256 verify"),
+                b"p256"
+            );
+        }
+        for digest in ["sha384", "sha512"] {
+            let options = format!("digest-algo={digest}");
+            let signed = sign_message(b"p384", ECDSA_P384_SEC, None, Some(options.as_bytes()))
+                .expect("p384 sign");
+            assert_eq!(signed_digest(&signed), assert_digest(digest));
+            assert_eq!(
+                verify_message(&signed, ECDSA_P384_PUB).expect("p384 verify"),
+                b"p384"
+            );
+        }
+        assert_eq!(
+            sign_message(b"data", ECDSA_P384_SEC, None, Some(b"digest-algo=sha256")),
+            Err(SignError::DigestTooWeak {
+                digest: "sha256",
+                curve: "NIST P-384",
+            })
+        );
+        for digest in ["sha256", "sha384"] {
+            let options = format!("digest-algo={digest}");
+            assert_eq!(
+                sign_message(b"data", ECDSA_P521_SEC, None, Some(options.as_bytes())),
+                Err(SignError::DigestTooWeak {
+                    digest: if digest == "sha256" {
+                        "sha256"
+                    } else {
+                        "sha384"
+                    },
+                    curve: "NIST P-521",
+                })
+            );
+        }
+        let mut signed = sign_message(b"p521", ECDSA_P521_SEC, None, Some(b"digest-algo=sha512"))
+            .expect("p521 sign");
+        assert_eq!(
+            verify_message(&signed, ECDSA_P521_PUB).expect("p521 verify"),
+            b"p521"
+        );
+        *signed.last_mut().expect("signature byte") ^= 1;
+        assert_eq!(
+            verify_message(&signed, ECDSA_P521_PUB),
+            Err(SignError::SignatureMismatch)
+        );
+    }
+
+    #[test]
+    fn unsupported_and_non_secret_keys_are_rejected() {
+        assert_eq!(
+            sign_message(b"data", DSA_PUB, None, None),
+            Err(SignError::UnsupportedSigningAlgorithm)
+        );
+        // DSA is verify-only in 2.1: even a secret DSA key cannot sign.
+        assert_eq!(
+            sign_message(b"data", DSA_VERIFY_SEC, None, None),
+            Err(SignError::UnsupportedSigningAlgorithm)
+        );
+        assert_eq!(
+            sign_message(b"data", RSA_SIGN_ONLY_PUB, None, None),
+            Err(SignError::ExpectSecretKey)
+        );
+    }
+
+    #[test]
+    fn keyring_with_distinct_keys_selects_the_signer() {
+        let signed = sign_message(b"keyring", RSA_SEC, None, None).expect("rsa sign");
+        let mut keyring = ED25519_PRIMARY_PUB.to_vec();
+        keyring.extend_from_slice(RSA_PUB);
+        assert_eq!(
+            verify_message(&signed, &keyring).expect("verify with keyring"),
+            b"keyring"
+        );
+        let mut keyring = ED25519_PRIMARY_PUB.to_vec();
+        keyring.extend_from_slice(RSA_PROT_PUB);
+        assert_eq!(verify_message(&signed, &keyring), Err(SignError::WrongKey));
+    }
+
+    #[test]
+    fn rsa_key_sizes_and_protection_round_trip() {
+        for (secret, public, password, label) in [
+            (RSA3072_SEC, RSA3072_PUB, None, "rsa3072"),
+            (
+                RSA3072_PROT_SEC,
+                RSA3072_PROT_PUB,
+                Some(b"secret".as_slice()),
+                "rsa3072-prot",
+            ),
+            (RSA4096_SEC, RSA4096_PUB, None, "rsa4096"),
+            (
+                RSA4096_PROT_SEC,
+                RSA4096_PROT_PUB,
+                Some(b"secret".as_slice()),
+                "rsa4096-prot",
+            ),
+        ] {
+            for digest in ["sha256", "sha384", "sha512"] {
+                let options = format!("digest-algo={digest}");
+                let signed =
+                    sign_message(label.as_bytes(), secret, password, Some(options.as_bytes()))
+                        .unwrap_or_else(|err| panic!("{label} sign ({digest}): {err:?}"));
+                assert_eq!(signed_digest(&signed), assert_digest(digest));
+                assert_eq!(
+                    verify_message(&signed, public)
+                        .unwrap_or_else(|err| panic!("{label} verify ({digest}): {err:?}")),
+                    label.as_bytes()
+                );
+            }
+        }
+        assert_eq!(
+            sign_message(b"data", RSA4096_PROT_SEC, None, None),
+            Err(SignError::NeedSecretPassword)
+        );
+        assert_eq!(
+            sign_message(b"data", RSA4096_PROT_SEC, Some(b"wrong"), None),
+            Err(SignError::WrongPassword)
+        );
+    }
+
+    #[test]
+    fn protected_ecdsa_round_trip_and_password_errors() {
+        let signed = sign_message(
+            b"protected p256",
+            ECDSA_P256_PROT_SEC,
+            Some(b"secret"),
+            None,
+        )
+        .expect("protected p256 sign");
+        assert_eq!(signed_digest(&signed), HashAlgorithm::Sha256);
+        assert_eq!(
+            verify_message(&signed, ECDSA_P256_PROT_PUB).expect("protected p256 verify"),
+            b"protected p256"
+        );
+        assert_eq!(
+            sign_message(b"data", ECDSA_P256_PROT_SEC, None, None),
+            Err(SignError::NeedSecretPassword)
+        );
+        assert_eq!(
+            sign_message(b"data", ECDSA_P256_PROT_SEC, Some(b"wrong"), None),
+            Err(SignError::WrongPassword)
+        );
+    }
+
+    #[test]
+    fn signing_key_selection_cases() {
+        assert_eq!(
+            sign_message(b"data", ENCRYPT_ONLY_SEC, None, None),
+            Err(SignError::NoSigningKey)
+        );
+        assert_eq!(
+            sign_message(b"data", ED25519_MULTISUB_SEC, None, None),
+            Err(SignError::MultipleSigningKeys)
+        );
+
+        let signed = sign_message(b"primary wins", ED25519_PRIMARY_SUB_SEC, None, None)
+            .expect("primary with signing subkey signs");
+        assert!(
+            signed
+                .windows(8)
+                .any(|window| window == [0xFC, 0x67, 0xB8, 0x69, 0xAE, 0x56, 0x4F, 0xA1])
+        );
+        assert!(
+            !signed
+                .windows(8)
+                .any(|window| window == [0xD6, 0x47, 0xAB, 0xA4, 0x14, 0xA3, 0x82, 0x2D])
+        );
+        assert_eq!(
+            verify_message(&signed, ED25519_PRIMARY_SUB_PUB).expect("verify primary-sub"),
+            b"primary wins"
+        );
+    }
+
+    #[test]
+    fn gpg_rsa_and_ecdsa_signed_messages_verify() {
+        for (message, public, expected) in [
+            (GPG_RSA2048, RSA_PUB, b"GnuPG RSA2048\n".as_slice()),
+            (
+                GPG_RSA2048_SHA1,
+                RSA_PUB,
+                b"GnuPG RSA2048 SHA1\n".as_slice(),
+            ),
+            (
+                GPG_RSA2048_PROTECTED,
+                RSA_PROT_PUB,
+                b"GnuPG RSA2048 protected\n".as_slice(),
+            ),
+            (GPG_RSA3072, RSA3072_PUB, b"GnuPG RSA3072\n".as_slice()),
+            (GPG_RSA4096, RSA4096_PUB, b"GnuPG RSA4096\n".as_slice()),
+            (
+                GPG_ECDSA_P256,
+                ECDSA_P256_PUB,
+                b"GnuPG ECDSA P-256\n".as_slice(),
+            ),
+            (
+                GPG_ECDSA_P384,
+                ECDSA_P384_PUB,
+                b"GnuPG ECDSA P-384\n".as_slice(),
+            ),
+            (
+                GPG_ECDSA_P521,
+                ECDSA_P521_PUB,
+                b"GnuPG ECDSA P-521\n".as_slice(),
+            ),
+            (
+                GPG_DSA2048,
+                DSA_VERIFY_PUB,
+                b"GnuPG DSA verify\n".as_slice(),
+            ),
+        ] {
+            assert_eq!(verify_message(message, public), Ok(expected.to_vec()));
+        }
     }
 
     #[test]
@@ -842,7 +1183,7 @@ mod tests {
             HashAlgorithm::Sha256,
         );
         let signed = builder
-            .to_vec(&mut rand::thread_rng())
+            .to_vec(rand::thread_rng())
             .expect("two-signature message");
         assert_eq!(
             verify_message(&signed, ED25519_SUB_PUB),

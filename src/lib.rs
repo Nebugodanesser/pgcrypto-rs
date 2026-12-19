@@ -3059,10 +3059,44 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
     const ED25519_SUB_PUB: &[u8] = include_bytes!("../tests/keys/ed25519-sub.pub.gpg");
     const ED25519_SUB_SEC: &[u8] = include_bytes!("../tests/keys/ed25519-sub.sec.gpg");
     const ED25519_CERTONLY_SEC: &[u8] = include_bytes!("../tests/keys/ed25519-certonly.sec.gpg");
+    const RSA3072_SEC: &[u8] = include_bytes!("../tests/keys/rsa3072.sec.gpg");
+    const RSA3072_PUB: &[u8] = include_bytes!("../tests/keys/rsa3072.pub.gpg");
+    const RSA3072_PROT_SEC: &[u8] = include_bytes!("../tests/keys/rsa3072-protected.sec.gpg");
+    const RSA3072_PROT_PUB: &[u8] = include_bytes!("../tests/keys/rsa3072-protected.pub.gpg");
+    const RSA4096_SEC: &[u8] = include_bytes!("../tests/keys/rsa4096.sec.gpg");
+    const RSA4096_PUB: &[u8] = include_bytes!("../tests/keys/rsa4096.pub.gpg");
+    const RSA4096_PROT_SEC: &[u8] = include_bytes!("../tests/keys/rsa4096-protected.sec.gpg");
+    const RSA4096_PROT_PUB: &[u8] = include_bytes!("../tests/keys/rsa4096-protected.pub.gpg");
+    const ECDSA_P256_SEC: &[u8] = include_bytes!("../tests/keys/ecdsa-p256.sec.gpg");
+    const ECDSA_P256_PUB: &[u8] = include_bytes!("../tests/keys/ecdsa-p256.sec.pub.gpg");
+    const ECDSA_P256_PROT_SEC: &[u8] = include_bytes!("../tests/keys/ecdsa-p256-protected.sec.gpg");
+    const ECDSA_P256_PROT_PUB: &[u8] =
+        include_bytes!("../tests/keys/ecdsa-p256-protected.sec.pub.gpg");
+    const ECDSA_P384_SEC: &[u8] = include_bytes!("../tests/keys/ecdsa-p384.sec.gpg");
+    const ECDSA_P384_PUB: &[u8] = include_bytes!("../tests/keys/ecdsa-p384.sec.pub.gpg");
+    const ECDSA_P521_SEC: &[u8] = include_bytes!("../tests/keys/ecdsa-p521.sec.gpg");
+    const ECDSA_P521_PUB: &[u8] = include_bytes!("../tests/keys/ecdsa-p521.sec.pub.gpg");
+    const DSA_VERIFY_SEC: &[u8] = include_bytes!("../tests/keys/dsa2048-verify.sec.gpg");
+    const ENCRYPT_ONLY_SEC: &[u8] = include_bytes!("../tests/keys/encrypt-only.sec.gpg");
+    const ED25519_MULTISUB_SEC: &[u8] = include_bytes!("../tests/keys/ed25519-multisub.sec.gpg");
+    const ED25519_PRIMARY_SUB_SEC: &[u8] =
+        include_bytes!("../tests/keys/ed25519-primary-sub.sec.gpg");
+    const ED25519_PRIMARY_SUB_PUB: &[u8] =
+        include_bytes!("../tests/keys/ed25519-primary-sub.pub.gpg");
     const GPG_ED25519_PRIMARY: &[u8] = include_bytes!("../tests/signed/gpg-ed25519-primary.bin");
     const GPG_ED25519_PROTECTED: &[u8] =
         include_bytes!("../tests/signed/gpg-ed25519-protected.bin");
     const GPG_ED25519_SUBKEY: &[u8] = include_bytes!("../tests/signed/gpg-ed25519-subkey.bin");
+    const GPG_RSA2048: &[u8] = include_bytes!("../tests/signed/gpg-rsa2048.bin");
+    const GPG_RSA2048_SHA1: &[u8] = include_bytes!("../tests/signed/gpg-rsa2048-sha1.bin");
+    const GPG_RSA2048_PROTECTED: &[u8] =
+        include_bytes!("../tests/signed/gpg-rsa2048-protected.bin");
+    const GPG_RSA3072: &[u8] = include_bytes!("../tests/signed/gpg-rsa3072.bin");
+    const GPG_RSA4096: &[u8] = include_bytes!("../tests/signed/gpg-rsa4096.bin");
+    const GPG_ECDSA_P256: &[u8] = include_bytes!("../tests/signed/gpg-ecdsa-p256.bin");
+    const GPG_ECDSA_P384: &[u8] = include_bytes!("../tests/signed/gpg-ecdsa-p384.bin");
+    const GPG_ECDSA_P521: &[u8] = include_bytes!("../tests/signed/gpg-ecdsa-p521.bin");
+    const GPG_DSA2048: &[u8] = include_bytes!("../tests/signed/gpg-dsa2048.bin");
 
     #[pg_test]
     fn pgp_sign_catalog_matches_api() {
@@ -3139,28 +3173,208 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
     }
 
     #[pg_test]
+    fn pgp_sign_rsa_and_ecdsa_round_trip() {
+        for (secret, public, password, options, label) in [
+            (RSA_SEC, RSA_PUB, "", "digest-algo=sha512", "rsa2048"),
+            (RSA_PROT_SEC, RSA_PROT_PUB, "secret", "", "rsa2048-prot"),
+            (RSA3072_SEC, RSA3072_PUB, "", "", "rsa3072"),
+            (
+                RSA3072_PROT_SEC,
+                RSA3072_PROT_PUB,
+                "secret",
+                "digest-algo=sha384",
+                "rsa3072-prot",
+            ),
+            (
+                RSA4096_SEC,
+                RSA4096_PUB,
+                "",
+                "digest-algo=sha512",
+                "rsa4096",
+            ),
+            (
+                RSA4096_PROT_SEC,
+                RSA4096_PROT_PUB,
+                "secret",
+                "",
+                "rsa4096-prot",
+            ),
+            (
+                ECDSA_P256_SEC,
+                ECDSA_P256_PUB,
+                "",
+                "digest-algo=sha384",
+                "p256",
+            ),
+            (
+                ECDSA_P256_PROT_SEC,
+                ECDSA_P256_PROT_PUB,
+                "secret",
+                "",
+                "p256-prot",
+            ),
+            (
+                ECDSA_P384_SEC,
+                ECDSA_P384_PUB,
+                "",
+                "digest-algo=sha512",
+                "p384",
+            ),
+            (ECDSA_P521_SEC, ECDSA_P521_PUB, "", "", "p521"),
+            (
+                ED25519_PRIMARY_SUB_SEC,
+                ED25519_PRIMARY_SUB_PUB,
+                "",
+                "",
+                "ed25519-primary-sub",
+            ),
+        ] {
+            assert!(
+                query_bool(&format!(
+                    "SELECT pgp_verify( \
+                         pgp_sign('{label}'::text, decode('{}', 'hex'), '{password}', '{options}'), \
+                         decode('{}', 'hex')) = '{label}'::text",
+                    hex(secret),
+                    hex(public),
+                )),
+                "round trip failed for {label}"
+            );
+        }
+
+        // Verification accepts a keyring when exactly one key matches the issuer.
+        let keyring = format!("{}{}", hex(ED25519_PRIMARY_PUB), hex(RSA_PUB));
+        assert!(query_bool(&format!(
+            "SELECT pgp_verify_bytea( \
+                 pgp_sign_bytea(decode('6b657972696e67', 'hex'), \
+                                decode('{}', 'hex')), \
+                 decode('{}', 'hex')) = decode('6b657972696e67', 'hex')",
+            hex(RSA_SEC),
+            keyring,
+        )));
+    }
+
+    #[pg_test]
+    fn pgp_verify_gpg_rsa_ecdsa_and_dsa_fixtures() {
+        let cases = [
+            (GPG_RSA2048, RSA_PUB, hex(b"GnuPG RSA2048\n"), "rsa2048"),
+            (
+                GPG_RSA2048_SHA1,
+                RSA_PUB,
+                hex(b"GnuPG RSA2048 SHA1\n"),
+                "rsa2048-sha1",
+            ),
+            (
+                GPG_RSA2048_PROTECTED,
+                RSA_PROT_PUB,
+                hex(b"GnuPG RSA2048 protected\n"),
+                "rsa2048-protected",
+            ),
+            (
+                GPG_RSA2048_PROTECTED,
+                RSA_PROT_SEC,
+                hex(b"GnuPG RSA2048 protected\n"),
+                "rsa2048-protected-secret",
+            ),
+            (GPG_RSA3072, RSA3072_PUB, hex(b"GnuPG RSA3072\n"), "rsa3072"),
+            (GPG_RSA4096, RSA4096_PUB, hex(b"GnuPG RSA4096\n"), "rsa4096"),
+            (
+                GPG_ECDSA_P256,
+                ECDSA_P256_PUB,
+                hex(b"GnuPG ECDSA P-256\n"),
+                "ecdsa-p256",
+            ),
+            (
+                GPG_ECDSA_P384,
+                ECDSA_P384_PUB,
+                hex(b"GnuPG ECDSA P-384\n"),
+                "ecdsa-p384",
+            ),
+            (
+                GPG_ECDSA_P521,
+                ECDSA_P521_PUB,
+                hex(b"GnuPG ECDSA P-521\n"),
+                "ecdsa-p521",
+            ),
+            (
+                GPG_DSA2048,
+                include_bytes!("../tests/keys/dsa2048-verify.pub.gpg"),
+                hex(b"GnuPG DSA verify\n"),
+                "dsa2048-verify-only",
+            ),
+        ];
+        for (message, key, expected, label) in cases {
+            assert!(
+                query_bool(&format!(
+                    "SELECT encode(pgp_verify_bytea(decode('{}', 'hex'), \
+                                                 decode('{}', 'hex')), 'hex') = '{}'",
+                    hex(message),
+                    hex(key),
+                    expected,
+                )),
+                "GnuPG fixture did not verify: {label}"
+            );
+        }
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "No signing key found")]
+    fn pgp_sign_rejects_encryption_only_key() {
+        let _ = query_text(&format!(
+            "SELECT pgp_sign('x'::text, decode('{}', 'hex'))",
+            hex(ENCRYPT_ONLY_SEC),
+        ));
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Several signing keys found")]
+    fn pgp_sign_rejects_ambiguous_signing_subkeys() {
+        let _ = query_text(&format!(
+            "SELECT pgp_sign('x'::text, decode('{}', 'hex'))",
+            hex(ED25519_MULTISUB_SEC),
+        ));
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Unsupported signing algorithm")]
+    fn pgp_sign_rejects_dsa_secret_key() {
+        let _ = query_text(&format!(
+            "SELECT pgp_sign('x'::text, decode('{}', 'hex'))",
+            hex(DSA_VERIFY_SEC),
+        ));
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Digest algorithm \"sha256\" is too weak for NIST P-384")]
+    fn pgp_sign_rejects_weak_ecdsa_digest() {
+        let _ = query_text(&format!(
+            "SELECT pgp_sign('x'::text, decode('{}', 'hex'), '', 'digest-algo=sha256')",
+            hex(ECDSA_P384_SEC),
+        ));
+    }
+
+    #[pg_test]
     fn pgp_verify_gpg_ed25519_fixtures() {
         let expected_primary = hex(b"GnuPG Ed25519 primary\n");
         let expected_protected = hex("GnuPG Ed25519 protected: привет\n".as_bytes());
         let expected_subkey = hex(b"GnuPG Ed25519 subkey\n");
         for (message, key, expected) in [
             (
-                &GPG_ED25519_PRIMARY[..],
+                GPG_ED25519_PRIMARY,
                 ED25519_PRIMARY_PUB,
                 expected_primary.as_str(),
             ),
             (
-                &GPG_ED25519_PROTECTED[..],
+                GPG_ED25519_PROTECTED,
                 ED25519_PROT_PUB,
                 expected_protected.as_str(),
             ),
             (
-                &GPG_ED25519_PROTECTED[..],
+                GPG_ED25519_PROTECTED,
                 ED25519_PROT_SEC,
                 expected_protected.as_str(),
             ),
             (
-                &GPG_ED25519_SUBKEY[..],
+                GPG_ED25519_SUBKEY,
                 ED25519_SUB_PUB,
                 expected_subkey.as_str(),
             ),
@@ -3355,6 +3569,10 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
             format!(
                 "PERFORM pgp_sign('x'::text, decode('{}', 'hex'));",
                 hex(ED25519_CERTONLY_SEC),
+            ),
+            format!(
+                "PERFORM pgp_sign('x'::text, decode('{}', 'hex'));",
+                hex(DSA_VERIFY_SEC),
             ),
             format!(
                 "PERFORM pgp_verify_bytea(decode('00', 'hex'), decode('{}', 'hex'));",

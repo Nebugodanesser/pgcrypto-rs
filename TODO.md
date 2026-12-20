@@ -678,8 +678,11 @@ post-quantum algorithms and PostgreSQL 20 remain out of scope for 1.x.
       new unit/`pg_test` soak tests), `cargo check --locked --manifest-path
       fuzz/Cargo.toml --bins`, and a local 10-second `cargo +nightly fuzz run`
       smoke run of all four targets.
-- [ ] Observe the first scheduled/manual GitHub workflow run and triage any
-      uploaded crash artifacts (the nightly schedule starts after the push).
+- [x] Observe the first manual GitHub workflow run (`workflow_dispatch` with
+      `seconds=30`, run `50635838139`): all four matrix targets passed with no
+      uploaded crash artifacts; the CI run for the same commit (`50635830898`)
+      also passed across PostgreSQL 15–19. The nightly schedule starts after
+      the push; triage any later uploaded artifacts.
 
 ## Cross-version verification
 

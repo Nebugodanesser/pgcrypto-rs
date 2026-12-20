@@ -76,7 +76,9 @@ jobs:
           cat "$RUNNER_TEMP/deb-files.txt"
           cat "$RUNNER_TEMP/rpm-files.txt"
           for name in pgcrypto.control pgcrypto--1.3.sql pgcrypto--1.4.sql \
-            pgcrypto--2.0.sql pgcrypto--2.0--2.1.sql pgcrypto--2.1.sql; do
+            pgcrypto--1.3--1.4.sql pgcrypto--1.4--2.0.sql \
+            pgcrypto--2.0.sql pgcrypto--2.0--2.1.sql \
+            pgcrypto--2.1.sql pgcrypto--2.1--2.2.sql pgcrypto--2.2.sql; do
             grep -q "usr/share/postgresql/${{ matrix.pg }}/extension/$name\$" \
               "$RUNNER_TEMP/deb-files.txt"
             grep -q "/usr/pgsql-${{ matrix.pg }}/share/extension/$name\$" \
@@ -104,14 +106,14 @@ jobs:
             "$pg_bin/psql" -X -v ON_ERROR_STOP=1 -d postgres -v repo_root="$PWD" <<'SQL'
           CREATE EXTENSION pgcrypto;
 
-          SELECT (extversion = '2.1')::int AS ok
+          SELECT (extversion = '2.2')::int AS ok
           FROM pg_extension WHERE extname = 'pgcrypto' \gset
           \if :ok
           \else
             SELECT 1 / 0;
           \endif
 
-          SELECT (count(*) = 53)::int AS ok
+          SELECT (count(*) = 61)::int AS ok
           FROM pg_depend d JOIN pg_proc p ON p.oid = d.objid
           WHERE d.classid = 'pg_proc'::regclass
             AND d.refclassid = 'pg_extension'::regclass
@@ -147,6 +149,60 @@ jobs:
           \else
             SELECT 1 / 0;
           \endif
+
+          SELECT (pgp_verify_bytea(
+            pg_read_binary_file(:'repo_root' || '/tests/keys/lifecycle-control.bin'),
+            pg_read_binary_file(:'repo_root' || '/tests/keys/lifecycle-control.pub.gpg'),
+            timestamptz '2025-01-01 01:00:00+00',
+            ARRAY['295F44C997A36054D83CEF79F0834C7C7C189CF7']
+          ) = convert_to(E'lifecycle payload lifecycle-control\n', 'UTF8'))::int AS ok \gset
+          \if :ok
+          \else
+            SELECT 1 / 0;
+          \endif
+
+          SELECT (pgp_verify_bytea(
+            pgp_sign_bytea('signed at smoke'::bytea,
+              pg_read_binary_file(:'repo_root' || '/tests/keys/lifecycle-control.sec.gpg'),
+              '', '', now()),
+            pg_read_binary_file(:'repo_root' || '/tests/keys/lifecycle-control.pub.gpg'),
+            now(),
+            ARRAY['295F44C997A36054D83CEF79F0834C7C7C189CF7']
+          ) = 'signed at smoke'::bytea)::int AS ok \gset
+          \if :ok
+          \else
+            SELECT 1 / 0;
+          \endif
+
+          SELECT set_config('app.repo_root', :'repo_root', false);
+          DO $do$ DECLARE msg text; state text; BEGIN
+            BEGIN
+              PERFORM pgp_verify_bytea(
+                pg_read_binary_file(current_setting('app.repo_root') || '/tests/keys/lifecycle-control.bin'),
+                pg_read_binary_file(current_setting('app.repo_root') || '/tests/keys/lifecycle-control.pub.gpg'),
+                timestamptz '2025-01-01 01:00:00+00',
+                ARRAY['not-a-fingerprint']);
+              RAISE EXCEPTION 'expected malformed-anchor error';
+            EXCEPTION WHEN OTHERS THEN
+              GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT, state = RETURNED_SQLSTATE;
+              IF state <> '22023' OR msg <> 'Malformed trust anchor "not-a-fingerprint"' THEN
+                RAISE EXCEPTION 'unexpected error %: %', state, msg;
+              END IF;
+            END;
+            BEGIN
+              PERFORM pgp_verify_bytea(
+                pg_read_binary_file(current_setting('app.repo_root') || '/tests/keys/lifecycle-control.bin'),
+                pg_read_binary_file(current_setting('app.repo_root') || '/tests/keys/lifecycle-control.pub.gpg'),
+                timestamptz '2025-01-01 01:00:00+00',
+                ARRAY[]::text[]);
+              RAISE EXCEPTION 'expected untrusted-key error';
+            EXCEPTION WHEN OTHERS THEN
+              GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT, state = RETURNED_SQLSTATE;
+              IF state <> '39000' OR msg <> 'Key is not trusted' THEN
+                RAISE EXCEPTION 'unexpected error %: %', state, msg;
+              END IF;
+            END;
+          END $do$;
 
           DROP EXTENSION pgcrypto;
           CREATE EXTENSION pgcrypto VERSION '2.0';
@@ -194,6 +250,37 @@ jobs:
               pg_read_binary_file(:'repo_root' || '/tests/keys/rsa2048.sec.gpg')),
             pg_read_binary_file(:'repo_root' || '/tests/keys/rsa2048.pub.gpg')
           ) = 'after upgrade'::bytea)::int AS ok \gset
+          \if :ok
+          \else
+            SELECT 1 / 0;
+          \endif
+
+          ALTER EXTENSION pgcrypto UPDATE TO '2.2';
+
+          SELECT (extversion = '2.2')::int AS ok
+          FROM pg_extension WHERE extname = 'pgcrypto' \gset
+          \if :ok
+          \else
+            SELECT 1 / 0;
+          \endif
+
+          SELECT (count(*) = 61)::int AS ok
+          FROM pg_depend d JOIN pg_proc p ON p.oid = d.objid
+          WHERE d.classid = 'pg_proc'::regclass
+            AND d.refclassid = 'pg_extension'::regclass
+            AND d.deptype = 'e'
+            AND d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pgcrypto') \gset
+          \if :ok
+          \else
+            SELECT 1 / 0;
+          \endif
+
+          SELECT (pgp_verify_bytea(
+            pg_read_binary_file(:'repo_root' || '/tests/keys/lifecycle-control.bin'),
+            pg_read_binary_file(:'repo_root' || '/tests/keys/lifecycle-control.pub.gpg'),
+            timestamptz '2025-01-01 01:00:00+00',
+            ARRAY['295F44C997A36054D83CEF79F0834C7C7C189CF7']
+          ) = convert_to(E'lifecycle payload lifecycle-control\n', 'UTF8'))::int AS ok \gset
           \if :ok
           \else
             SELECT 1 / 0;

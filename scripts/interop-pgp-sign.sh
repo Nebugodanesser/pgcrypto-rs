@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Two-way GnuPG interoperability check for the SQL 2.1 signing API.
+# Two-way GnuPG interoperability check for the SQL 2.2 signing API.
 #
 #   * GnuPG signs messages with Ed25519, RSA (2048/3072/4096, protected and
 #     unprotected), ECDSA P-256/P-384/P-521 and DSA; pgp_verify /
@@ -12,6 +12,10 @@
 #     pgp_verify_detached_bytea (including `--textmode` CRLF canonicalisation),
 #     and pgp_sign_detached / pgp_sign_detached_bytea signatures verify with
 #     `gpg --verify sig data`.
+#   * Lifecycle 2.2: GnuPG signatures produced under `--faked-system-time`
+#     verify at explicit times with caller-supplied trust anchors (including
+#     expiration/signature-expiration boundaries), lifecycle violations fail
+#     closed, and explicit-time pgp_sign* signatures verify with GnuPG.
 #
 # Prerequisites:
 #   * a running PostgreSQL with the Rust pgcrypto extension installed
@@ -91,7 +95,13 @@ gpg --batch --quiet --import \
     "$keys/ecdsa-p256-protected.sec.gpg" \
     "$keys/ecdsa-p384.sec.gpg" \
     "$keys/ecdsa-p521.sec.gpg" \
-    "$keys/dsa2048-verify.sec.gpg"
+    "$keys/dsa2048-verify.sec.gpg" \
+    "$keys/lifecycle-control.sec.gpg" \
+    "$keys/lifecycle-expired-key.sec.gpg" \
+    "$keys/lifecycle-expired-subkey.sec.gpg" \
+    "$keys/lifecycle-revoked-key.sec.gpg" \
+    "$keys/lifecycle-revoked-subkey.sec.gpg" \
+    "$keys/lifecycle-revoked-uid.sec.gpg"
 
 "${psql[@]}" -d postgres -c "DROP DATABASE IF EXISTS \"$db\"" >/dev/null
 "${psql[@]}" -d postgres -c "CREATE DATABASE \"$db\"" >/dev/null
@@ -125,6 +135,12 @@ ecdsa-p256-protected|ecdsa-p256-protected.sec.pub.gpg|ecdsa-p256-protected.sec.g
 ecdsa-p384|ecdsa-p384.sec.pub.gpg|ecdsa-p384.sec.gpg
 ecdsa-p521|ecdsa-p521.sec.pub.gpg|ecdsa-p521.sec.gpg
 dsa2048|dsa2048-verify.pub.gpg|dsa2048-verify.sec.gpg
+lifecycle-control|lifecycle-control.pub.gpg|lifecycle-control.sec.gpg
+lifecycle-expired-key|lifecycle-expired-key.pub.gpg|lifecycle-expired-key.sec.gpg
+lifecycle-expired-subkey|lifecycle-expired-subkey.pub.gpg|lifecycle-expired-subkey.sec.gpg
+lifecycle-revoked-key|lifecycle-revoked-key.pub.gpg|lifecycle-revoked-key.sec.gpg
+lifecycle-revoked-subkey|lifecycle-revoked-subkey.pub.gpg|lifecycle-revoked-subkey.sec.gpg
+lifecycle-revoked-uid|lifecycle-revoked-uid.pub.gpg|lifecycle-revoked-uid.sec.gpg
 KEYS
     cat <<'SQL'
 CREATE FUNCTION assert_text_signature(
@@ -451,3 +467,164 @@ run_sql_sign_detached ecdsa-p521 text ecdsa-p521 '' 'digest-algo=sha512' \
     "$tmp/payload-ecdsa-p521.txt" 6732FC11BECBC09F4608BA0F28518ECD4CDBABA8
 
 echo "OK: pgp_sign_detached / pgp_sign_detached_bytea signatures verified by gpg --verify (database: $db)"
+
+
+# -- Lifecycle-aware SQL 2.2 API -------------------------------------------
+
+T0=1735689600
+TSIGN=$((T0 + 3600))
+TREV=$((T0 + 7200))
+TKEYEXP=$((T0 + 86400))
+TSIGEXP=$((TSIGN + 86400))
+CONTROL_FPR=295F44C997A36054D83CEF79F0834C7C7C189CF7
+EXPIRED_KEY_FPR=0A3E333C95EB3F3E2D6E1A29D7ACFF02F4CA3C9F
+REVOKED_KEY_FPR=B49C6F436E9826130826C762101ADF9F6C0004E7
+DESIGNATED_REVOKER_FPR=7DE4679358958404FDF72A529D4BAD522C9B79C9
+
+lifecycle_pub() { # key_name
+    "${psql[@]}" -At -d "$db" -c \
+        "SELECT encode(pub, 'hex') FROM sign_interop_keys WHERE name = '$1'"
+}
+
+expect_sql_error() { # select_expression expected_sqlstate expected_message
+    local expr=$1 state=$2 message=$3
+    expr=${expr#SELECT }
+    "${psql[@]}" -d "$db" -v ON_ERROR_STOP=1 >/dev/null <<SQL
+DO \$do\$ DECLARE msg text; state text; BEGIN
+  BEGIN
+    PERFORM $expr;
+    RAISE EXCEPTION 'expected an error';
+  EXCEPTION WHEN OTHERS THEN
+    GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT, state = RETURNED_SQLSTATE;
+    IF state <> '$state' OR msg <> '$message' THEN
+      RAISE EXCEPTION 'unexpected error %: %', state, msg;
+    END IF;
+  END;
+END \$do\$;
+SQL
+}
+
+gpg_sign_at() { # fpr passphrase digest input output unix_time [extra gpg args...]
+    local fpr=$1 pass=$2 digest=$3 input=$4 output=$5 when=$6
+    shift 6
+    gpg --batch --yes --pinentry-mode loopback --passphrase "$pass" \
+        --faked-system-time "${when}!" --digest-algo "$digest" "$@" \
+        --local-user "$fpr!" --output "$output" --sign "$input"
+}
+
+gpg_detach_sign_at() { # fpr passphrase digest input output unix_time [extra gpg args...]
+    local fpr=$1 pass=$2 digest=$3 input=$4 output=$5 when=$6
+    shift 6
+    gpg --batch --yes --pinentry-mode loopback --passphrase "$pass" \
+        --faked-system-time "${when}!" --digest-algo "$digest" "$@" \
+        --local-user "$fpr!" --output "$output" --detach-sign "$input"
+}
+
+# GnuPG -> 2.2 verification with explicit time and trust anchors.
+life_payload=$tmp/lifecycle-control.txt
+printf 'lifecycle -> 2.2: %s\n' "$CONTROL_FPR" >"$life_payload"
+life_signed=$tmp/lifecycle-control.bin
+life_detached=$tmp/lifecycle-control.sig
+gpg_sign_at "$CONTROL_FPR" '' SHA256 "$life_payload" "$life_signed" "$TSIGN"
+gpg_detach_sign_at "$CONTROL_FPR" '' SHA256 "$life_payload" "$life_detached" "$TSIGN"
+life_expected=$(hex "$life_payload")
+life_signed_hex=$(hex "$life_signed")
+life_detached_hex=$(hex "$life_detached")
+life_pub_hex=$(lifecycle_pub lifecycle-control)
+
+[[ $(sql_hex "SELECT encode(pgp_verify_bytea(
+            decode('$life_signed_hex', 'hex'),
+            (SELECT pub FROM sign_interop_keys WHERE name = 'lifecycle-control'),
+            to_timestamp($TSIGN), ARRAY['$CONTROL_FPR']), 'hex')") == "$life_expected" ]] \
+    || fail "2.2 pgp_verify_bytea failed for GnuPG lifecycle signature"
+[[ $(sql_hex "SELECT pgp_verify_detached_bytea(
+            decode('$life_expected', 'hex'),
+            decode('$life_detached_hex', 'hex'),
+            (SELECT pub FROM sign_interop_keys WHERE name = 'lifecycle-control'),
+            to_timestamp($TSIGN), ARRAY['$CONTROL_FPR'])") == t ]] \
+    || fail "2.2 pgp_verify_detached_bytea failed for GnuPG lifecycle signature"
+
+expect_sql_error "SELECT pgp_verify_bytea(decode('$life_signed_hex', 'hex'), decode('$life_pub_hex', 'hex'), to_timestamp($T0), ARRAY['$CONTROL_FPR'])" \
+    39000 'Signature is not yet valid'
+expect_sql_error "SELECT pgp_verify_detached_bytea(decode('$life_expected', 'hex'), decode('$life_detached_hex', 'hex'), decode('$life_pub_hex', 'hex'), to_timestamp($TSIGN), ARRAY[]::text[])" \
+    39000 'Key is not trusted'
+expect_sql_error "SELECT pgp_verify_detached_bytea(decode('$life_expected', 'hex'), decode('$life_detached_hex', 'hex'), decode('$life_pub_hex', 'hex'), to_timestamp($TSIGN), ARRAY['not-a-fingerprint'])" \
+    22023 'Malformed trust anchor "not-a-fingerprint"'
+
+# Expired primary key and signature expiration with GnuPG-generated data.
+expired_payload=$tmp/lifecycle-expired.txt
+printf 'lifecycle -> 2.2 expired key\n' >"$expired_payload"
+expired_signed=$tmp/lifecycle-expired.bin
+gpg_sign_at "$EXPIRED_KEY_FPR" '' SHA256 "$expired_payload" "$expired_signed" "$TSIGN"
+expired_hex=$(hex "$expired_signed")
+expired_expected=$(hex "$expired_payload")
+expired_pub=$(lifecycle_pub lifecycle-expired-key)
+[[ $(sql_hex "SELECT encode(pgp_verify_bytea(decode('$expired_hex', 'hex'),
+            decode('$expired_pub', 'hex'), to_timestamp($((TKEYEXP - 1))),
+            ARRAY['$EXPIRED_KEY_FPR']), 'hex')") == "$expired_expected" ]] \
+    || fail "2.2 expired-key fixture is not valid before expiry"
+expect_sql_error "SELECT pgp_verify_bytea(decode('$expired_hex', 'hex'), decode('$expired_pub', 'hex'), to_timestamp($TKEYEXP), ARRAY['$EXPIRED_KEY_FPR'])" \
+    39000 'Key has expired'
+
+sigexp_payload=$tmp/lifecycle-sigexp.txt
+printf 'lifecycle -> 2.2 expired signature\n' >"$sigexp_payload"
+sigexp_signed=$tmp/lifecycle-sigexp.bin
+gpg_sign_at "$CONTROL_FPR" '' SHA256 "$sigexp_payload" "$sigexp_signed" "$TSIGN" \
+    --default-sig-expire 1d
+sigexp_hex=$(hex "$sigexp_signed")
+sigexp_expected=$(hex "$sigexp_payload")
+[[ $(sql_hex "SELECT encode(pgp_verify_bytea(decode('$sigexp_hex', 'hex'),
+            decode('$life_pub_hex', 'hex'), to_timestamp($((TSIGEXP - 1))),
+            ARRAY['$CONTROL_FPR']), 'hex')") == "$sigexp_expected" ]] \
+    || fail "2.2 expired-signature fixture is not valid before signature expiry"
+expect_sql_error "SELECT pgp_verify_bytea(decode('$sigexp_hex', 'hex'), decode('$life_pub_hex', 'hex'), to_timestamp($TSIGEXP), ARRAY['$CONTROL_FPR'])" \
+    39000 'Signature has expired'
+
+# Revocation and the old-key-block caveat from committed GnuPG fixtures.
+revoked_key_pub=$(hex "$keys/lifecycle-revoked-key.pub.gpg")
+revoked_key_old_pub=$(hex "$keys/lifecycle-revoked-key-old.pub.gpg")
+revoked_key_sig=$(hex "$keys/lifecycle-revoked-key.sig")
+revoked_payload=$(printf 'lifecycle payload lifecycle-revoked-key\n' | xxd -p -c 100000)
+expect_sql_error "SELECT pgp_verify_detached_bytea(decode('$revoked_payload', 'hex'), decode('$revoked_key_sig', 'hex'), decode('$revoked_key_pub', 'hex'), to_timestamp($TREV), ARRAY['$REVOKED_KEY_FPR'])" \
+    39000 'Key has been revoked'
+[[ $(sql_hex "SELECT pgp_verify_detached_bytea(decode('$revoked_payload', 'hex'),
+            decode('$revoked_key_sig', 'hex'), decode('$revoked_key_old_pub', 'hex'),
+            to_timestamp($((TREV + 1000))), ARRAY['$REVOKED_KEY_FPR'])") == t ]] \
+    || fail "2.2 old key block caveat failed for revoked-key fixture"
+[[ $(sql_hex "SELECT pgp_verify_detached_bytea(decode('$revoked_payload', 'hex'),
+            decode('$revoked_key_sig', 'hex'), decode('$revoked_key_pub', 'hex'))") == t ]] \
+    || fail "2.1 API unexpectedly lifecycle-aware for revoked-key fixture"
+
+designated_pub=$(hex "$keys/lifecycle-designated-revoker.pub.gpg")
+designated_sig=$(hex "$keys/lifecycle-designated-revoker.sig")
+designated_payload=$(printf 'lifecycle payload lifecycle-designated-revoker\n' | xxd -p -c 100000)
+expect_sql_error "SELECT pgp_verify_detached_bytea(decode('$designated_payload', 'hex'), decode('$designated_sig', 'hex'), decode('$designated_pub', 'hex'), to_timestamp($TSIGN), ARRAY['$DESIGNATED_REVOKER_FPR'])" \
+    39000 'Unsupported revocation mechanism'
+[[ $(sql_hex "SELECT pgp_verify_detached_bytea(decode('$designated_payload', 'hex'),
+            decode('$designated_sig', 'hex'), decode('$designated_pub', 'hex'))") == t ]] \
+    || fail "2.1 API unexpectedly lifecycle-aware for designated-revoker fixture"
+
+# 2.2 pgp_sign* -> GnuPG verification.
+life_ours=$tmp/ours-lifecycle.bin
+life_ours_hex=$(sql_hex "SELECT encode(pgp_sign_bytea(
+    convert_to('lifecycle 2.2 -> GnuPG', 'UTF8'),
+    (SELECT sec FROM sign_interop_keys WHERE name = 'lifecycle-control'),
+    ''::text, ''::text, to_timestamp($TSIGN)), 'hex')")
+hex_to_file "$life_ours_hex" "$life_ours"
+printf 'lifecycle 2.2 -> GnuPG' >"$tmp/payload-lifecycle-2.2.bin"
+check_gpg_decrypt lifecycle-2.2 "$life_ours" "$tmp/payload-lifecycle-2.2.bin" "$CONTROL_FPR"
+
+life_ours_det=$tmp/ours-lifecycle-detached.sig
+printf 'lifecycle 2.2 detached -> GnuPG' >"$tmp/payload-lifecycle-2.2.txt"
+life_ours_det_hex=$(sql_hex "SELECT encode(pgp_sign_detached_bytea(
+    convert_to('lifecycle 2.2 detached -> GnuPG', 'UTF8'),
+    (SELECT sec FROM sign_interop_keys WHERE name = 'lifecycle-control'),
+    ''::text, ''::text, to_timestamp($TSIGN)), 'hex')")
+hex_to_file "$life_ours_det_hex" "$life_ours_det"
+check_gpg_verify_detached lifecycle-2.2 "$life_ours_det" "$CONTROL_FPR" \
+    "$tmp/payload-lifecycle-2.2.txt"
+
+expect_sql_error "SELECT pgp_sign_bytea('x'::bytea, (SELECT sec FROM sign_interop_keys WHERE name = 'lifecycle-expired-key'), ''::text, ''::text, to_timestamp($TKEYEXP))" \
+    39000 'Key has expired'
+
+echo "OK: lifecycle-aware SQL 2.2 signing and verification interoperate with GnuPG"

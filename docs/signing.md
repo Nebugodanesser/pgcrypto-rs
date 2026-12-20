@@ -1,8 +1,11 @@
-# OpenPGP signing and verification (SQL version 2.1)
+# OpenPGP signing and verification (SQL versions 2.1 and 2.2)
 
 This document defines the extension-only signing API introduced by SQL version
-**2.1** for release **1.1.0**. Release **1.1.1** adds cryptographic key-binding
-validation without changing the SQL contract. The contract below is fixed;
+**2.1** for release **1.1.0**, the cryptographic key-binding validation added
+by **1.1.1** without changing that SQL contract, and the lifecycle-aware,
+explicit-time overloads added by SQL version **2.2** in release **1.2.0**.
+The 2.1 contract is frozen and remains lifecycle-blind; 2.2 adds expiration,
+revocation and caller-supplied trust policy. The contract below is fixed;
 implementation changes that affect it must update this file in the same change.
 
 ## Relationship to the official `pgcrypto` documentation
@@ -41,17 +44,22 @@ reference for contrib's documented behaviour.
 - SQL version `2.0` is frozen: its 37 contrib functions, signatures and
   attributes do not change. The verification tests that compare the catalogue
   with contrib stay attached to `2.0`.
-- `2.1` adds the sixteen signing/verification and detached-signature overloads
-  listed below and nothing else, for 53 functions in total. A database
-  upgraded from `1.3`, `1.4` or `2.0` keeps every existing object.
-- `CREATE EXTENSION pgcrypto` installs `2.1`; a database may still request
-  `VERSION '2.0'`, `'1.4'` or `'1.3'`.
-- Upgrade paths to test: `1.3 -> 2.1`, `1.4 -> 2.1` and `2.0 -> 2.1`, in
-  addition to the existing `1.3 -> 1.4 -> 2.0` chain.
+- `2.1` is frozen: it adds the sixteen signing/verification and
+  detached-signature overloads listed below and nothing else, for 53 functions
+  in total. Its verification functions stay `IMMUTABLE` and lifecycle-blind.
+- `2.2` adds eight lifecycle-aware overloads (four signing and four
+  verification) for 61 functions in total. It does not alter the 2.0 or 2.1
+  objects, attributes or behaviour.
+- `CREATE EXTENSION pgcrypto` installs `2.2`; a database may still request
+  `VERSION '2.1'`, `'2.0'`, `'1.4'` or `'1.3'`.
+- Upgrade paths to test: `2.1 -> 2.2`, `2.0 -> 2.2` (through `2.0 -> 2.1 ->
+  2.2`), `1.4 -> 2.2` and `1.3 -> 2.2`, in addition to the existing
+  `1.3 -> 1.4 -> 2.0` chain. A database upgraded in place keeps every existing
+  object.
 - This API is a **superset**, not part of contrib. A database that creates or
-  calls any 2.1 function cannot be restored or run against contrib `pgcrypto`
-  until those functions and the extension version are removed. Portable SQL
-  should restrict itself to the 2.0 surface.
+  calls any 2.1 or 2.2 function cannot be restored or run against contrib
+  `pgcrypto` until those functions and the extension version are removed.
+  Portable SQL should restrict itself to the 2.0 surface.
 
 ## API
 
@@ -133,11 +141,139 @@ Semantics:
   whose signature type triggers the standard LF/CRLF canonicalisation; a
   binary signature from `pgp_sign_detached*` never canonicalises.
 
+### Lifecycle-aware signed message (2.2)
+
+| Function | Returns | Attributes |
+| --- | --- | --- |
+| `pgp_sign(data text, key bytea, password text, options text, at_time timestamptz)` | `bytea` | `VOLATILE STRICT PARALLEL SAFE` |
+| `pgp_sign_bytea(data bytea, key bytea, password text, options text, at_time timestamptz)` | `bytea` | `VOLATILE STRICT PARALLEL SAFE` |
+| `pgp_verify(message bytea, key bytea, at_time timestamptz, trust_anchors text[])` | `text` | `IMMUTABLE STRICT PARALLEL SAFE` |
+| `pgp_verify_bytea(message bytea, key bytea, at_time timestamptz, trust_anchors text[])` | `bytea` | `IMMUTABLE STRICT PARALLEL SAFE` |
+
+### Lifecycle-aware detached signatures (2.2)
+
+| Function | Returns | Attributes |
+| --- | --- | --- |
+| `pgp_sign_detached(data text, key bytea, password text, options text, at_time timestamptz)` | `bytea` | `VOLATILE STRICT PARALLEL SAFE` |
+| `pgp_sign_detached_bytea(data bytea, key bytea, password text, options text, at_time timestamptz)` | `bytea` | `VOLATILE STRICT PARALLEL SAFE` |
+| `pgp_verify_detached(data text, signature bytea, key bytea, at_time timestamptz, trust_anchors text[])` | `boolean` | `IMMUTABLE STRICT PARALLEL SAFE` |
+| `pgp_verify_detached_bytea(data bytea, signature bytea, key bytea, at_time timestamptz, trust_anchors text[])` | `boolean` | `IMMUTABLE STRICT PARALLEL SAFE` |
+
+The 2.2 functions are additive overloads with unnamed SQL arguments. The
+signing overloads require all five arguments: pass an empty password `''` for
+an unprotected key and an empty options string `''` for the defaults (two-,
+three- and four-argument calls resolve to the 2.1 overloads). Verification
+requires both `at_time` and `trust_anchors`; `NULL` in any argument returns
+`NULL` through `STRICT`.
+
+### Lifecycle and trust semantics (2.2)
+
+The 2.2 overloads apply the same parsing, options, algorithms, key selection
+and key-binding validation as 2.1, plus the following explicit policy. The
+frozen 2.1 functions never evaluate any of it.
+
+- **Explicit time.** `at_time` is converted from PostgreSQL `timestamptz` to
+  whole Unix seconds (any subsecond remainder is discarded). `infinity`,
+  `-infinity` and values that cannot be represented raise `Invalid lifecycle
+  time` (SQLSTATE `22023`). All 2.2 verification functions remain `IMMUTABLE`
+  because time and trust policy are arguments rather than hidden state.
+- **Caller-supplied trust anchors.** `trust_anchors` is a non-`NULL` array of
+  full 40-hex-character V4 primary-key fingerprints. Letter case is ignored
+  and ASCII whitespace around each entry is trimmed. A `NULL` array element,
+  an empty/whitespace-only string, a non-hex character or the wrong length
+  raises `Malformed trust anchor "<value>"` (SQLSTATE `22023`; a `NULL`
+  element reports `""`). An empty array is valid input but trusts nothing.
+  A signature is accepted only when the primary-key fingerprint of the key
+  block that contains the matching signing key appears in `trust_anchors`;
+  otherwise verification raises `Key is not trusted` (SQLSTATE `39000`).
+  Supplying a subkey fingerprint does not establish trust. Trust is never
+  inferred from self-signatures, third-party certifications, key packets or
+  PGPPR trust packets; owner trust is entirely the caller's policy.
+- **Signature validity.** A data signature must carry a creation time
+  (`Signature has no creation time` otherwise). It is not yet valid when its
+  creation time is greater than `at_time` (`Signature is not yet valid`), and
+  if it has a signature-expiration duration `D`, it is expired when
+  `at_time >= creation + D` (`Signature has expired`). A signature is valid
+  only in the half-open interval `[creation, creation + D)`; with no
+  expiration duration only the lower bound applies.
+- **Key and subkey validity.** A primary key or subkey is not yet valid when
+  `at_time < component_creation` (`Key is not yet valid`). Key expiration
+  durations are measured from the component's creation time; the component is
+  expired when `at_time >= component_creation + expiry`
+  (`Key has expired`). Both primary-key expiration and signing-subkey binding
+  expiration are enforced, and the primary lifecycle is checked before any
+  subkey.
+- **Verified self-signatures only.** Building on the 1.1.1 binding
+  validation, only cryptographically verified self-signatures can establish
+  key flags, signing capability, key or subkey expiration, or revocation.
+  Future self-signatures (creation time greater than `at_time`) are ignored
+  and expired self-signatures are excluded. If no active self-signature
+  remains, the key fails with `Key has no valid self-signature` (or
+  `Key has expired`/`Key has been revoked` when that is the reason). The
+  newest active self-signature (greatest creation time) determines the
+  component's flags and expiration; if several share that newest creation
+  time, their flags are combined and the earliest expiration applies.
+  Third-party signatures are ignored.
+- **Revocation.** Verified revocation signatures take effect at their creation
+  time: a revocation is not yet effective when `at_time < revocation_creation`
+  and is effective when `at_time >= revocation_creation`. Primary-key
+  revocations, subkey revocations and user-ID certification revocations are
+  evaluated. A revoked component raises `Key has been revoked`. Revoking a
+  non-primary user ID removes that user ID's certifications but leaves the key
+  usable if another active self-signature (a direct-key signature or a
+  non-revoked user-ID certification) remains; a key block whose only user ID
+  is revoked fails with `Key has been revoked` at and after the revocation
+  time.
+- **Unsupported revocation mechanisms fail closed.** A key block containing a
+  designated-revoker subpacket, or a revocation signature that cannot be
+  verified as a self-revocation (for example one issued by another key), is
+  rejected with `Unsupported revocation mechanism` (SQLSTATE `39000`)
+  whenever lifecycle is evaluated, regardless of `at_time`. The frozen 2.1
+  functions still do not evaluate revocation.
+- **Signing capability.** A verification signature must be made by a key
+  that is valid at `at_time` and has the signing capability: a valid primary
+  key without the signing flag raises `Key is not valid for signing`, and a
+  verification using a subkey requires that subkey's active binding to grant
+  signing capability as well. Signing with a public key, missing/multiple
+  signing keys and algorithm errors keep the 2.1 messages.
+- **Updated key blocks required.** Revocation and expiration are evaluated
+  only from packets present in the supplied key block. An old public-key block
+  exported before a revocation does not contain the revocation packet and
+  therefore cannot reveal the later revocation; it still verifies at 2.2 under
+  the old snapshot if `at_time` is after the revocation occurred elsewhere.
+  Callers must supply an up-to-date key block (including revocation
+  certificates) to enforce revocation.
+- **Detached verification errors.** For 2.2 detached verification, a
+  supported signature whose issuer matches no key in the supplied block still
+  returns `false` (as in 2.1), and a signature that matches a trusted,
+  lifecycle-valid key but fails cryptographic verification returns `false`.
+  Malformed input and unsupported signatures still raise their 2.1 errors, and
+  every lifecycle or trust-policy failure (untrusted anchor, not-yet-valid or
+  expired key/signature, revoked key, unsupported revocation, non-signing key)
+  raises an error instead of returning `false`. The signed-message functions
+  never return unverified payload bytes.
+- **Lifecycle-aware signing does not backdate.** The 2.2 signing overloads
+  validate and select the signing key (including its lifecycle) at `at_time`,
+  then produce the same signature format as 2.1. rPGP creates the signature
+  packet using the current system wall-clock time, not `at_time`; there is no
+  backdating option. In particular, a key valid at a historical `at_time` but
+  already expired at the current clock cannot produce a signature that passes
+  2.2 verification, and a signature produced at a historical `at_time` carries
+  the current creation time so it is not yet valid at that historical time.
+  `at_time` also does not add signature-expiration options.
+- **No key-status helper in 1.2.0.** A structured key-status/introspection
+  function (fingerprint, validity window, revocation/expiration reason,
+  capabilities) was considered for release 1.2.0 and deliberately omitted.
+  The 1.2.0 contract consists only of the eight overloads above; callers can
+  inspect key packets with external OpenPGP tooling or rely on the stable
+  verification errors. A future SQL version can add an introspection helper
+  without changing 2.2.
+
 ### Options
 
 Options use the same `key=value` comma-separated syntax as the contrib PGP
 functions (see [PGP options](https://www.postgresql.org/docs/current/pgcrypto.html#PGCRYPTO-PGP-ENC-FUNCS-OPTS)).
-The 2.1 parser accepts only:
+The options parser used by 2.1 and 2.2 accepts only:
 
 - `digest-algo=sha256|sha384|sha512` — hash used for the signature.
 
@@ -227,10 +363,11 @@ with SHA-1 is rejected as an unsupported digest (`22023`).
   `Corrupt key packet`. Third-party signatures are ignored and can never grant
   key flags. Secret key blocks are validated the same way from their public
   key material before any signing operation.
-- Key expiration, revocation state and owner-trust policy are **not**
-  evaluated by this SQL API; key-binding validation only proves that the
-  supplied key block itself is internally signed. Callers must enforce key
-  lifecycle and trust policy (planned for a later release).
+- The frozen 2.1 functions do **not** evaluate key expiration, revocation
+  state or owner-trust policy; key-binding validation only proves that the
+  supplied key block itself is internally signed. Callers using 2.1 must
+  enforce key lifecycle and trust policy themselves, or use the SQL 2.2
+  overloads with `at_time` and `trust_anchors`.
 
 ### Errors
 
@@ -261,6 +398,18 @@ use SQLSTATE `22023`; key, password, parsing and verification failures use
 | `39000` | `Wrong key` | no candidate key in the block matches the issuer (signed-message verify only; detached verify returns `false`) |
 | `39000` | `Signature verification failed` | payload or signature bytes do not verify (signed-message verify only; detached verify returns `false`) |
 | `39000` | `Signing failed` | rPGP failed to construct the signature/message, including detached signatures |
+| `22023` | `Invalid lifecycle time` | 2.2 `at_time` is `infinity`, `-infinity` or unrepresentable |
+| `22023` | `Malformed trust anchor "<value>"` | 2.2 `trust_anchors` entry is not 40 hex characters; `NULL` element reports `""` |
+| `39000` | `Key is not trusted` | 2.2 key block's primary fingerprint is not in `trust_anchors` |
+| `39000` | `Key is not yet valid` | 2.2 primary key or subkey creation time is after `at_time` |
+| `39000` | `Key has no valid self-signature` | 2.2 key has no active verified self-signature at `at_time` |
+| `39000` | `Key is not valid for signing` | 2.2 signing key/selected component lacks active signing capability |
+| `39000` | `Key has expired` | 2.2 primary key or subkey is at/after its expiration time |
+| `39000` | `Key has been revoked` | 2.2 primary key, subkey or sole user ID is revoked at/after its revocation time |
+| `39000` | `Unsupported revocation mechanism` | 2.2 key block contains a designated revoker or unverifiable revocation |
+| `39000` | `Signature has no creation time` | 2.2 data signature has no signature creation subpacket |
+| `39000` | `Signature is not yet valid` | 2.2 data signature creation time is after `at_time` |
+| `39000` | `Signature has expired` | 2.2 data signature is at/after its signature expiration time |
 
 ### Security notes
 
@@ -282,9 +431,13 @@ use SQLSTATE `22023`; key, password, parsing and verification failures use
   self-signatures, user-ID/user-attribute certifications, subkey bindings and
   signing-subkey back-signatures are verified, and key flags come only from
   those verified self-signatures. This prevents forged or unsigned subkeys /
-  identities from being attached to another key. It does not establish key
-  expiry, revocation status or owner trust; callers remain responsible for
-  key lifecycle and trust policy.
+  identities from being attached to another key. The frozen 2.1 functions do
+  not evaluate key expiry, revocation or owner trust; use the SQL 2.2
+  overloads with `at_time` and caller-supplied `trust_anchors` for that
+  policy. 2.2 evaluates expiration and revocation only from verified
+  self-signatures and revocation packets present in the supplied key block,
+  fails closed on designated revokers/unsupported revocation mechanisms, and
+  cannot detect a revocation absent from an old exported key block.
 - Signature verification does not release payload bytes until verification
   succeeds. Verification is delegated to rPGP/RustCrypto primitives; local
   packet parsing, key selection, checksum/MDC comparisons and legacy bigint
@@ -344,6 +497,16 @@ text signature:
 | `gpg-ecdsa-p521.sig` | `ecdsa-p521.sec.gpg` P-521 | SHA-512 | `GnuPG ECDSA P-521\n` |
 | `gpg-dsa2048.sig` | `dsa2048-verify.sec.gpg` DSA 2048 | SHA-256 (verify-only) | `GnuPG DSA verify\n` |
 
+`tests/keys/lifecycle-*` adds deterministic lifecycle fixtures generated by
+GnuPG under `--faked-system-time` at fixed timestamps: a valid control key, an
+expired primary key, an expired signing subkey, an expired signature, a
+revoked primary key, a revoked signing subkey, a revoked user ID (including a
+derived block whose only user ID is revoked and old blocks without revocation
+packets) and a designated-revoker fixture. The table, fixed timestamps,
+fingerprints and regeneration commands are in `tests/keys/README.md`. They
+cover 2.2 boundary checks plus the old-key-block caveat and fail-closed
+designated-revoker behaviour.
+
 Both directions are exercised:
 
 - Unit tests and `pg_test` verify the committed GnuPG fixtures with our
@@ -360,7 +523,12 @@ Both directions are exercised:
   `pgp_sign_detached_bytea` sign fresh messages/signatures which
   `gpg --decrypt` or `gpg --verify sig data` must verify (protected and
   unprotected keys, UTF-8 text, binary payloads, signing subkey and configured
-  digests). The script runs in CI on PostgreSQL 15–19.
+  digests). It also exercises the SQL 2.2 lifecycle API: GnuPG signatures made
+  under `--faked-system-time` verify with explicit times and trust anchors,
+  signature/signature-expiration boundaries, untrusted and malformed anchors,
+  revoked-key and designated-revoker failures, the old-key-block caveat and
+  2.1 lifecycle-blind compatibility, plus explicit-time 2.2 signatures
+  verified by GnuPG. The script runs in CI on PostgreSQL 15–19.
 
 The keys and the commands used to regenerate the key corpus are documented in
 `tests/keys/README.md`.
@@ -394,8 +562,9 @@ Findings:
   (`subkey.signatures`), which is enough to select the primary key or a
   signing subkey and reject encryption-only/ambiguous keys.
 - rPGP does not check key expiration, revocation or trust during data
-  signature verification; these are out of scope for the SQL API and are
-  documented above.
+  signature verification; the SQL 2.2 lifecycle evaluation is implemented in
+  `src/pgp/sign.rs` from verified self-signatures, and the frozen 2.1 SQL API
+  remains lifecycle-blind as documented above.
 - Wrong-password and corrupt-secret-key errors from rPGP are generic (`IO
   error: invalid input`). The SQL layer validates secret-key protection
   itself (as the existing key parser already does for contrib parity) and maps
@@ -425,6 +594,11 @@ remain ours, consistent with the existing PGP implementation.
 7. Cryptographic key-binding validation and negative regression fixtures
    (primary self-signature, user certifications, subkey bindings,
    back-signatures). **(released as v1.1.1 on 2026-12-20)**
+8. Lifecycle-aware SQL 2.2 overloads: explicit time, caller trust anchors,
+   signature/key/subkey expiration, primary/subkey/user-ID revocation,
+   fail-closed designated revokers, deterministic GnuPG fixtures and tests.
+   Key-status introspection helper deliberately omitted. **(released as
+   v1.2.0 on 2026-12-20)**
 
 Each slice updates this document if it changes a decision, and updates the
 checklist in `TODO.md`.

@@ -413,3 +413,214 @@ detach_fixture 6732FC11BECBC09F4608BA0F28518ECD4CDBABA8 '' SHA512 \
 detach_fixture 170D2063D839F77F63CF472FBFA604F5E1F8985B '' SHA256 \
     $'GnuPG DSA verify\n' tests/detached/gpg-dsa2048.sig
 ```
+
+## Lifecycle fixtures (SQL 2.2)
+
+These fixtures exercise explicit-time signature/key expiration and revocation
+in the lifecycle-aware SQL 2.2 API. All key generations, certifications,
+revocations and signatures were made with GnuPG `--faked-system-time` at
+fixed Unix timestamps, so their OpenPGP creation/revocation/expiration times
+are deterministic. The key material itself is random and these committed
+files are the test corpus.
+
+| File prefix | Scenario | Primary fingerprint | Expected lifecycle |
+| --- | --- | --- | --- |
+| `lifecycle-control` | no expiry, not revoked | `295F44C997A36054D83CEF79F0834C7C7C189CF7` | valid from `T0` |
+| `lifecycle-expired-key` | primary expires at `T0 + 1d` | `0A3E333C95EB3F3E2D6E1A29D7ACFF02F4CA3C9F` | expired at `T0 + 1d` |
+| `lifecycle-expired-subkey` | cert-only primary; signing subkey expires at `T0 + 1d` | `80ACFEC86E57B39DBAB7E394AC52E43A8B28ECDA` (subkey `8C71B8B51A20A89CB6E5E090D6282482197548FA`) | expired at `T0 + 1d` |
+| `lifecycle-expired-signature` | control key, `--default-sig-expire 1d` | `295F44C997A36054D83CEF79F0834C7C7C189CF7` | signature expired at `T0 + 1h + 1d` |
+| `lifecycle-revoked-key` | primary revoked at `T0 + 2h` | `B49C6F436E9826130826C762101ADF9F6C0004E7` | revoked from `T0 + 2h` |
+| `lifecycle-revoked-subkey` | signing subkey revoked at `T0 + 2h` | `F7B5EC41968E875CE4D045A71E727920291496AB` | revoked from `T0 + 2h` |
+| `lifecycle-revoked-uid` | second UID revoked at `T0 + 2h` | `F84C21A75F84A9C89CAF816E884ED17A870CB4F0` | primary remains valid through the first UID |
+| `lifecycle-designated-revoker` | designated-revoker subpacket present | `7DE4679358958404FDF72A529D4BAD522C9B79C9` | unsupported revocation fails closed |
+
+Fixed times: `T0=1735689600` (2025-01-01 00:00:00 UTC), signatures made at
+`TSIGN=1735693200` (`T0 + 1h`), revocations made at `TREV=1735696800`
+(`T0 + 2h`), key expiry `T0 + 1d` = `1735776000`, signature expiry
+`TSIGN + 1d` = `1735779600`. Each `*.bin` is a
+binary signed message over `lifecycle payload <prefix>\n`; each `*.sig` is the
+matching detached signature over the same text. Secret keys are unprotected.
+
+Regeneration script (produces a work directory; copy the `.bin`, `.sig`,
+`.pub.gpg` and `.sec.gpg` files into `tests/keys/`):
+
+```bash
+set -euo pipefail
+export GNUPGHOME=$(mktemp -d)
+chmod 700 "$GNUPGHOME"
+trap 'gpgconf --homedir "$GNUPGHOME" --kill gpg-agent >/dev/null 2>&1 || true; rm -rf "$GNUPGHOME"' EXIT
+
+T0=1735689600
+TSIGN=$((T0 + 3600))
+TREV=$((T0 + 7200))
+WORK=/tmp/lifecycle-fixtures
+rm -rf "$WORK" && mkdir -p "$WORK"
+
+fpr_of() { gpg --batch --with-colons --list-keys "$1" | awk -F: '/^fpr:/{print $10; exit}'; }
+subfpr_of() { gpg --batch --with-colons --list-keys "$1" | awk -F: '/^sub:/{f=1} /^fpr:/ && f {print $10; exit}'; }
+genkey() { # uid expire
+  gpg --batch --pinentry-mode loopback --passphrase '' --faked-system-time "${T0}!" \
+      --quick-gen-key "$1" ed25519 sign,cert "${2:-never}"
+}
+sign_both() { # prefix fpr
+  local prefix=$1 fpr=$2
+  printf 'lifecycle payload %s\n' "$prefix" > "$WORK/$prefix.txt"
+  gpg --batch --yes --pinentry-mode loopback --passphrase '' --faked-system-time "${TSIGN}!" \
+      --digest-algo SHA256 --local-user "$fpr!" --output "$WORK/$prefix.bin" --sign "$WORK/$prefix.txt"
+  gpg --batch --yes --pinentry-mode loopback --passphrase '' --faked-system-time "${TSIGN}!" \
+      --digest-algo SHA256 --local-user "$fpr!" --output "$WORK/$prefix.sig" --detach-sign "$WORK/$prefix.txt"
+}
+
+# Control (no expiry, not revoked).
+genkey 'Lifecycle Control <control@example.org>'
+fpr_c=$(fpr_of control@example.org)
+sign_both lifecycle-control "$fpr_c"
+gpg --export "$fpr_c" > "$WORK/lifecycle-control.pub.gpg"
+gpg --batch --pinentry-mode loopback --passphrase '' --export-secret-keys "$fpr_c" > "$WORK/lifecycle-control.sec.gpg"
+
+# Expired primary key (1 day).
+genkey 'Lifecycle Expired Key <expkey@example.org>' 1d
+fpr_e=$(fpr_of expkey@example.org)
+sign_both lifecycle-expired-key "$fpr_e"
+gpg --export "$fpr_e" > "$WORK/lifecycle-expired-key.pub.gpg"
+gpg --batch --pinentry-mode loopback --passphrase '' --export-secret-keys "$fpr_e" > "$WORK/lifecycle-expired-key.sec.gpg"
+
+# Cert-only primary with a signing subkey that expires in 1 day.
+gpg --batch --pinentry-mode loopback --passphrase '' --faked-system-time "${T0}!" \
+    --quick-gen-key 'Lifecycle Expired Subkey <expsub@example.org>' ed25519 cert never
+fpr_es=$(fpr_of expsub@example.org)
+gpg --batch --pinentry-mode loopback --passphrase '' --faked-system-time "${T0}!" \
+    --quick-add-key "$fpr_es" ed25519 sign 1d
+sub_es=$(subfpr_of "$fpr_es")
+sign_both lifecycle-expired-subkey "$sub_es"
+gpg --export "$fpr_es" > "$WORK/lifecycle-expired-subkey.pub.gpg"
+gpg --batch --pinentry-mode loopback --passphrase '' --export-secret-keys "$fpr_es" > "$WORK/lifecycle-expired-subkey.sec.gpg"
+
+# Expired signature (control key, --default-sig-expire 1d).
+printf 'lifecycle payload expired-signature\n' > "$WORK/lifecycle-expired-signature.txt"
+gpg --batch --yes --pinentry-mode loopback --passphrase '' --faked-system-time "${TSIGN}!" \
+    --default-sig-expire 1d --digest-algo SHA256 --local-user "$fpr_c!" \
+    --output "$WORK/lifecycle-expired-signature.bin" --sign "$WORK/lifecycle-expired-signature.txt"
+gpg --batch --yes --pinentry-mode loopback --passphrase '' --faked-system-time "${TSIGN}!" \
+    --default-sig-expire 1d --digest-algo SHA256 --local-user "$fpr_c!" \
+    --output "$WORK/lifecycle-expired-signature.sig" --detach-sign "$WORK/lifecycle-expired-signature.txt"
+
+# Revoked primary key (old public block exported before revocation).
+genkey 'Lifecycle Revoked Key <revkey@example.org>'
+fpr_r=$(fpr_of revkey@example.org)
+sign_both lifecycle-revoked-key "$fpr_r"
+gpg --batch --yes --pinentry-mode loopback --passphrase '' --faked-system-time "${T0}!" \
+    --export "$fpr_r" > "$WORK/lifecycle-revoked-key-old.pub.gpg"
+printf 'revkey\ny\n0\nkey rotated\n\ny\nsave\n' | gpg --batch --yes --pinentry-mode loopback --passphrase '' \
+    --faked-system-time "${TREV}!" --command-fd 0 --edit-key "$fpr_r" > "$WORK/revkey.log" 2>&1
+gpg --export "$fpr_r" > "$WORK/lifecycle-revoked-key.pub.gpg"
+gpg --batch --pinentry-mode loopback --passphrase '' --export-secret-keys "$fpr_r" > "$WORK/lifecycle-revoked-key.sec.gpg"
+
+# Revoked signing subkey (old public block exported before revocation).
+gpg --batch --pinentry-mode loopback --passphrase '' --faked-system-time "${T0}!" \
+    --quick-gen-key 'Lifecycle Revoked Subkey <revsub@example.org>' ed25519 cert never
+fpr_rs=$(fpr_of revsub@example.org)
+gpg --batch --pinentry-mode loopback --passphrase '' --faked-system-time "${T0}!" \
+    --quick-add-key "$fpr_rs" ed25519 sign never
+sub_rs=$(subfpr_of "$fpr_rs")
+sign_both lifecycle-revoked-subkey "$sub_rs"
+gpg --batch --yes --pinentry-mode loopback --passphrase '' --faked-system-time "${T0}!" \
+    --export "$fpr_rs" > "$WORK/lifecycle-revoked-subkey-old.pub.gpg"
+printf 'key 1\nrevkey\ny\n0\nsubkey rotated\n\ny\nsave\n' | gpg --batch --yes --pinentry-mode loopback --passphrase '' \
+    --faked-system-time "${TREV}!" --command-fd 0 --edit-key "$fpr_rs" > "$WORK/revsub.log" 2>&1
+gpg --export "$fpr_rs" > "$WORK/lifecycle-revoked-subkey.pub.gpg"
+gpg --batch --pinentry-mode loopback --passphrase '' --export-secret-keys "$fpr_rs" > "$WORK/lifecycle-revoked-subkey.sec.gpg"
+
+# Second user ID; the "revoked-uid" block has that UID revoked while the
+# primary UID remains valid.
+genkey 'Lifecycle Revoked UID <revuid@example.org>'
+fpr_u=$(fpr_of revuid@example.org)
+gpg --batch --pinentry-mode loopback --passphrase '' --faked-system-time "${T0}!" \
+    --quick-add-uid "$fpr_u" 'Lifecycle Secondary UID <revuid2@example.org>'
+sign_both lifecycle-revoked-uid "$fpr_u"
+gpg --batch --yes --pinentry-mode loopback --passphrase '' --faked-system-time "${TREV}!" \
+    --quick-revoke-uid "$fpr_u" 'Lifecycle Secondary UID <revuid2@example.org>'
+gpg --export "$fpr_u" > "$WORK/lifecycle-revoked-uid.pub.gpg"
+gpg --batch --pinentry-mode loopback --passphrase '' --export-secret-keys "$fpr_u" > "$WORK/lifecycle-revoked-uid.sec.gpg"
+```
+
+The designated-revoker fixture is generated with a separate revoker key and a
+designated-revoker subpacket on the target key:
+
+```bash
+T0=1735689600
+TSIGN=$((T0 + 3600))
+WORK=/tmp/lifecycle-fixtures
+gpg --batch --pinentry-mode loopback --passphrase '' --faked-system-time "${T0}!" \
+    --quick-gen-key 'Lifecycle Revoker <revoker@example.org>' ed25519 sign,cert never
+rev=$(fpr_of revoker@example.org)
+gpg --batch --pinentry-mode loopback --passphrase '' --faked-system-time "${T0}!" \
+    --quick-gen-key 'Lifecycle Designated Revoker <desigrev@example.org>' ed25519 sign,cert never
+tgt=$(fpr_of desigrev@example.org)
+printf 'addrevoker\n%s\ny\nsave\n' "$rev" | gpg --batch --yes --pinentry-mode loopback \
+    --passphrase '' --faked-system-time "${T0}!" --command-fd 0 --edit-key "$tgt" >/dev/null 2>&1
+gpg --export "$tgt" > "$WORK/lifecycle-designated-revoker.pub.gpg"
+printf 'lifecycle payload lifecycle-designated-revoker\n' > "$WORK/lifecycle-designated-revoker.txt"
+gpg --batch --yes --pinentry-mode loopback --passphrase '' --faked-system-time "${TSIGN}!" \
+    --digest-algo SHA256 --local-user "$tgt!" \
+    --output "$WORK/lifecycle-designated-revoker.sig" --detach-sign "$WORK/lifecycle-designated-revoker.txt"
+gpg --batch --yes --pinentry-mode loopback --passphrase '' --faked-system-time "${TSIGN}!" \
+    --digest-algo SHA256 --local-user "$tgt!" \
+    --output "$WORK/lifecycle-designated-revoker.bin" --sign "$WORK/lifecycle-designated-revoker.txt"
+```
+
+The revoked-UID `-only` and `-old` variants are derived by splicing packets
+from `lifecycle-revoked-uid.pub.gpg` (they are not separate GnuPG exports):
+
+- `lifecycle-revoked-uid-only.pub.gpg`: primary packet + secondary UID packet +
+  its 0x30 certification-revocation signature + its original 0x13
+  certification (packets 0, 3, 4, 5). It is a key block whose only UID is
+  revoked.
+- `lifecycle-revoked-uid-old.pub.gpg`: the same packets without the 0x30
+  revocation packet (packets 0, 3, 5), modelling an old key block exported
+  before the revocation.
+
+```python
+from pathlib import Path
+
+def split_packets(data):
+    out, i = [], 0
+    while i < len(data):
+        start, first = i, data[i]
+        i += 1
+        if first & 0x40:
+            tag = first & 0x3F
+            l = data[i]; i += 1
+            if l < 192:
+                ln = l
+            elif l < 224:
+                ln = ((l - 192) << 8) + data[i] + 192; i += 1
+            elif l == 255:
+                ln = int.from_bytes(data[i:i + 4], "big"); i += 4
+            else:
+                raise ValueError("partial body length")
+            i += ln
+        else:
+            tag = (first >> 2) & 0x0F
+            lt = first & 3
+            if lt == 0:
+                ln = data[i]; i += 1
+            elif lt == 1:
+                ln = int.from_bytes(data[i:i + 2], "big"); i += 2
+            elif lt == 2:
+                ln = int.from_bytes(data[i:i + 4], "big"); i += 4
+            else:
+                ln = len(data) - i
+            i += ln
+        out.append((tag, data[start:i]))
+    return out
+
+keys = Path("tests/keys")
+packets = split_packets((keys / "lifecycle-revoked-uid.pub.gpg").read_bytes())
+(keys / "lifecycle-revoked-uid-only.pub.gpg").write_bytes(
+    b"".join(packets[i][1] for i in (0, 3, 4, 5))
+)
+(keys / "lifecycle-revoked-uid-old.pub.gpg").write_bytes(
+    b"".join(packets[i][1] for i in (0, 3, 5))
+)
+```

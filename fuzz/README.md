@@ -1,7 +1,7 @@
 # Fuzzing the signing/verification parsers
 
-These libFuzzer targets exercise the parsing entry points behind the SQL 2.1
-verification API without needing a PostgreSQL server:
+These libFuzzer targets exercise the parsing entry points behind the SQL
+2.1/2.2 verification API without needing a PostgreSQL server:
 
 | Target | Entry point | What it exercises |
 | --- | --- | --- |

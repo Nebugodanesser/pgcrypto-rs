@@ -29,8 +29,8 @@ fi
 [[ -n ${PGUSER:-} ]] && psql+=(-U "$PGUSER")
 
 sharedir=$("${PG_CONFIG:-pg_config}" --sharedir)
-if grep -q 'FUNCTION tests\.' "$sharedir/extension/pgcrypto--2.1.sql" 2>/dev/null; then
-    echo "error: $sharedir/extension/pgcrypto--2.1.sql is a test build" >&2
+if grep -q 'FUNCTION tests\.' "$sharedir/extension/pgcrypto--2.2.sql" 2>/dev/null; then
+    echo "error: $sharedir/extension/pgcrypto--2.2.sql is a test build" >&2
     echo "       run 'cargo pgrx install' before this script" >&2
     exit 1
 fi

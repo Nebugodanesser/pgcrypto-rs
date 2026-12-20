@@ -255,6 +255,54 @@ pub(crate) fn signing(err: crate::pgp::SignError) -> ! {
             PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
             "Signing failed".to_owned(),
         ),
+        SignError::InvalidTime => (
+            PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
+            "Invalid lifecycle time".to_owned(),
+        ),
+        SignError::InvalidTrustAnchor(value) => (
+            PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
+            format!("Malformed trust anchor \"{value}\""),
+        ),
+        SignError::UntrustedKey => (
+            PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+            "Key is not trusted".to_owned(),
+        ),
+        SignError::KeyNotYetValid => (
+            PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+            "Key is not yet valid".to_owned(),
+        ),
+        SignError::KeyNotValid => (
+            PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+            "Key has no valid self-signature".to_owned(),
+        ),
+        SignError::KeyNotSigning => (
+            PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+            "Key is not valid for signing".to_owned(),
+        ),
+        SignError::KeyExpired => (
+            PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+            "Key has expired".to_owned(),
+        ),
+        SignError::KeyRevoked => (
+            PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+            "Key has been revoked".to_owned(),
+        ),
+        SignError::UnsupportedRevocation => (
+            PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+            "Unsupported revocation mechanism".to_owned(),
+        ),
+        SignError::SignatureMissingCreationTime => (
+            PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+            "Signature has no creation time".to_owned(),
+        ),
+        SignError::SignatureNotYetValid => (
+            PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+            "Signature is not yet valid".to_owned(),
+        ),
+        SignError::SignatureExpired => (
+            PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+            "Signature has expired".to_owned(),
+        ),
     };
     ereport!(ERROR, code, message);
 }

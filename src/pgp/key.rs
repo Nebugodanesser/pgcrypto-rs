@@ -81,6 +81,8 @@ pub(crate) struct PublicKey {
     pub(crate) algorithm: u8,
     pub(crate) key_id: [u8; 8],
     pub(crate) fingerprint: [u8; 20],
+    /// V4 key creation timestamp (seconds since the Unix epoch).
+    pub(crate) created_at: u32,
     /// Length of the public part inside the packet body. Used to rebuild a
     /// public key packet from a secret key packet for verification.
     pub(crate) public_len: usize,
@@ -157,8 +159,13 @@ pub(crate) fn parse_public(body: &[u8]) -> Result<PublicKey, Error> {
     if reader.byte()? != 4 {
         return Err(Error::NotV4Key);
     }
-    // Creation time; only its bytes matter for the fingerprint.
-    reader.bytes(4)?;
+    // Creation time; included in the fingerprint material.
+    let created_at = u32::from_be_bytes(
+        reader
+            .bytes(4)?
+            .try_into()
+            .expect("4-byte key creation timestamp"),
+    );
     let algorithm = reader.byte()?;
 
     let (material, can_encrypt) = match algorithm {
@@ -223,6 +230,7 @@ pub(crate) fn parse_public(body: &[u8]) -> Result<PublicKey, Error> {
         algorithm,
         key_id,
         fingerprint,
+        created_at,
         public_len,
         can_encrypt,
         material,

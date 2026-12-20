@@ -1,14 +1,17 @@
 # pgcrypto (Rust) — project checklist
 
 Target: drop-in `pgcrypto` replacement, MIT, pure Rust where possible, pgrx 0.20.1,
-PostgreSQL 15–19, install/upgrade scripts `1.3`, `1.4`, `2.0`, `2.1`.
+PostgreSQL 15–19, install/upgrade scripts `1.3`, `1.4`, `2.0`, `2.1`, `2.2`.
 Released `1.1.0` uses SQL version `2.1` and adds the extension-only OpenPGP
 signing API; `2.0` stays frozen and contrib-compatible (37 functions).
 Released `1.1.1` is a security fix on SQL `2.1` that adds cryptographic
 key-binding validation; SQL `2.1` keeps the same 53 functions and attributes.
-Previous releases (`1.0.0`, `1.0.1`) use SQL version `2.0`; see "Signing and
-verification — 1.1.0", "1.1.1 — key-binding verification" and the planned
-"1.2.0 — expiration, revocation and trust policy" below.
+Released `1.2.0` uses SQL version `2.2` (61 functions), adding eight
+lifecycle-aware overloads for expiration, revocation and caller-supplied trust
+policy; SQL `2.1` stays frozen at 53 lifecycle-blind functions and SQL `2.0`
+at 37 contrib functions. Previous releases (`1.0.0`, `1.0.1`) use SQL version
+`2.0`; see "Signing and verification — 1.1.0", "1.1.1 — key-binding
+verification" and "1.2.0 — expiration, revocation and trust policy" below.
 
 ## Resume after a reboot / power loss (updated 2026-12-16)
 
@@ -500,61 +503,80 @@ Security fix for SQL 2.1; no SQL catalogue, volatility or compatibility change.
       deb/rpm metadata reports `1.1.1`; scripts include SQL `2.1` and the frozen
       2.0/1.4/1.3 set)
 
-## Expiration, revocation and trust policy — 1.2.0 (planned)
+## Expiration, revocation and trust policy — 1.2.0 (complete)
 
-Next stage after the 1.1.1 key-binding security fix. The 1.1.1 validation
-proves that a supplied key block is internally signed; it deliberately does
-not evaluate key lifecycle or trust. Owner trust is not derivable from a
-portable OpenPGP key block and must be explicit caller-supplied policy.
+Released `1.2.0` on the SQL 2.2 contract after the 1.1.1 key-binding security
+fix. The 1.1.1 validation proves that a supplied key block is internally
+signed; 2.2 adds explicit-time lifecycle evaluation and explicit
+caller-supplied trust anchors. Owner trust is not derivable from a portable
+OpenPGP key block and is never inferred.
 
 ### Design
 
-- [ ] Decide the SQL contract and versioning before coding: the 2.1
-      verification functions are `IMMUTABLE` and take no time or policy input,
-      so expiration/revocation evaluation needs explicit time semantics (for
-      example an `at_time` argument or a new documented SQL version/overloads)
-      without silently changing the 2.1 behaviour
-- [ ] Define how supplied key blocks and revocation certificates are trusted;
+- [x] Decide the SQL contract and versioning before coding: chose additive SQL
+      `2.2` overloads with a final `at_time timestamptz` (signing and
+      verification) and final `trust_anchors text[]` (verification) while
+      keeping the 2.1 functions `IMMUTABLE` and lifecycle-blind. SQL 2.0 stays
+      at 37 functions, 2.1 at 53, and 2.2 has 61 functions.
+- [x] Define how supplied key blocks and revocation certificates are trusted;
       require an updated key block carrying the revocation packet and document
-      that an old key block cannot reveal later revocations
-- [ ] Define caller-supplied trust policy (accepted trust anchors/key IDs or
-      fingerprints); do not attempt to infer owner trust from key packets or
-      trust packets
-- [ ] Decide whether to expose a key-status/introspection helper (fingerprint,
-      validity at time, revocation/expiration reason, capabilities) in addition
-      to signature verification
+      that an old key block cannot reveal later revocations (`KeyRevoked` /
+      old-snapshot verification tests).
+- [x] Define caller-supplied trust policy as full 40-hex V4 primary
+      fingerprints in `trust_anchors` (case-insensitive, ASCII whitespace
+      trimmed); malformed entries raise `22023`, an empty or non-matching list
+      raises `Key is not trusted` (`39000`). Trust is never inferred from key
+      packets or trust packets.
+- [x] Decide whether to expose a key-status/introspection helper: deliberately
+      omitted from 1.2.0; the release exposes only the eight overloads above
+      and documents that a future SQL version can add introspection without
+      changing 2.2.
 
 ### Key lifecycle evaluation
 
-- [ ] Evaluate verified self-signature expiration (`signature_expiration_time`),
-      key expiration (`key_expiration_time`) and subkey binding expiration;
-      enforce the selected signature/binding creation time at the verification
-      time
-- [ ] Evaluate primary key revocation, subkey revocation and certification
-      revocation signatures; decide hard vs soft revocation and avoid
-      accepting revoked components; check rPGP 0.22.1 limitations (notably
-      designated revokers) and reject or document unsupported cases
-- [ ] Keep binding verification from 1.1.1 as the prerequisite: only verified
+- [x] Evaluate verified self-signature expiration
+      (`signature_expiration_time`), key expiration (`key_expiration_time`)
+      and subkey binding expiration; enforce signature creation validity,
+      signature expiration and component creation/expiration boundaries.
+- [x] Evaluate primary key revocation, subkey revocation and certification
+      revocation signatures; answer hard vs soft revocation by rejecting
+      revoked components, and fail closed with `Unsupported revocation
+      mechanism` for designated revokers and unverifiable revocation
+      mechanisms. Revoking a non-primary user ID leaves the key usable through
+      another active self-signature; a block whose only UID is revoked fails
+      as `Key has been revoked` from the revocation time.
+- [x] Keep binding verification from 1.1.1 as the prerequisite: only verified
       self-signatures can establish flags, capabilities, expiration or
-      revocation
-- [ ] Ensure verification fails closed with stable error/status semantics and
-      never returns payload bytes for an expired/revoked/untrusted key
+      revocation (future self-signatures ignored, expired excluded, newest
+      active self-signature selected).
+- [x] Ensure verification fails closed with stable error/status semantics and
+      never returns payload bytes for an expired/revoked/untrusted key;
+      detached 2.2 policy failures raise errors rather than returning `false`.
+- [x] Lifecycle-aware signing validates/selects the key at `at_time` without
+      backdating: rPGP signs with current wall-clock time and this caveat is
+      documented.
 
 ### Tests, fixtures and documentation
 
-- [ ] Generate deterministic fixtures with GnuPG `--faked-system-time` (or
-      equivalent): expired key, expired signing subkey, expired signature,
-      revoked primary key, revoked signing subkey, revoked user ID and
-      non-revoked control; document regeneration in `tests/keys/README.md`
-- [ ] Add unit/`pg_test` boundary tests around creation/expiration times,
+- [x] Generate deterministic fixtures with GnuPG `--faked-system-time`:
+      expired key, expired signing subkey, expired signature, revoked primary
+      key, revoked signing subkey, revoked user ID (plus derived revoked-UID
+      only/old blocks) and non-revoked control, plus designated-revoker
+      fail-closed fixture; document regeneration and packet-slicing in
+      `tests/keys/README.md`.
+- [x] Add unit/`pg_test` boundary tests around creation/expiration times,
       caller trust-anchor success/failure and old-key-block revocation caveats;
-      extend GnuPG interop where supported
-- [ ] Update `docs/signing.md`, `SECURITY.md`, `README.md`, `CHANGELOG.md` and
-      `TODO.md`; keep SQL `2.0` frozen at 37 functions and document the SQL
-      version/function count for 1.2.0
-- [ ] Run fmt/clippy/unit/`pgrx` tests and release `1.2.0` (Brainpool, RFC 9580
-      v6 keys, post-quantum algorithms and PostgreSQL 20 remain out of scope
-      for 1.x)
+      extend GnuPG interop with lifecycle fixtures and explicit-time/trust
+      policy checks.
+- [x] Update `docs/signing.md`, `SECURITY.md`, `README.md`, `CHANGELOG.md`,
+      `CONTRIBUTING.md`, `fuzz/README.md` and `TODO.md`; keep SQL `2.0` frozen
+      at 37 functions, SQL `2.1` frozen at 53 functions and document SQL 2.2
+      with 61 functions.
+- [x] Run fmt/clippy/unit/`pgrx` tests (PG 17 and PG 19), upgrade scripts,
+      GnuPG interop, release smoke SQL, package contents and fixture
+      regeneration locally (Brainpool, RFC 9580 v6 keys, post-quantum
+      algorithms and PostgreSQL 20 remain out of scope for 1.x)
+- [~] Commit, push, tag and verify the `1.2.0` release assets/CI
 
 ## Cross-version verification
 

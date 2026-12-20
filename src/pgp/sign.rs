@@ -1,4 +1,4 @@
-//! OpenPGP signing and verification for the extension-only 2.1 API.
+//! OpenPGP signing and verification for the extension-only 2.1/2.2 API.
 //!
 //! rPGP implements the public-key operations (Ed25519, RSA and ECDSA) and
 //! packet parsing. This module owns the parts that are part of the extension
@@ -67,6 +67,20 @@ pub(crate) enum SignError {
     WrongKey,
     SignatureMismatch,
     SigningFailed,
+
+    // Explicit lifecycle and trust policy (SQL 2.2).
+    InvalidTime,
+    InvalidTrustAnchor(String),
+    UntrustedKey,
+    KeyNotYetValid,
+    KeyNotValid,
+    KeyNotSigning,
+    KeyExpired,
+    KeyRevoked,
+    UnsupportedRevocation,
+    SignatureMissingCreationTime,
+    SignatureNotYetValid,
+    SignatureExpired,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -179,10 +193,87 @@ struct RawKeyPacket {
     can_sign: bool,
 }
 
+/// Lifecycle metadata extracted from a cryptographically verified
+/// self-signature or revocation signature. All timestamps are Unix seconds.
+#[derive(Clone, Debug)]
+struct VerifiedSig {
+    created: Option<i64>,
+    signature_expiration: Option<u32>,
+    key_expiration: Option<u32>,
+    can_sign: bool,
+}
+
+impl VerifiedSig {
+    fn from_signature(signature: &Signature) -> Self {
+        Self {
+            created: signature
+                .created()
+                .map(|timestamp| i64::from(timestamp.as_secs())),
+            signature_expiration: signature
+                .signature_expiration_time()
+                .and_then(|duration| duration.as_secs()),
+            key_expiration: signature
+                .key_expiration_time()
+                .and_then(|duration| duration.as_secs()),
+            can_sign: signature.key_flags().sign(),
+        }
+    }
+
+    fn created(&self) -> Result<i64, SignError> {
+        self.created.ok_or(SignError::CorruptKey)
+    }
+
+    fn is_future(&self, at_time: i64) -> Result<bool, SignError> {
+        Ok(self.created()? > at_time)
+    }
+
+    fn is_signature_expired(&self, at_time: i64) -> Result<bool, SignError> {
+        let created = self.created()?;
+        let Some(duration) = self.signature_expiration else {
+            return Ok(false);
+        };
+        let expires = created
+            .checked_add(i64::from(duration))
+            .ok_or(SignError::CorruptKey)?;
+        Ok(at_time >= expires)
+    }
+
+    fn key_expires_at(&self, component_created: i64) -> Result<Option<i64>, SignError> {
+        match self.key_expiration {
+            Some(duration) => component_created
+                .checked_add(i64::from(duration))
+                .map(Some)
+                .ok_or(SignError::CorruptKey),
+            None => Ok(None),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct ValidatedUser {
+    certifications: Vec<VerifiedSig>,
+    revocations: Vec<VerifiedSig>,
+}
+
+#[derive(Clone)]
+struct ValidatedSubkey {
+    packet: RawKeyPacket,
+    bindings: Vec<VerifiedSig>,
+    revocations: Vec<VerifiedSig>,
+}
+
 #[derive(Clone)]
 struct RawKeyBlock {
     primary: RawKeyPacket,
-    subkeys: Vec<RawKeyPacket>,
+    /// Verified direct-key self-signatures (`0x1F`) on the primary key.
+    primary_direct: Vec<VerifiedSig>,
+    /// Verified primary-key revocations (`0x20`).
+    primary_revocations: Vec<VerifiedSig>,
+    users: Vec<ValidatedUser>,
+    subkeys: Vec<ValidatedSubkey>,
+    /// A revocation mechanism we cannot evaluate (for example a designated
+    /// revoker, or a revocation signature we could not verify as self-issued).
+    unsupported_revocation: bool,
 }
 
 struct ParsedUser {
@@ -312,6 +403,9 @@ fn validate_key_block(block: ParsedKeyBlock) -> Result<RawKeyBlock, SignError> {
     let primary_key = parse_rpgp_primary(&primary)?;
     let mut primary_has_positive_self_signature = false;
     let mut primary_can_sign = false;
+    let mut primary_direct = Vec::new();
+    let mut primary_revocations = Vec::new();
+    let mut unsupported_revocation = false;
 
     for signature in &primary_signatures {
         let Some(typ) = signature.typ() else {
@@ -321,18 +415,37 @@ fn validate_key_block(block: ParsedKeyBlock) -> Result<RawKeyBlock, SignError> {
             continue;
         }
         if !signature_may_be_self(signature, &primary_key) {
+            if typ == SignatureType::KeyRevocation {
+                // A revocation issued by another key can only be valid via a
+                // designated revoker, which rPGP 0.22.1 does not verify for
+                // us. Fail closed in lifecycle-aware verification.
+                unsupported_revocation = true;
+            }
             continue;
         }
         let valid =
             check_self_signature(signature, &primary_key, signature.verify_key(&primary_key))?;
-        if valid && typ == SignatureType::Key {
+        if !valid {
+            if typ == SignatureType::KeyRevocation {
+                unsupported_revocation = true;
+            }
+            continue;
+        }
+        if signature.revocation_key().is_some() {
+            unsupported_revocation = true;
+        }
+        if typ == SignatureType::Key {
             primary_has_positive_self_signature = true;
             if signature.key_flags().sign() {
                 primary_can_sign = true;
             }
+            primary_direct.push(VerifiedSig::from_signature(signature));
+        } else {
+            primary_revocations.push(VerifiedSig::from_signature(signature));
         }
     }
 
+    let mut validated_users = Vec::with_capacity(users.len());
     for user in users {
         let tag = match user.tag {
             TAG_USER_ID => Tag::UserId,
@@ -357,6 +470,7 @@ fn validate_key_block(block: ParsedKeyBlock) -> Result<RawKeyBlock, SignError> {
             _ => return Err(SignError::CorruptKey),
         };
         let mut has_positive_certification = false;
+        let mut validated_user = ValidatedUser::default();
         for signature in &user.signatures {
             let Some(typ) = signature.typ() else {
                 continue;
@@ -376,17 +490,31 @@ fn validate_key_block(block: ParsedKeyBlock) -> Result<RawKeyBlock, SignError> {
                 }
             };
             let valid = check_self_signature(signature, &primary_key, result)?;
-            if valid && is_positive_certification(typ) {
+            if !valid {
+                continue;
+            }
+            if signature.revocation_key().is_some() {
+                unsupported_revocation = true;
+            }
+            if is_positive_certification(typ) {
                 has_positive_certification = true;
                 if signature.key_flags().sign() {
                     primary_can_sign = true;
                 }
+                validated_user
+                    .certifications
+                    .push(VerifiedSig::from_signature(signature));
+            } else {
+                validated_user
+                    .revocations
+                    .push(VerifiedSig::from_signature(signature));
             }
         }
         if !has_positive_certification {
             return Err(SignError::CorruptKey);
         }
         primary_has_positive_self_signature = true;
+        validated_users.push(validated_user);
     }
 
     if !primary_has_positive_self_signature {
@@ -403,6 +531,8 @@ fn validate_key_block(block: ParsedKeyBlock) -> Result<RawKeyBlock, SignError> {
         let subkey_key = parse_rpgp_subkey(&packet)?;
         let mut has_binding = false;
         let mut can_sign = false;
+        let mut bindings = Vec::new();
+        let mut revocations = Vec::new();
         for signature in &signatures {
             let Some(typ) = signature.typ() else {
                 continue;
@@ -414,12 +544,21 @@ fn validate_key_block(block: ParsedKeyBlock) -> Result<RawKeyBlock, SignError> {
                 continue;
             }
             if !signature_may_be_self(signature, &primary_key) {
+                if typ == SignatureType::SubkeyRevocation {
+                    unsupported_revocation = true;
+                }
                 continue;
             }
             let result = signature.verify_subkey_binding(&primary_key, &subkey_key);
             let valid = check_self_signature(signature, &primary_key, result)?;
             if !valid {
+                if typ == SignatureType::SubkeyRevocation {
+                    unsupported_revocation = true;
+                }
                 continue;
+            }
+            if signature.revocation_key().is_some() {
+                unsupported_revocation = true;
             }
             if typ == SignatureType::SubkeyBinding {
                 has_binding = true;
@@ -432,18 +571,29 @@ fn validate_key_block(block: ParsedKeyBlock) -> Result<RawKeyBlock, SignError> {
                         .map_err(|_| SignError::CorruptKey)?;
                     can_sign = true;
                 }
+                bindings.push(VerifiedSig::from_signature(signature));
+            } else {
+                revocations.push(VerifiedSig::from_signature(signature));
             }
         }
         if !has_binding {
             return Err(SignError::CorruptKey);
         }
         packet.can_sign = can_sign;
-        validated_subkeys.push(packet);
+        validated_subkeys.push(ValidatedSubkey {
+            packet,
+            bindings,
+            revocations,
+        });
     }
 
     Ok(RawKeyBlock {
         primary,
+        primary_direct,
+        primary_revocations,
+        users: validated_users,
         subkeys: validated_subkeys,
+        unsupported_revocation,
     })
 }
 
@@ -524,6 +674,202 @@ fn parse_key_blocks(data: &[u8]) -> Result<Vec<RawKeyBlock>, SignError> {
         return Err(SignError::CorruptKey);
     }
     blocks.into_iter().map(validate_key_block).collect()
+}
+
+/// Parse caller-supplied trust anchors (full 40-hex-character V4 primary
+/// fingerprints). Whitespace around an entry and letter case are ignored.
+pub(crate) fn parse_trust_anchors<'a>(
+    anchors: impl IntoIterator<Item = Option<&'a str>>,
+) -> Result<Vec<[u8; 20]>, SignError> {
+    let mut parsed = Vec::new();
+    for anchor in anchors {
+        let Some(anchor) = anchor else {
+            return Err(SignError::InvalidTrustAnchor(String::new()));
+        };
+        let trimmed = anchor.trim_matches(|c: char| c.is_ascii_whitespace());
+        if trimmed.len() != 40 || !trimmed.is_ascii() {
+            return Err(SignError::InvalidTrustAnchor(anchor.to_owned()));
+        }
+        let mut fingerprint = [0u8; 20];
+        for (index, byte) in fingerprint.iter_mut().enumerate() {
+            let pair = &trimmed[index * 2..index * 2 + 2];
+            if !pair.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(SignError::InvalidTrustAnchor(anchor.to_owned()));
+            }
+            *byte = u8::from_str_radix(pair, 16)
+                .map_err(|_| SignError::InvalidTrustAnchor(anchor.to_owned()))?;
+        }
+        parsed.push(fingerprint);
+    }
+    Ok(parsed)
+}
+
+struct PrimaryStatus {
+    sign_capable: bool,
+}
+
+struct SubkeyStatus {
+    sign_capable: bool,
+}
+
+fn collect_active_self_sigs<'a>(
+    signatures: &'a [VerifiedSig],
+    at_time: i64,
+    saw_expired: &mut bool,
+) -> Result<Vec<&'a VerifiedSig>, SignError> {
+    let mut active = Vec::new();
+    for signature in signatures {
+        if signature.is_future(at_time)? {
+            continue;
+        }
+        if signature.is_signature_expired(at_time)? {
+            *saw_expired = true;
+            continue;
+        }
+        active.push(signature);
+    }
+    Ok(active)
+}
+
+fn newest_active(active: Vec<&VerifiedSig>) -> Result<(i64, Vec<&VerifiedSig>), SignError> {
+    let mut newest_created: Option<i64> = None;
+    for signature in &active {
+        let created = signature.created()?;
+        newest_created = Some(newest_created.map_or(created, |old| old.max(created)));
+    }
+    let newest_created = newest_created.ok_or(SignError::KeyNotValid)?;
+    let newest = active
+        .into_iter()
+        .filter(|signature| signature.created == Some(newest_created))
+        .collect();
+    Ok((newest_created, newest))
+}
+
+fn key_expiration_check(
+    newest: &[&VerifiedSig],
+    component_created: i64,
+    at_time: i64,
+) -> Result<(), SignError> {
+    let mut earliest_expiration: Option<i64> = None;
+    for signature in newest {
+        if let Some(expires) = signature.key_expires_at(component_created)? {
+            earliest_expiration = Some(earliest_expiration.map_or(expires, |old| old.min(expires)));
+        }
+    }
+    if let Some(expires) = earliest_expiration
+        && at_time >= expires
+    {
+        return Err(SignError::KeyExpired);
+    }
+    Ok(())
+}
+
+fn evaluate_primary_lifecycle(
+    block: &RawKeyBlock,
+    at_time: i64,
+) -> Result<PrimaryStatus, SignError> {
+    if block.unsupported_revocation {
+        return Err(SignError::UnsupportedRevocation);
+    }
+    let primary_created = i64::from(block.primary.public.created_at);
+    if at_time < primary_created {
+        return Err(SignError::KeyNotYetValid);
+    }
+    for revocation in &block.primary_revocations {
+        if revocation.created()? <= at_time {
+            return Err(SignError::KeyRevoked);
+        }
+    }
+
+    let mut saw_expired = false;
+    let mut saw_revoked = false;
+    let mut active = collect_active_self_sigs(&block.primary_direct, at_time, &mut saw_expired)?;
+    for user in &block.users {
+        let mut revoked = false;
+        for revocation in &user.revocations {
+            if revocation.created()? <= at_time {
+                revoked = true;
+                break;
+            }
+        }
+        if revoked {
+            if !user.certifications.is_empty() {
+                saw_revoked = true;
+            }
+            continue;
+        }
+        active.extend(collect_active_self_sigs(
+            &user.certifications,
+            at_time,
+            &mut saw_expired,
+        )?);
+    }
+
+    if active.is_empty() {
+        if saw_revoked {
+            return Err(SignError::KeyRevoked);
+        }
+        if saw_expired {
+            return Err(SignError::KeyExpired);
+        }
+        return Err(SignError::KeyNotValid);
+    }
+    let (_, newest) = newest_active(active)?;
+    key_expiration_check(&newest, primary_created, at_time)?;
+    Ok(PrimaryStatus {
+        sign_capable: newest.iter().any(|signature| signature.can_sign),
+    })
+}
+
+fn evaluate_subkey_lifecycle(
+    subkey: &ValidatedSubkey,
+    at_time: i64,
+) -> Result<SubkeyStatus, SignError> {
+    let subkey_created = i64::from(subkey.packet.public.created_at);
+    if at_time < subkey_created {
+        return Err(SignError::KeyNotYetValid);
+    }
+    for revocation in &subkey.revocations {
+        if revocation.created()? <= at_time {
+            return Err(SignError::KeyRevoked);
+        }
+    }
+    let mut saw_expired = false;
+    let active = collect_active_self_sigs(&subkey.bindings, at_time, &mut saw_expired)?;
+    if active.is_empty() {
+        return Err(if saw_expired {
+            SignError::KeyExpired
+        } else {
+            SignError::KeyNotValid
+        });
+    }
+    let (_, newest) = newest_active(active)?;
+    key_expiration_check(&newest, subkey_created, at_time)?;
+    Ok(SubkeyStatus {
+        sign_capable: newest.iter().any(|signature| signature.can_sign),
+    })
+}
+
+fn validate_data_signature_lifecycle(signature: &Signature, at_time: i64) -> Result<(), SignError> {
+    let created = signature
+        .created()
+        .map(|timestamp| i64::from(timestamp.as_secs()))
+        .ok_or(SignError::SignatureMissingCreationTime)?;
+    if created > at_time {
+        return Err(SignError::SignatureNotYetValid);
+    }
+    if let Some(duration) = signature
+        .signature_expiration_time()
+        .and_then(|duration| duration.as_secs())
+    {
+        let expires = created
+            .checked_add(i64::from(duration))
+            .ok_or(SignError::UnsupportedSignature)?;
+        if at_time >= expires {
+            return Err(SignError::SignatureExpired);
+        }
+    }
+    Ok(())
 }
 
 fn signing_algorithm(public: &PublicKey) -> Result<SigningAlgorithm, SignError> {
@@ -660,10 +1006,39 @@ struct PreparedSigner {
     digest: HashAlgorithm,
 }
 
-fn prepare_signer(
+fn select_signing_key_at(block: &RawKeyBlock, at_time: i64) -> Result<&RawKeyPacket, SignError> {
+    let primary = evaluate_primary_lifecycle(block, at_time)?;
+    if primary.sign_capable {
+        return Ok(&block.primary);
+    }
+    let mut candidates = Vec::new();
+    let mut first_lifecycle_error = None;
+    for subkey in &block.subkeys {
+        match evaluate_subkey_lifecycle(subkey, at_time) {
+            Ok(status) if status.sign_capable => candidates.push(&subkey.packet),
+            Ok(_) => {}
+            Err(error) => {
+                if subkey.packet.can_sign && first_lifecycle_error.is_none() {
+                    first_lifecycle_error = Some(error);
+                }
+            }
+        }
+    }
+    match candidates.len() {
+        0 => match first_lifecycle_error {
+            Some(error) => Err(error),
+            None => Err(SignError::NoSigningKey),
+        },
+        1 => Ok(candidates[0]),
+        _ => Err(SignError::MultipleSigningKeys),
+    }
+}
+
+fn prepare_signer_with_time(
     key: &[u8],
     password: Option<&[u8]>,
     options: Option<&[u8]>,
+    at_time: Option<i64>,
 ) -> Result<PreparedSigner, SignError> {
     let options = parse_signing_options(options)?;
     let blocks = parse_key_blocks(key)?;
@@ -672,15 +1047,24 @@ fn prepare_signer(
     }
     let block = &blocks[0];
 
-    let selected = if block.primary.can_sign {
-        &block.primary
-    } else {
-        let mut candidates = block.subkeys.iter().filter(|subkey| subkey.can_sign);
-        let first = candidates.next().ok_or(SignError::NoSigningKey)?;
-        if candidates.next().is_some() {
-            return Err(SignError::MultipleSigningKeys);
+    let selected = match at_time {
+        None => {
+            if block.primary.can_sign {
+                &block.primary
+            } else {
+                let mut candidates = block
+                    .subkeys
+                    .iter()
+                    .filter(|subkey| subkey.packet.can_sign)
+                    .map(|subkey| &subkey.packet);
+                let first = candidates.next().ok_or(SignError::NoSigningKey)?;
+                if candidates.next().is_some() {
+                    return Err(SignError::MultipleSigningKeys);
+                }
+                first
+            }
         }
-        first
+        Some(at_time) => select_signing_key_at(block, at_time)?,
     };
 
     // Algorithm support is checked before password validation so that an
@@ -704,18 +1088,20 @@ fn prepare_signer(
     })
 }
 
-/// Sign `data` as a binary OpenPGP signed message.
-pub(crate) fn sign_message(
-    data: &[u8],
+fn prepare_signer(
     key: &[u8],
     password: Option<&[u8]>,
     options: Option<&[u8]>,
-) -> Result<Vec<u8>, SignError> {
+) -> Result<PreparedSigner, SignError> {
+    prepare_signer_with_time(key, password, options, None)
+}
+
+fn produce_signed_message(data: &[u8], prepared: PreparedSigner) -> Result<Vec<u8>, SignError> {
     let PreparedSigner {
         signer,
         password,
         digest,
-    } = prepare_signer(key, password, options)?;
+    } = prepared;
     let payload = Bytes::copy_from_slice(data);
     let mut rng = rand::thread_rng();
     let mut builder = MessageBuilder::from_bytes("", payload);
@@ -725,6 +1111,43 @@ pub(crate) fn sign_message(
         .map_err(|_| SignError::SigningFailed)
 }
 
+fn produce_detached_signature(data: &[u8], prepared: PreparedSigner) -> Result<Vec<u8>, SignError> {
+    let PreparedSigner {
+        signer,
+        password,
+        digest,
+    } = prepared;
+    let mut rng = rand::thread_rng();
+    let signature = DetachedSignature::sign_binary_data(&mut rng, &signer, &password, digest, data)
+        .map_err(|_| SignError::SigningFailed)?;
+    signature.to_bytes().map_err(|_| SignError::SigningFailed)
+}
+
+/// Sign `data` as a binary OpenPGP signed message.
+pub(crate) fn sign_message(
+    data: &[u8],
+    key: &[u8],
+    password: Option<&[u8]>,
+    options: Option<&[u8]>,
+) -> Result<Vec<u8>, SignError> {
+    produce_signed_message(data, prepare_signer(key, password, options)?)
+}
+
+/// Sign `data` as a binary OpenPGP signed message after checking key
+/// lifecycle at the explicit Unix time `at_time`.
+pub(crate) fn sign_message_at(
+    data: &[u8],
+    key: &[u8],
+    password: Option<&[u8]>,
+    options: Option<&[u8]>,
+    at_time: i64,
+) -> Result<Vec<u8>, SignError> {
+    produce_signed_message(
+        data,
+        prepare_signer_with_time(key, password, options, Some(at_time))?,
+    )
+}
+
 /// Sign `data` as a binary OpenPGP detached signature packet.
 pub(crate) fn sign_detached(
     data: &[u8],
@@ -732,15 +1155,22 @@ pub(crate) fn sign_detached(
     password: Option<&[u8]>,
     options: Option<&[u8]>,
 ) -> Result<Vec<u8>, SignError> {
-    let PreparedSigner {
-        signer,
-        password,
-        digest,
-    } = prepare_signer(key, password, options)?;
-    let mut rng = rand::thread_rng();
-    let signature = DetachedSignature::sign_binary_data(&mut rng, &signer, &password, digest, data)
-        .map_err(|_| SignError::SigningFailed)?;
-    signature.to_bytes().map_err(|_| SignError::SigningFailed)
+    produce_detached_signature(data, prepare_signer(key, password, options)?)
+}
+
+/// Sign `data` as a detached signature after checking key lifecycle at the
+/// explicit Unix time `at_time`.
+pub(crate) fn sign_detached_at(
+    data: &[u8],
+    key: &[u8],
+    password: Option<&[u8]>,
+    options: Option<&[u8]>,
+    at_time: i64,
+) -> Result<Vec<u8>, SignError> {
+    produce_detached_signature(
+        data,
+        prepare_signer_with_time(key, password, options, Some(at_time))?,
+    )
 }
 
 #[derive(Debug)]
@@ -835,22 +1265,41 @@ fn parse_verify_key(packet: &RawKeyPacket) -> Result<VerifyKey, SignError> {
     }
 }
 
-fn collect_verification_keys(data: &[u8]) -> Result<Vec<VerifyKey>, SignError> {
-    let blocks = parse_key_blocks(data).map_err(|err| match err {
-        SignError::UnsupportedSigningAlgorithm => SignError::CorruptKey,
-        other => other,
-    })?;
-    let mut keys = Vec::new();
-    for block in &blocks {
-        keys.push(parse_verify_key(&block.primary)?);
-        for subkey in &block.subkeys {
-            keys.push(parse_verify_key(subkey)?);
+struct VerificationEntry {
+    key: VerifyKey,
+    block_index: usize,
+    subkey_index: Option<usize>,
+}
+
+fn collect_verification_entries(
+    blocks: &[RawKeyBlock],
+) -> Result<Vec<VerificationEntry>, SignError> {
+    let mut entries = Vec::new();
+    for (block_index, block) in blocks.iter().enumerate() {
+        entries.push(VerificationEntry {
+            key: parse_verify_key(&block.primary)?,
+            block_index,
+            subkey_index: None,
+        });
+        for (subkey_index, subkey) in block.subkeys.iter().enumerate() {
+            entries.push(VerificationEntry {
+                key: parse_verify_key(&subkey.packet)?,
+                block_index,
+                subkey_index: Some(subkey_index),
+            });
         }
     }
-    if keys.is_empty() {
+    if entries.is_empty() {
         return Err(SignError::CorruptKey);
     }
-    Ok(keys)
+    Ok(entries)
+}
+
+fn parse_verification_blocks(data: &[u8]) -> Result<Vec<RawKeyBlock>, SignError> {
+    parse_key_blocks(data).map_err(|err| match err {
+        SignError::UnsupportedSigningAlgorithm => SignError::CorruptKey,
+        other => other,
+    })
 }
 
 fn map_verify_error(error: ::pgp::errors::Error) -> SignError {
@@ -901,14 +1350,14 @@ fn validate_data_signature(signature: &Signature) -> Result<(), SignError> {
     Ok(())
 }
 
-fn find_verification_key<'a>(
+fn find_verification_entry<'a>(
     signature: &Signature,
-    keys: &'a [VerifyKey],
-) -> Result<Option<&'a VerifyKey>, SignError> {
+    entries: &'a [VerificationEntry],
+) -> Result<Option<&'a VerificationEntry>, SignError> {
     let mut found = None;
     let mut matches = 0usize;
-    for candidate in keys {
-        if candidate.matches_signature(signature) {
+    for candidate in entries {
+        if candidate.key.matches_signature(signature) {
             matches += 1;
             found = Some(candidate);
         }
@@ -920,8 +1369,44 @@ fn find_verification_key<'a>(
     }
 }
 
-/// Parse and verify a signed message, returning its payload only on success.
-pub(crate) fn verify_message(message: &[u8], key: &[u8]) -> Result<Vec<u8>, SignError> {
+fn enforce_verification_policy(
+    entry: &VerificationEntry,
+    blocks: &[RawKeyBlock],
+    signature: &Signature,
+    at_time: i64,
+    trust_anchors: &[[u8; 20]],
+) -> Result<(), SignError> {
+    validate_data_signature_lifecycle(signature, at_time)?;
+    let block = blocks.get(entry.block_index).ok_or(SignError::CorruptKey)?;
+    if !trust_anchors.contains(&block.primary.public.fingerprint) {
+        return Err(SignError::UntrustedKey);
+    }
+    let primary = evaluate_primary_lifecycle(block, at_time)?;
+    match entry.subkey_index {
+        None => {
+            if !primary.sign_capable {
+                return Err(SignError::KeyNotSigning);
+            }
+        }
+        Some(subkey_index) => {
+            let subkey = block
+                .subkeys
+                .get(subkey_index)
+                .ok_or(SignError::CorruptKey)?;
+            let status = evaluate_subkey_lifecycle(subkey, at_time)?;
+            if !status.sign_capable {
+                return Err(SignError::KeyNotSigning);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_message_inner(
+    message: &[u8],
+    key: &[u8],
+    policy: Option<(i64, &[[u8; 20]])>,
+) -> Result<Vec<u8>, SignError> {
     let mut msg = Message::from_bytes(message).map_err(|_| SignError::MalformedMessage)?;
 
     let mut depth = 0usize;
@@ -954,7 +1439,8 @@ pub(crate) fn verify_message(message: &[u8], key: &[u8]) -> Result<Vec<u8>, Sign
         return Err(SignError::MultipleSignatures);
     }
 
-    let keys = collect_verification_keys(key)?;
+    let blocks = parse_verification_blocks(key)?;
+    let entries = collect_verification_entries(&blocks)?;
     let payload = msg.as_data_vec().map_err(|_| SignError::MalformedMessage)?;
 
     {
@@ -970,10 +1456,54 @@ pub(crate) fn verify_message(message: &[u8], key: &[u8]) -> Result<Vec<u8>, Sign
         }
         let signature = signatures[0].signature();
         validate_data_signature(signature)?;
-        let key = find_verification_key(signature, &keys)?.ok_or(SignError::WrongKey)?;
-        msg.verify(key.verifying_key()).map_err(map_verify_error)?;
+        let entry = find_verification_entry(signature, &entries)?.ok_or(SignError::WrongKey)?;
+        if let Some((at_time, trust_anchors)) = policy {
+            enforce_verification_policy(entry, &blocks, signature, at_time, trust_anchors)?;
+        }
+        msg.verify(entry.key.verifying_key())
+            .map_err(map_verify_error)?;
     }
     Ok(payload)
+}
+
+/// Parse and verify a signed message, returning its payload only on success.
+pub(crate) fn verify_message(message: &[u8], key: &[u8]) -> Result<Vec<u8>, SignError> {
+    verify_message_inner(message, key, None)
+}
+
+/// Verify a signed message with explicit lifecycle time and trust anchors.
+pub(crate) fn verify_message_at(
+    message: &[u8],
+    key: &[u8],
+    at_time: i64,
+    trust_anchors: &[[u8; 20]],
+) -> Result<Vec<u8>, SignError> {
+    verify_message_inner(message, key, Some((at_time, trust_anchors)))
+}
+
+fn verify_detached_inner(
+    data: &[u8],
+    signature: &[u8],
+    key: &[u8],
+    policy: Option<(i64, &[[u8; 20]])>,
+) -> Result<bool, SignError> {
+    let signature = parse_detached_signature(signature)?;
+    let blocks = parse_verification_blocks(key)?;
+    let entries = collect_verification_entries(&blocks)?;
+    validate_data_signature(&signature)?;
+    let Some(entry) = find_verification_entry(&signature, &entries)? else {
+        return Ok(false);
+    };
+    if let Some((at_time, trust_anchors)) = policy {
+        enforce_verification_policy(entry, &blocks, &signature, at_time, trust_anchors)?;
+    }
+    match signature.verify(&entry.key, data) {
+        Ok(()) => Ok(true),
+        Err(err) => match map_verify_error(err) {
+            SignError::UnsupportedSignature => Err(SignError::UnsupportedSignature),
+            _ => Ok(false),
+        },
+    }
 }
 
 /// Verify a detached signature over `data`.
@@ -986,19 +1516,18 @@ pub(crate) fn verify_detached(
     signature: &[u8],
     key: &[u8],
 ) -> Result<bool, SignError> {
-    let signature = parse_detached_signature(signature)?;
-    let keys = collect_verification_keys(key)?;
-    validate_data_signature(&signature)?;
-    let Some(key) = find_verification_key(&signature, &keys)? else {
-        return Ok(false);
-    };
-    match signature.verify(key, data) {
-        Ok(()) => Ok(true),
-        Err(err) => match map_verify_error(err) {
-            SignError::UnsupportedSignature => Err(SignError::UnsupportedSignature),
-            _ => Ok(false),
-        },
-    }
+    verify_detached_inner(data, signature, key, None)
+}
+
+/// Verify a detached signature with explicit lifecycle time and trust anchors.
+pub(crate) fn verify_detached_at(
+    data: &[u8],
+    signature: &[u8],
+    key: &[u8],
+    at_time: i64,
+    trust_anchors: &[[u8; 20]],
+) -> Result<bool, SignError> {
+    verify_detached_inner(data, signature, key, Some((at_time, trust_anchors)))
 }
 
 #[cfg(feature = "fuzzing")]
@@ -1057,6 +1586,90 @@ mod tests {
     const INVALID_USERSIG_PUB: &[u8] = include_bytes!("../../tests/keys/invalid-usersig.pub.gpg");
     const THIRDPARTY_CERT_PUB: &[u8] = include_bytes!("../../tests/keys/thirdparty-cert.pub.gpg");
     const THIRDPARTY_CERT_SEC: &[u8] = include_bytes!("../../tests/keys/thirdparty-cert.sec.gpg");
+    const LIFECYCLE_CONTROL_PUB: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-control.pub.gpg");
+    const LIFECYCLE_CONTROL_SEC: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-control.sec.gpg");
+    const LIFECYCLE_EXPIRED_KEY_PUB: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-expired-key.pub.gpg");
+    const LIFECYCLE_EXPIRED_KEY_SEC: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-expired-key.sec.gpg");
+    const LIFECYCLE_EXPIRED_SUBKEY_PUB: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-expired-subkey.pub.gpg");
+    const LIFECYCLE_EXPIRED_SUBKEY_SEC: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-expired-subkey.sec.gpg");
+    const LIFECYCLE_REVOKED_KEY_PUB: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-revoked-key.pub.gpg");
+    const LIFECYCLE_REVOKED_KEY_OLD_PUB: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-revoked-key-old.pub.gpg");
+    const LIFECYCLE_REVOKED_KEY_SEC: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-revoked-key.sec.gpg");
+    const LIFECYCLE_REVOKED_SUBKEY_PUB: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-revoked-subkey.pub.gpg");
+    const LIFECYCLE_REVOKED_SUBKEY_OLD_PUB: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-revoked-subkey-old.pub.gpg");
+    const LIFECYCLE_REVOKED_SUBKEY_SEC: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-revoked-subkey.sec.gpg");
+    const LIFECYCLE_REVOKED_UID_PUB: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-revoked-uid.pub.gpg");
+    const LIFECYCLE_REVOKED_UID_ONLY_PUB: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-revoked-uid-only.pub.gpg");
+    const LIFECYCLE_REVOKED_UID_OLD_PUB: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-revoked-uid-old.pub.gpg");
+    const LIFECYCLE_DESIGNATED_REVOKER_PUB: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-designated-revoker.pub.gpg");
+    const LIFECYCLE_CONTROL_MESSAGE: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-control.bin");
+    const LIFECYCLE_CONTROL_SIG: &[u8] = include_bytes!("../../tests/keys/lifecycle-control.sig");
+    const LIFECYCLE_EXPIRED_KEY_MESSAGE: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-expired-key.bin");
+    const LIFECYCLE_EXPIRED_KEY_SIG: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-expired-key.sig");
+    const LIFECYCLE_EXPIRED_SUBKEY_MESSAGE: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-expired-subkey.bin");
+    const LIFECYCLE_EXPIRED_SUBKEY_SIG: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-expired-subkey.sig");
+    const LIFECYCLE_EXPIRED_SIGNATURE_MESSAGE: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-expired-signature.bin");
+    const LIFECYCLE_EXPIRED_SIGNATURE_SIG: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-expired-signature.sig");
+    const LIFECYCLE_REVOKED_KEY_MESSAGE: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-revoked-key.bin");
+    const LIFECYCLE_REVOKED_KEY_SIG: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-revoked-key.sig");
+    const LIFECYCLE_REVOKED_SUBKEY_MESSAGE: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-revoked-subkey.bin");
+    const LIFECYCLE_REVOKED_SUBKEY_SIG: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-revoked-subkey.sig");
+    const LIFECYCLE_REVOKED_UID_MESSAGE: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-revoked-uid.bin");
+    const LIFECYCLE_REVOKED_UID_SIG: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-revoked-uid.sig");
+    const LIFECYCLE_DESIGNATED_REVOKER_MESSAGE: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-designated-revoker.bin");
+    const LIFECYCLE_DESIGNATED_REVOKER_SIG: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-designated-revoker.sig");
+
+    // Deterministic GnuPG --faked-system-time lifecycle fixtures.
+    const LIFECYCLE_T0: i64 = 1_735_689_600;
+    const LIFECYCLE_SIGNED_AT: i64 = LIFECYCLE_T0 + 3_600;
+    const LIFECYCLE_REVOKED_AT: i64 = LIFECYCLE_T0 + 7_200;
+    const LIFECYCLE_KEY_EXPIRES: i64 = LIFECYCLE_T0 + 86_400;
+    const LIFECYCLE_SIG_EXPIRES: i64 = LIFECYCLE_SIGNED_AT + 86_400;
+
+    const CONTROL_FPR: &str = "295F44C997A36054D83CEF79F0834C7C7C189CF7";
+    const EXPIRED_KEY_FPR: &str = "0A3E333C95EB3F3E2D6E1A29D7ACFF02F4CA3C9F";
+    const EXPIRED_SUBKEY_PRIMARY_FPR: &str = "80ACFEC86E57B39DBAB7E394AC52E43A8B28ECDA";
+    const EXPIRED_SUBKEY_FPR: &str = "8C71B8B51A20A89CB6E5E090D6282482197548FA";
+    const REVOKED_KEY_FPR: &str = "B49C6F436E9826130826C762101ADF9F6C0004E7";
+    const REVOKED_SUBKEY_PRIMARY_FPR: &str = "F7B5EC41968E875CE4D045A71E727920291496AB";
+    const REVOKED_UID_FPR: &str = "F84C21A75F84A9C89CAF816E884ED17A870CB4F0";
+    const DESIGNATED_REVOKER_FPR: &str = "7DE4679358958404FDF72A529D4BAD522C9B79C9";
+
+    fn anchors(fingerprints: &[&str]) -> Vec<[u8; 20]> {
+        parse_trust_anchors(fingerprints.iter().map(|fingerprint| Some(*fingerprint)))
+            .expect("valid trust anchors")
+    }
     const ED25519_MULTISUB_SEC: &[u8] = include_bytes!("../../tests/keys/ed25519-multisub.sec.gpg");
     const ED25519_PRIMARY_SUB_SEC: &[u8] =
         include_bytes!("../../tests/keys/ed25519-primary-sub.sec.gpg");
@@ -1635,7 +2248,7 @@ mod tests {
     #[test]
     fn multiple_signatures_are_rejected() {
         let blocks = parse_key_blocks(ED25519_SUB_SEC).expect("key block");
-        let signer = parse_signer_key(&blocks[0].subkeys[0]).expect("signer");
+        let signer = parse_signer_key(&blocks[0].subkeys[0].packet).expect("signer");
         let mut builder = MessageBuilder::from_bytes("", b"two signatures".as_slice());
         builder.sign(
             signer.as_signing_key(),
@@ -1969,7 +2582,7 @@ mod tests {
         // capability to the encryption-only primary key.
         let valid = parse_key_blocks(THIRDPARTY_CERT_PUB).expect("valid block");
         assert!(!valid[0].primary.can_sign);
-        assert!(!valid[0].subkeys[0].can_sign);
+        assert!(!valid[0].subkeys[0].packet.can_sign);
         assert_eq!(
             sign_message(b"data", THIRDPARTY_CERT_SEC, None, None),
             Err(SignError::NoSigningKey)
@@ -2034,6 +2647,675 @@ mod tests {
         assert_eq!(
             verify_detached(data, &signature, b"not a key"),
             Err(SignError::CorruptKey)
+        );
+    }
+    #[test]
+    fn trust_anchors_are_full_v4_primary_fingerprints() {
+        let upper = anchors(&[CONTROL_FPR]);
+        let lower = anchors(&["295f44c997a36054d83cef79f0834c7c7c189cf7"]);
+        let padded = anchors(&["  295F44C997A36054D83CEF79F0834C7C7C189CF7\t\n"]);
+        assert_eq!(upper, lower);
+        assert_eq!(upper, padded);
+        assert_eq!(upper.len(), 1);
+        assert_eq!(upper[0][0], 0x29);
+        assert_eq!(upper[0][19], 0xF7);
+
+        for invalid in [
+            "",
+            "295F44C997A36054D83CEF79F0834C7C7C189CF",
+            "295F44C997A36054D83CEF79F0834C7C7C189CF70",
+            "295F44C997A36054D83CEF79F0834C7C7C189CFG",
+            "295F 44C997A36054D83CEF79F0834C7C7C189CF7",
+        ] {
+            assert_eq!(
+                parse_trust_anchors([Some(invalid)]),
+                Err(SignError::InvalidTrustAnchor(invalid.to_owned()))
+            );
+        }
+        assert_eq!(
+            parse_trust_anchors([None]),
+            Err(SignError::InvalidTrustAnchor(String::new()))
+        );
+        assert_eq!(parse_trust_anchors([]), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn lifecycle_control_requires_explicit_trust_anchor_and_time() {
+        let payload = b"lifecycle payload lifecycle-control\n";
+        let good = anchors(&[CONTROL_FPR]);
+        assert_eq!(
+            verify_message_at(
+                LIFECYCLE_CONTROL_MESSAGE,
+                LIFECYCLE_CONTROL_PUB,
+                LIFECYCLE_SIGNED_AT,
+                &good
+            ),
+            Ok(payload.to_vec())
+        );
+        assert_eq!(
+            verify_detached_at(
+                payload,
+                LIFECYCLE_CONTROL_SIG,
+                LIFECYCLE_CONTROL_PUB,
+                LIFECYCLE_SIGNED_AT,
+                &good
+            ),
+            Ok(true)
+        );
+        // Exact creation time is valid; one second earlier is not yet valid.
+        assert_eq!(
+            verify_detached_at(
+                payload,
+                LIFECYCLE_CONTROL_SIG,
+                LIFECYCLE_CONTROL_PUB,
+                LIFECYCLE_SIGNED_AT - 1,
+                &good
+            ),
+            Err(SignError::SignatureNotYetValid)
+        );
+        // Explicit trust policy: an empty list, another key, or the subkey
+        // fingerprint of a different key is not trusted.
+        assert_eq!(
+            verify_detached_at(
+                payload,
+                LIFECYCLE_CONTROL_SIG,
+                LIFECYCLE_CONTROL_PUB,
+                LIFECYCLE_SIGNED_AT,
+                &[]
+            ),
+            Err(SignError::UntrustedKey)
+        );
+        assert_eq!(
+            verify_message_at(
+                LIFECYCLE_CONTROL_MESSAGE,
+                LIFECYCLE_CONTROL_PUB,
+                LIFECYCLE_SIGNED_AT,
+                &anchors(&[EXPIRED_KEY_FPR])
+            ),
+            Err(SignError::UntrustedKey)
+        );
+
+        // Signing has an explicit lifecycle check too, but never backdates
+        // the generated signature.
+        assert_eq!(
+            sign_detached_at(payload, LIFECYCLE_CONTROL_SEC, None, None, LIFECYCLE_T0 - 1),
+            Err(SignError::KeyNotYetValid)
+        );
+        let detached = sign_detached_at(
+            payload,
+            LIFECYCLE_CONTROL_SEC,
+            None,
+            None,
+            LIFECYCLE_SIGNED_AT,
+        )
+        .expect("sign control at explicit time");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("now")
+            .as_secs() as i64;
+        assert_eq!(
+            verify_detached_at(payload, &detached, LIFECYCLE_CONTROL_PUB, now + 1, &good),
+            Ok(true)
+        );
+        let message = sign_message_at(
+            payload,
+            LIFECYCLE_CONTROL_SEC,
+            None,
+            None,
+            LIFECYCLE_SIGNED_AT,
+        )
+        .expect("sign message at explicit time");
+        assert_eq!(
+            verify_message_at(&message, LIFECYCLE_CONTROL_PUB, now + 1, &good),
+            Ok(payload.to_vec())
+        );
+    }
+
+    #[test]
+    fn expired_primary_key_boundary() {
+        let payload = b"lifecycle payload lifecycle-expired-key\n";
+        let good = anchors(&[EXPIRED_KEY_FPR]);
+        assert_eq!(
+            verify_detached_at(
+                payload,
+                LIFECYCLE_EXPIRED_KEY_SIG,
+                LIFECYCLE_EXPIRED_KEY_PUB,
+                LIFECYCLE_KEY_EXPIRES - 1,
+                &good
+            ),
+            Ok(true)
+        );
+        for at_time in [LIFECYCLE_KEY_EXPIRES, LIFECYCLE_KEY_EXPIRES + 1] {
+            assert_eq!(
+                verify_detached_at(
+                    payload,
+                    LIFECYCLE_EXPIRED_KEY_SIG,
+                    LIFECYCLE_EXPIRED_KEY_PUB,
+                    at_time,
+                    &good
+                ),
+                Err(SignError::KeyExpired)
+            );
+            assert_eq!(
+                verify_message_at(
+                    LIFECYCLE_EXPIRED_KEY_MESSAGE,
+                    LIFECYCLE_EXPIRED_KEY_PUB,
+                    at_time,
+                    &good
+                ),
+                Err(SignError::KeyExpired)
+            );
+        }
+        assert_eq!(
+            verify_message_at(
+                LIFECYCLE_EXPIRED_KEY_MESSAGE,
+                LIFECYCLE_EXPIRED_KEY_PUB,
+                LIFECYCLE_KEY_EXPIRES - 1,
+                &good
+            ),
+            Ok(payload.to_vec())
+        );
+        assert_eq!(
+            sign_detached_at(
+                payload,
+                LIFECYCLE_EXPIRED_KEY_SEC,
+                None,
+                None,
+                LIFECYCLE_KEY_EXPIRES - 1
+            )
+            .map(|_| ()),
+            Ok(())
+        );
+        assert_eq!(
+            sign_detached_at(
+                payload,
+                LIFECYCLE_EXPIRED_KEY_SEC,
+                None,
+                None,
+                LIFECYCLE_KEY_EXPIRES
+            ),
+            Err(SignError::KeyExpired)
+        );
+        assert_eq!(
+            sign_message_at(
+                payload,
+                LIFECYCLE_EXPIRED_KEY_SEC,
+                None,
+                None,
+                LIFECYCLE_KEY_EXPIRES
+            ),
+            Err(SignError::KeyExpired)
+        );
+
+        // The SQL 2.1 API keeps its lifecycle-blind contract.
+        assert_eq!(
+            verify_detached(
+                payload,
+                LIFECYCLE_EXPIRED_KEY_SIG,
+                LIFECYCLE_EXPIRED_KEY_PUB
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            verify_message(LIFECYCLE_EXPIRED_KEY_MESSAGE, LIFECYCLE_EXPIRED_KEY_PUB),
+            Ok(payload.to_vec())
+        );
+    }
+
+    #[test]
+    fn expired_signing_subkey_boundary() {
+        let payload = b"lifecycle payload lifecycle-expired-subkey\n";
+        let good = anchors(&[EXPIRED_SUBKEY_PRIMARY_FPR]);
+        assert_eq!(
+            verify_detached_at(
+                payload,
+                LIFECYCLE_EXPIRED_SUBKEY_SIG,
+                LIFECYCLE_EXPIRED_SUBKEY_PUB,
+                LIFECYCLE_KEY_EXPIRES - 1,
+                &good
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            verify_message_at(
+                LIFECYCLE_EXPIRED_SUBKEY_MESSAGE,
+                LIFECYCLE_EXPIRED_SUBKEY_PUB,
+                LIFECYCLE_KEY_EXPIRES - 1,
+                &good
+            ),
+            Ok(payload.to_vec())
+        );
+        for at_time in [LIFECYCLE_KEY_EXPIRES, LIFECYCLE_KEY_EXPIRES + 1] {
+            assert_eq!(
+                verify_detached_at(
+                    payload,
+                    LIFECYCLE_EXPIRED_SUBKEY_SIG,
+                    LIFECYCLE_EXPIRED_SUBKEY_PUB,
+                    at_time,
+                    &good
+                ),
+                Err(SignError::KeyExpired)
+            );
+            assert_eq!(
+                verify_message_at(
+                    LIFECYCLE_EXPIRED_SUBKEY_MESSAGE,
+                    LIFECYCLE_EXPIRED_SUBKEY_PUB,
+                    at_time,
+                    &good
+                ),
+                Err(SignError::KeyExpired)
+            );
+        }
+        // Trust anchors are primary fingerprints; the subkey fingerprint is
+        // not a trust anchor and does not grant trust.
+        assert_eq!(
+            verify_detached_at(
+                payload,
+                LIFECYCLE_EXPIRED_SUBKEY_SIG,
+                LIFECYCLE_EXPIRED_SUBKEY_PUB,
+                LIFECYCLE_KEY_EXPIRES - 1,
+                &anchors(&[EXPIRED_SUBKEY_FPR])
+            ),
+            Err(SignError::UntrustedKey)
+        );
+        assert_eq!(
+            sign_detached_at(
+                payload,
+                LIFECYCLE_EXPIRED_SUBKEY_SEC,
+                None,
+                None,
+                LIFECYCLE_KEY_EXPIRES - 1
+            )
+            .map(|_| ()),
+            Ok(())
+        );
+        assert_eq!(
+            sign_detached_at(
+                payload,
+                LIFECYCLE_EXPIRED_SUBKEY_SEC,
+                None,
+                None,
+                LIFECYCLE_KEY_EXPIRES
+            ),
+            Err(SignError::KeyExpired)
+        );
+        assert_eq!(
+            sign_detached_at(
+                payload,
+                LIFECYCLE_EXPIRED_SUBKEY_SEC,
+                None,
+                None,
+                LIFECYCLE_T0 - 1
+            ),
+            Err(SignError::KeyNotYetValid)
+        );
+    }
+
+    #[test]
+    fn expired_signature_boundary() {
+        let payload = b"lifecycle payload expired-signature\n";
+        let good = anchors(&[CONTROL_FPR]);
+        assert_eq!(
+            verify_detached_at(
+                payload,
+                LIFECYCLE_EXPIRED_SIGNATURE_SIG,
+                LIFECYCLE_CONTROL_PUB,
+                LIFECYCLE_SIGNED_AT,
+                &good
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            verify_detached_at(
+                payload,
+                LIFECYCLE_EXPIRED_SIGNATURE_SIG,
+                LIFECYCLE_CONTROL_PUB,
+                LIFECYCLE_SIG_EXPIRES - 1,
+                &good
+            ),
+            Ok(true)
+        );
+        for at_time in [LIFECYCLE_SIG_EXPIRES, LIFECYCLE_SIG_EXPIRES + 1] {
+            assert_eq!(
+                verify_detached_at(
+                    payload,
+                    LIFECYCLE_EXPIRED_SIGNATURE_SIG,
+                    LIFECYCLE_CONTROL_PUB,
+                    at_time,
+                    &good
+                ),
+                Err(SignError::SignatureExpired)
+            );
+            assert_eq!(
+                verify_message_at(
+                    LIFECYCLE_EXPIRED_SIGNATURE_MESSAGE,
+                    LIFECYCLE_CONTROL_PUB,
+                    at_time,
+                    &good
+                ),
+                Err(SignError::SignatureExpired)
+            );
+        }
+        assert_eq!(
+            verify_message_at(
+                LIFECYCLE_EXPIRED_SIGNATURE_MESSAGE,
+                LIFECYCLE_CONTROL_PUB,
+                LIFECYCLE_SIG_EXPIRES - 1,
+                &good
+            ),
+            Ok(payload.to_vec())
+        );
+        assert_eq!(
+            verify_detached_at(
+                payload,
+                LIFECYCLE_EXPIRED_SIGNATURE_SIG,
+                LIFECYCLE_CONTROL_PUB,
+                LIFECYCLE_SIGNED_AT - 1,
+                &good
+            ),
+            Err(SignError::SignatureNotYetValid)
+        );
+    }
+
+    #[test]
+    fn revoked_primary_key_boundary_and_old_key_block_caveat() {
+        let payload = b"lifecycle payload lifecycle-revoked-key\n";
+        let good = anchors(&[REVOKED_KEY_FPR]);
+        assert_eq!(
+            verify_detached_at(
+                payload,
+                LIFECYCLE_REVOKED_KEY_SIG,
+                LIFECYCLE_REVOKED_KEY_PUB,
+                LIFECYCLE_SIGNED_AT,
+                &good
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            verify_detached_at(
+                payload,
+                LIFECYCLE_REVOKED_KEY_SIG,
+                LIFECYCLE_REVOKED_KEY_PUB,
+                LIFECYCLE_REVOKED_AT - 1,
+                &good
+            ),
+            Ok(true)
+        );
+        for at_time in [LIFECYCLE_REVOKED_AT, LIFECYCLE_REVOKED_AT + 1] {
+            assert_eq!(
+                verify_detached_at(
+                    payload,
+                    LIFECYCLE_REVOKED_KEY_SIG,
+                    LIFECYCLE_REVOKED_KEY_PUB,
+                    at_time,
+                    &good
+                ),
+                Err(SignError::KeyRevoked)
+            );
+            assert_eq!(
+                verify_message_at(
+                    LIFECYCLE_REVOKED_KEY_MESSAGE,
+                    LIFECYCLE_REVOKED_KEY_PUB,
+                    at_time,
+                    &good
+                ),
+                Err(SignError::KeyRevoked)
+            );
+        }
+        // An old exported key block cannot reveal a later revocation.
+        assert_eq!(
+            verify_detached_at(
+                payload,
+                LIFECYCLE_REVOKED_KEY_SIG,
+                LIFECYCLE_REVOKED_KEY_OLD_PUB,
+                LIFECYCLE_REVOKED_AT + 1_000,
+                &good
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            verify_message_at(
+                LIFECYCLE_REVOKED_KEY_MESSAGE,
+                LIFECYCLE_REVOKED_KEY_OLD_PUB,
+                LIFECYCLE_REVOKED_AT + 1_000,
+                &good
+            ),
+            Ok(payload.to_vec())
+        );
+        assert_eq!(
+            sign_detached_at(
+                payload,
+                LIFECYCLE_REVOKED_KEY_SEC,
+                None,
+                None,
+                LIFECYCLE_REVOKED_AT - 1
+            )
+            .map(|_| ()),
+            Ok(())
+        );
+        assert_eq!(
+            sign_detached_at(
+                payload,
+                LIFECYCLE_REVOKED_KEY_SEC,
+                None,
+                None,
+                LIFECYCLE_REVOKED_AT
+            ),
+            Err(SignError::KeyRevoked)
+        );
+        assert_eq!(
+            sign_message_at(
+                payload,
+                LIFECYCLE_REVOKED_KEY_SEC,
+                None,
+                None,
+                LIFECYCLE_REVOKED_AT
+            ),
+            Err(SignError::KeyRevoked)
+        );
+    }
+
+    #[test]
+    fn revoked_signing_subkey_boundary_and_old_key_block_caveat() {
+        let payload = b"lifecycle payload lifecycle-revoked-subkey\n";
+        let good = anchors(&[REVOKED_SUBKEY_PRIMARY_FPR]);
+        assert_eq!(
+            verify_detached_at(
+                payload,
+                LIFECYCLE_REVOKED_SUBKEY_SIG,
+                LIFECYCLE_REVOKED_SUBKEY_PUB,
+                LIFECYCLE_REVOKED_AT - 1,
+                &good
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            verify_message_at(
+                LIFECYCLE_REVOKED_SUBKEY_MESSAGE,
+                LIFECYCLE_REVOKED_SUBKEY_PUB,
+                LIFECYCLE_REVOKED_AT - 1,
+                &good
+            ),
+            Ok(payload.to_vec())
+        );
+        for at_time in [LIFECYCLE_REVOKED_AT, LIFECYCLE_REVOKED_AT + 1] {
+            assert_eq!(
+                verify_detached_at(
+                    payload,
+                    LIFECYCLE_REVOKED_SUBKEY_SIG,
+                    LIFECYCLE_REVOKED_SUBKEY_PUB,
+                    at_time,
+                    &good
+                ),
+                Err(SignError::KeyRevoked)
+            );
+            assert_eq!(
+                verify_message_at(
+                    LIFECYCLE_REVOKED_SUBKEY_MESSAGE,
+                    LIFECYCLE_REVOKED_SUBKEY_PUB,
+                    at_time,
+                    &good
+                ),
+                Err(SignError::KeyRevoked)
+            );
+        }
+        assert_eq!(
+            verify_detached_at(
+                payload,
+                LIFECYCLE_REVOKED_SUBKEY_SIG,
+                LIFECYCLE_REVOKED_SUBKEY_OLD_PUB,
+                LIFECYCLE_REVOKED_AT + 1_000,
+                &good
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            sign_detached_at(
+                payload,
+                LIFECYCLE_REVOKED_SUBKEY_SEC,
+                None,
+                None,
+                LIFECYCLE_REVOKED_AT - 1
+            )
+            .map(|_| ()),
+            Ok(())
+        );
+        assert_eq!(
+            sign_detached_at(
+                payload,
+                LIFECYCLE_REVOKED_SUBKEY_SEC,
+                None,
+                None,
+                LIFECYCLE_REVOKED_AT
+            ),
+            Err(SignError::KeyRevoked)
+        );
+    }
+
+    #[test]
+    fn revoked_user_id_certification_is_evaluated() {
+        let payload = b"lifecycle payload lifecycle-revoked-uid\n";
+        let good = anchors(&[REVOKED_UID_FPR]);
+        // Revoking a non-primary user ID leaves the key usable through the
+        // other certified user ID.
+        let block = parse_key_blocks(LIFECYCLE_REVOKED_UID_PUB).expect("valid block");
+        assert_eq!(block[0].users.len(), 2);
+        assert!(
+            block[0]
+                .users
+                .iter()
+                .any(|user| !user.revocations.is_empty())
+        );
+        assert_eq!(
+            verify_detached_at(
+                payload,
+                LIFECYCLE_REVOKED_UID_SIG,
+                LIFECYCLE_REVOKED_UID_PUB,
+                LIFECYCLE_REVOKED_AT,
+                &good
+            ),
+            Ok(true)
+        );
+
+        assert_eq!(
+            verify_message_at(
+                LIFECYCLE_REVOKED_UID_MESSAGE,
+                LIFECYCLE_REVOKED_UID_PUB,
+                LIFECYCLE_REVOKED_AT,
+                &good
+            ),
+            Ok(payload.to_vec())
+        );
+
+        // A key block whose only user ID is revoked has no valid
+        // certification at or after the revocation time.
+        assert_eq!(
+            verify_detached_at(
+                payload,
+                LIFECYCLE_REVOKED_UID_SIG,
+                LIFECYCLE_REVOKED_UID_ONLY_PUB,
+                LIFECYCLE_REVOKED_AT - 1,
+                &good
+            ),
+            Ok(true)
+        );
+        for at_time in [LIFECYCLE_REVOKED_AT, LIFECYCLE_REVOKED_AT + 1] {
+            assert_eq!(
+                verify_detached_at(
+                    payload,
+                    LIFECYCLE_REVOKED_UID_SIG,
+                    LIFECYCLE_REVOKED_UID_ONLY_PUB,
+                    at_time,
+                    &good
+                ),
+                Err(SignError::KeyRevoked)
+            );
+            assert_eq!(
+                verify_message_at(
+                    LIFECYCLE_REVOKED_UID_MESSAGE,
+                    LIFECYCLE_REVOKED_UID_ONLY_PUB,
+                    at_time,
+                    &good
+                ),
+                Err(SignError::KeyRevoked)
+            );
+        }
+        // Without the revocation packet in the supplied key block, the old
+        // snapshot still verifies (the caller did not supply the revocation).
+        assert_eq!(
+            verify_detached_at(
+                payload,
+                LIFECYCLE_REVOKED_UID_SIG,
+                LIFECYCLE_REVOKED_UID_OLD_PUB,
+                LIFECYCLE_REVOKED_AT + 1_000,
+                &good
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            verify_message_at(
+                LIFECYCLE_REVOKED_UID_MESSAGE,
+                LIFECYCLE_REVOKED_UID_OLD_PUB,
+                LIFECYCLE_REVOKED_AT + 1_000,
+                &good
+            ),
+            Ok(payload.to_vec())
+        );
+    }
+
+    #[test]
+    fn designated_revoker_fails_closed() {
+        let payload = b"lifecycle payload lifecycle-designated-revoker\n";
+        let good = anchors(&[DESIGNATED_REVOKER_FPR]);
+        let block = parse_key_blocks(LIFECYCLE_DESIGNATED_REVOKER_PUB).expect("valid block");
+        assert!(block[0].unsupported_revocation);
+        assert_eq!(
+            verify_detached_at(
+                payload,
+                LIFECYCLE_DESIGNATED_REVOKER_SIG,
+                LIFECYCLE_DESIGNATED_REVOKER_PUB,
+                LIFECYCLE_SIGNED_AT,
+                &good
+            ),
+            Err(SignError::UnsupportedRevocation)
+        );
+        assert_eq!(
+            verify_message_at(
+                LIFECYCLE_DESIGNATED_REVOKER_MESSAGE,
+                LIFECYCLE_DESIGNATED_REVOKER_PUB,
+                LIFECYCLE_SIGNED_AT,
+                &good
+            ),
+            Err(SignError::UnsupportedRevocation)
+        );
+        // The 2.1 API remains lifecycle-blind and keeps verifying it.
+        assert_eq!(
+            verify_detached(
+                payload,
+                LIFECYCLE_DESIGNATED_REVOKER_SIG,
+                LIFECYCLE_DESIGNATED_REVOKER_PUB
+            ),
+            Ok(true)
         );
     }
 }

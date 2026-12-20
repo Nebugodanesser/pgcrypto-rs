@@ -45,6 +45,30 @@ pub mod fuzz {
     pub fn key_status(key: &[u8], at_time: i64) -> bool {
         crate::pgp::fuzz_key_status(key, at_time)
     }
+
+    pub fn sym_decrypt(data: &[u8], passphrase: &[u8], options: Option<&[u8]>, text_mode: bool) {
+        let mut notice = |_message: &str| {};
+        let _ = crate::pgp::sym_decrypt(data, passphrase, options, text_mode, &mut notice);
+    }
+
+    pub fn pub_decrypt(
+        data: &[u8],
+        key: &[u8],
+        password: Option<&[u8]>,
+        options: Option<&[u8]>,
+        text_mode: bool,
+    ) {
+        let mut notice = |_message: &str| {};
+        let _ = crate::pgp::pub_decrypt(data, key, password, options, text_mode, &mut notice);
+    }
+
+    pub fn armor(data: &[u8]) {
+        let encoded = crate::armor::encode(data, &[]);
+        let _ = crate::armor::decode(encoded.as_bytes());
+        let _ = crate::armor::extract_headers(encoded.as_bytes());
+        let _ = crate::armor::decode(data);
+        let _ = crate::armor::extract_headers(data);
+    }
 }
 
 #[pg_extern(name = "digest", immutable, strict, parallel_safe)]

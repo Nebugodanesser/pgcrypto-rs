@@ -551,8 +551,9 @@ use SQLSTATE `22023`; key, password, parsing and verification failures use
   randomness. Never reuse keys outside the library's control.
 - `SECURITY.md` documents the full threat model. The `fuzz/` crate contains
   libFuzzer targets for the signed-message verifier/parser, detached-signature
-  parser/verifier, key-block parser and key-status evaluator; the nightly
-  workflow seeds them from the committed fixtures and uploads crash
+  parser/verifier, symmetric/public-key decryption, ASCII armor, key-block
+  parser and key-status evaluator; the nightly workflow restores and saves the
+  evolved corpus, seeds from the committed fixtures and uploads crash
   artifacts, while deterministic soak tests cover large keyrings, malformed
   prefixes/mutations and timestamp boundaries. `deny.toml` plus
   `cargo deny check` enforce the dependency policy.

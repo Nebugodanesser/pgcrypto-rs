@@ -1,8 +1,8 @@
-# Fuzzing the signing/verification parsers
+# Fuzzing the signing, decryption and key-status parsers
 
 These libFuzzer targets exercise the parsing entry points behind the SQL
-2.1/2.2 verification API and the additive 2.3 key-status helper without
-needing a PostgreSQL server:
+2.1/2.2 verification API, symmetric and public-key decryption, ASCII armor and
+the additive 2.3 key-status helper without needing a PostgreSQL server:
 
 | Target | Entry point | What it exercises |
 | --- | --- | --- |
@@ -10,6 +10,9 @@ needing a PostgreSQL server:
 | `detached_signature` | `pgcrypto::fuzz::parse_detached_signature`, `verify_detached` | detached-signature packet parser and verifier |
 | `parse_key_block` | `pgcrypto::fuzz::parse_key_block` | key-block packet/flag parser |
 | `key_status` | `pgcrypto::fuzz::key_status` | SQL 2.3 key-status introspection (lifecycle fixtures, arbitrary `at_time` and key bytes) |
+| `sym_decrypt` | `pgcrypto::fuzz::sym_decrypt` | symmetric PGP packet/S2K/compression/MDC parser, text/debug path and option parser |
+| `pub_decrypt` | `pgcrypto::fuzz::pub_decrypt` | public-key PKESK parser and RSA/ElGamal/ECDH decryption, including a protected secret key and text/debug path (first input byte selects the key/path) |
+| `armor` | `pgcrypto::fuzz::armor` | ASCII armor encoder, decoder and header extractor |
 
 Build-check all targets with stable Rust (run in CI on PostgreSQL 19 after
 `cargo pgrx init`):
@@ -19,12 +22,16 @@ cargo check --locked --manifest-path fuzz/Cargo.toml --bins
 ```
 
 Seed the local corpus from the committed fixtures before running a target.
-The script encodes the `key_status` timestamp prefix and replaces `fuzz/corpus`
-(the directory is git-ignored):
+The script is additive: it adds or refreshes fixture seeds and encodes the
+`key_status` timestamp prefix without deleting inputs that libFuzzer has
+already evolved in `fuzz/corpus` (the directory is git-ignored):
 
 ```sh
 ./scripts/fuzz-seeds.sh
 ```
+
+It uses `tests/signed/`, `tests/detached/`, `tests/keys/`, `tests/encrypted/`
+and the lifecycle fixtures.
 
 Run a target locally with nightly Rust and `cargo-fuzz`. Reuse the seeded
 corpus and keep crash inputs outside the source tree or under the ignored
@@ -33,7 +40,7 @@ corpus and keep crash inputs outside the source tree or under the ignored
 ```sh
 cargo install cargo-fuzz --locked
 cd fuzz
-mkdir -p artifacts/{verify_message,detached_signature,parse_key_block,key_status}
+mkdir -p artifacts/{verify_message,detached_signature,parse_key_block,key_status,sym_decrypt,pub_decrypt,armor}
 cargo +nightly fuzz run verify_message corpus/verify_message -- \
   -max_total_time=300 -artifact_prefix=artifacts/verify_message/
 cargo +nightly fuzz run detached_signature corpus/detached_signature -- \
@@ -42,16 +49,24 @@ cargo +nightly fuzz run parse_key_block corpus/parse_key_block -- \
   -max_total_time=300 -artifact_prefix=artifacts/parse_key_block/
 cargo +nightly fuzz run key_status corpus/key_status -- \
   -max_total_time=300 -artifact_prefix=artifacts/key_status/
+cargo +nightly fuzz run sym_decrypt corpus/sym_decrypt -- \
+  -max_total_time=300 -artifact_prefix=artifacts/sym_decrypt/
+cargo +nightly fuzz run pub_decrypt corpus/pub_decrypt -- \
+  -max_total_time=300 -artifact_prefix=artifacts/pub_decrypt/
+cargo +nightly fuzz run armor corpus/armor -- \
+  -max_total_time=300 -artifact_prefix=artifacts/armor/
 ```
 
-`.github/workflows/fuzz.yml` runs all four targets nightly in a matrix (and on
+`.github/workflows/fuzz.yml` runs all seven targets nightly in a matrix (and on
 manual dispatch with an optional `seconds` input). It initializes pgrx for
-PostgreSQL 19, seeds the corpus with `scripts/fuzz-seeds.sh`, runs each target
-for 600 seconds by default, and uploads any crash artifacts with
-`actions/upload-artifact`. For a longer local soak, increase
-`-max_total_time`; the deterministic Rust/SQL soak tests around large
-keyrings, malformed prefixes and timestamp boundaries run with the regular
-test suite.
+PostgreSQL 19, restores the previous nightly corpus for each target with
+`actions/cache/restore`, seeds it additively with `scripts/fuzz-seeds.sh`,
+runs the target for 600 seconds by default, then saves the evolved corpus with
+`actions/cache/save` (also after a failure, when the corpus exists). Crash
+artifacts are uploaded with `actions/upload-artifact`. For a longer local
+soak, increase `-max_total_time`; the deterministic Rust/SQL soak tests around
+large keyrings, malformed prefixes and timestamp boundaries run with the
+regular test suite.
 
 The `fuzzing` Cargo feature exposes the hidden `pgcrypto::fuzz` entry points
 and is not enabled in normal extension builds. Findings that could affect SQL

@@ -39,4 +39,25 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "sym_decrypt"
+path = "fuzz_targets/sym_decrypt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pub_decrypt"
+path = "fuzz_targets/pub_decrypt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "armor"
+path = "fuzz_targets/armor.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

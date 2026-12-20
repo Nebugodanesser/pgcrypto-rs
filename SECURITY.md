@@ -220,16 +220,20 @@ suite and in `scripts/differential-pgp.sh`.
 - `fuzz/` contains `cargo-fuzz`/libFuzzer targets for the signed-message
   verification parser (`verify_message`), detached-signature parsing and
   verification (`detached_signature`), key-block parsing
-  (`parse_key_block`), and SQL 2.3 key-status evaluation (`key_status`, which
+  (`parse_key_block`), SQL 2.3 key-status evaluation (`key_status`, which
   sweeps all lifecycle fixtures around their timestamp boundaries and fuzzes
-  arbitrary key bytes plus `at_time`), backed by feature-gated entry points in
-  `pgcrypto::fuzz`. Stable CI compiles the targets on PostgreSQL 19;
-  `.github/workflows/fuzz.yml` seeds them from the committed fixtures with
-  `scripts/fuzz-seeds.sh` and runs each target nightly (or on manual dispatch)
-  for 600 seconds by default, uploading crash artifacts. The deterministic
-  soak tests additionally cover large repeated keyrings, malformed prefixes
-  and byte mutations, and integer/timestamp boundaries around the lifecycle
-  fixtures. Fuzzing is a defect-finding aid, not a proof of safety.
+  arbitrary key bytes plus `at_time`), symmetric and public-key decryption
+  (`sym_decrypt` and `pub_decrypt`, covering S2K, compression, MDC, RSA,
+  ElGamal, ECDH and the option parser), and ASCII armor (`armor`), backed by
+  feature-gated entry points in `pgcrypto::fuzz`. Stable CI compiles the
+  targets on PostgreSQL 19; `.github/workflows/fuzz.yml` restores the
+  previous per-target corpus from the Actions cache, seeds it additively from
+  the committed fixtures with `scripts/fuzz-seeds.sh`, runs each target nightly
+  (or on manual dispatch) for 600 seconds by default, saves the evolved corpus
+  and uploads crash artifacts. The deterministic soak tests additionally cover
+  large repeated keyrings, malformed prefixes and byte mutations, and
+  integer/timestamp boundaries around the lifecycle fixtures. Fuzzing is a
+  defect-finding aid, not a proof of safety.
 - Brainpool curves stay unsupported until rPGP accepts them, rather than
   pulling in a second cryptography stack. RFC 9580 v6 keys and post-quantum
   algorithms are out of scope for 1.x.

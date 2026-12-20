@@ -1,9 +1,10 @@
 name: Fuzz
 
-# Nightly libFuzzer run over the signing/verification and key-status parsers.
-# The stable CI workflow only compile-checks the targets; this workflow seeds
-# the corpus from the committed fixtures and runs every target for a bounded
-# time.  Crashes leave artifacts that are uploaded for triage.
+# Nightly libFuzzer run over the signing, key-status, decryption and armor
+# parsers. The stable CI workflow only compile-checks the targets; this
+# workflow seeds the corpus from the committed fixtures, restores the previous
+# nightly corpus for each target and persists newly evolved inputs. Crashes
+# leave artifacts that are uploaded for triage.
 on:
   schedule:
     - cron: "17 3 * * *"
@@ -37,6 +38,9 @@ jobs:
           - detached_signature
           - parse_key_block
           - key_status
+          - sym_decrypt
+          - pub_decrypt
+          - armor
     steps:
       - uses: actions/checkout@v4
 
@@ -78,6 +82,14 @@ jobs:
       - name: Initialise pgrx for PostgreSQL 19
         run: cargo +stable pgrx init --pg19 /usr/lib/postgresql/19/bin/pg_config
 
+      - name: Restore fuzz corpus
+        uses: actions/cache/restore@v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            fuzz-corpus-${{ matrix.target }}-
+
       - name: Seed the fuzz corpus
         run: ./scripts/fuzz-seeds.sh
 
@@ -100,6 +112,13 @@ jobs:
             -rss_limit_mb=2048 \
             -timeout=30 \
             -print_final_stats=1
+
+      - name: Save fuzz corpus
+        if: always() && hashFiles(format('fuzz/corpus/{0}/**', matrix.target)) != ''
+        uses: actions/cache/save@v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload crash artifacts
         if: failure()

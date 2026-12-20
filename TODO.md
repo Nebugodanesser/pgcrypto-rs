@@ -684,6 +684,29 @@ post-quantum algorithms and PostgreSQL 20 remain out of scope for 1.x.
       also passed across PostgreSQL 15–19. The nightly schedule starts after
       the push; triage any later uploaded artifacts.
 
+## Post-1.3 hardening — persistent fuzz corpus and broader targets
+
+- [x] Make `scripts/fuzz-seeds.sh` additive: refresh committed fixture seeds
+      while preserving libFuzzer-evolved inputs, and seed the new targets from
+      `tests/encrypted/` and `tests/keys/*.asc`.
+- [x] Persist per-target `fuzz/corpus/<target>` between nightly runs with
+      `actions/cache/restore` / `actions/cache/save`; keep crash-artifact
+      uploads and save the corpus when it exists even after a fuzz failure.
+- [x] Add `sym_decrypt`, `pub_decrypt` and `armor` fuzz targets and
+      feature-gated `pgcrypto::fuzz` entry points for symmetric/public-key
+      decryption, option parsing and armor encoding/decoding/headers.
+- [x] Add committed encrypted fixtures in `tests/encrypted/` covering
+      symmetric options/S2K/compression/MDC/text, RSA (default/options/text/
+      protected), ElGamal, Curve25519 and NIST P-256, documented in
+      `tests/encrypted/README.md`.
+- [x] Update `fuzz/README.md`, `SECURITY.md`, `README.md`, `docs/signing.md`
+      and `CONTRIBUTING.md`; validate `cargo fmt --check`, clippy with and
+      without `fuzzing`, `cargo test --lib` (248 passed), the stable fuzz
+      compile check, additive-seed preservation, and 5-second local smoke runs
+      of all seven nightly targets with no crash artifacts.
+- [ ] Trigger and observe the manual GitHub fuzz workflow to confirm corpus
+      restore/save on the Actions cache and clean runs of the new targets.
+
 ## Cross-version verification
 
 - [x] Local `cargo pgrx test` on PG 17 and PG 19

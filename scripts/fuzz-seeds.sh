@@ -1,23 +1,26 @@
 #!/usr/bin/env bash
-# Populate the cargo-fuzz seed corpus from the committed signing fixtures.
+# Populate the cargo-fuzz seed corpus from the committed fixtures.
 #
 # Usage:
 #   scripts/fuzz-seeds.sh [corpus-dir]
 #
-# The default destination is fuzz/corpus (ignored by git).  Re-running the
-# script replaces the generated corpus; it never touches fuzz/artifacts.
+# The default destination is fuzz/corpus (ignored by git).  The script is
+# additive: it adds or refreshes the fixture seeds but preserves inputs that
+# libFuzzer has evolved in place.  It never touches fuzz/artifacts.
 set -euo pipefail
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 root=$(dirname "$here")
 corpus=${1:-"$root/fuzz/corpus"}
 
-rm -rf "$corpus"
 mkdir -p \
     "$corpus/verify_message" \
     "$corpus/detached_signature" \
     "$corpus/parse_key_block" \
-    "$corpus/key_status"
+    "$corpus/key_status" \
+    "$corpus/sym_decrypt" \
+    "$corpus/pub_decrypt" \
+    "$corpus/armor"
 
 # Signed messages accepted by pgp_verify*.
 cp "$root"/tests/signed/*.bin "$corpus/verify_message/"
@@ -31,6 +34,34 @@ for key in "$root"/tests/keys/*.gpg "$root"/tests/keys/*.asc; do
     [ -f "$key" ] || continue
     cp "$key" "$corpus/parse_key_block/$(basename -- "$key")"
 done
+
+# Symmetric and public-key ciphertext fixtures (passphrase "secret", matching
+# the keys in tests/keys/) for the decryption parsers.  The public-key target
+# takes a leading selector byte choosing the key/debug/text path; refresh the
+# fixture seed in place so older unprefixed copies are replaced.
+cp "$root"/tests/encrypted/sym-*.bin "$corpus/sym_decrypt/"
+python3 - "$root" "$corpus/pub_decrypt" <<'PY'
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+out = Path(sys.argv[2])
+selectors = [
+    ("pub-rsa2048-protected", 5),
+    ("pub-rsa2048-text", 1),
+    ("pub-rsa2048", 0),
+    ("pub-elgamal", 2),
+    ("pub-cv25519", 3),
+    ("pub-nistp256", 4),
+]
+for fixture in sorted((root / "tests" / "encrypted").glob("pub-*.bin")):
+    selector = next(s for prefix, s in selectors if fixture.name.startswith(prefix))
+    (out / fixture.name).write_bytes(bytes([selector]) + fixture.read_bytes())
+PY
+
+# Real ASCII-armored blocks for the armor decoder/header extractor, including a
+# block with comment/version headers.
+cp "$root"/tests/keys/*.asc "$root"/tests/encrypted/*.asc "$corpus/armor/"
 
 # key_status inputs encode an arbitrary signed Unix time (8 bytes, little
 # endian) followed by a key block.  Seed the lifecycle fixtures around their

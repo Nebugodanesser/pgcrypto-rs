@@ -41,13 +41,14 @@ legacy provider. See the README for the throwaway-cluster commands.
 Pure Rust unit tests live in `#[test]` functions; keep them free of PostgreSQL
 calls so that the test binary still links against the server symbols.
 
-The `fuzz/` crate contains libFuzzer targets for the signing/verification
-parsers and `key_status`. Check that they still compile with
-`cargo check --locked --manifest-path fuzz/Cargo.toml --bins`; for a local
-run, seed the ignored corpus with `scripts/fuzz-seeds.sh` and use nightly and
-`cargo fuzz` as described in `fuzz/README.md`. The nightly workflow runs all
-four targets and uploads crash artifacts. Keep new fixtures in the relevant
-`tests/` directory so the seed script picks them up.
+The `fuzz/` crate contains libFuzzer targets for signing/verification,
+symmetric/public-key decryption, ASCII armor and `key_status`. Check that they
+still compile with `cargo check --locked --manifest-path fuzz/Cargo.toml
+--bins`; for a local run, seed the ignored corpus with `scripts/fuzz-seeds.sh`
+and use nightly and `cargo fuzz` as described in `fuzz/README.md`. The nightly
+workflow runs all seven targets, restores/saves each evolved corpus and uploads
+crash artifacts. Keep new fixtures in the relevant `tests/` directory so the
+seed script picks them up.
 
 ## Adding test keys
 

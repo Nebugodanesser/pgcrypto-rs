@@ -494,7 +494,11 @@ Security fix for SQL 2.1; no SQL catalogue, volatility or compatibility change.
       `Cargo.toml`/lockfiles to `1.1.1`
 - [x] Run fmt/clippy/unit/`pgrx` tests (PG 17 and PG 19), SQL upgrade script
       checks and two-way GnuPG interop locally
-- [ ] Release `v1.1.1` with packages and verify CI/release workflow
+- [x] Release `v1.1.1`: CI green on PostgreSQL 15–19 (run `50616862712`),
+      tag `v1.1.1` at `c815936`, release workflow run `50616878734` succeeded,
+      ten packages plus `SHA256SUMS` attached and verified (all checksums match;
+      deb/rpm metadata reports `1.1.1`; scripts include SQL `2.1` and the frozen
+      2.0/1.4/1.3 set)
 
 ## Expiration, revocation and trust policy — 1.2.0 (planned)
 

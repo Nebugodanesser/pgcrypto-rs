@@ -10,25 +10,24 @@ The extension is deliberately named **`pgcrypto`**: `CREATE EXTENSION pgcrypto`,
 contrib module uses. The long-term goal is a superset of the contrib API,
 including modern hash names and elliptic curves.
 
-> **New SQL 2.1 API in development — not compatible with contrib.**
-> The 1.1 development line adds OpenPGP signing and verification
-> (`pgp_sign*` / `pgp_verify*`) as extension SQL version **2.1**; Ed25519,
-> RSA (2048/3072/4096) and ECDSA (NIST P-256/P-384/P-521) signed messages and
-> detached signatures are implemented on `main`.
-> These functions do not exist in contrib `pgcrypto`. A database that uses
-> them cannot be downgraded or restored against contrib. The existing `2.0`
-> surface stays unchanged and contrib-compatible; see
-> [docs/signing.md](docs/signing.md) for the API contract and the official
-> PostgreSQL `pgcrypto` documentation links.
+> **Extension-only SQL 2.1 API — not compatible with contrib.**
+> Release 1.1.0 adds OpenPGP signing and verification (`pgp_sign*` /
+> `pgp_verify*`) as extension SQL version **2.1**: Ed25519, RSA
+> (2048/3072/4096) and ECDSA (NIST P-256/P-384/P-521) signed messages and
+> detached signatures. These functions do not exist in contrib `pgcrypto`.
+> A database that uses them cannot be downgraded or restored against contrib.
+> The existing `2.0` surface stays frozen and contrib-compatible (37
+> functions); see [docs/signing.md](docs/signing.md) for the API contract and
+> links to the official PostgreSQL `pgcrypto` documentation.
 
 ## Status
 
-Current release: **1.0.1**, extension SQL version **2.0** (same SQL catalogue
-as contrib 1.4, plus the newer algorithms and curves selected at run time). See
-[CHANGELOG.md](CHANGELOG.md) for the release summary. The `main` branch is in
-development for **1.1.0**: it defaults to extension SQL version **2.1**, while
-the contrib-compatible `2.0` script remains frozen and installable with
-`CREATE EXTENSION pgcrypto VERSION '2.0'`.
+Current release: **1.1.0**, extension SQL version **2.1** (the contrib-compatible
+`2.0` surface plus the extension-only OpenPGP signing and verification API).
+Database `2.0` remains frozen at the 37-function contrib 1.4 catalogue and is
+still installable with `CREATE EXTENSION pgcrypto VERSION '2.0'`; databases
+created with previous releases upgrade to `2.1` in place. See
+[CHANGELOG.md](CHANGELOG.md) for the release summary.
 
 Milestone M1 is complete:
 
@@ -121,10 +120,75 @@ key checksum and length (`Session key too big` above 32 bytes), and requires
 the PKESK to end after the second MPI. The secret key's checksum/SHA-1
 protection is verified locally with the same failures as contrib. Contrib's
 `pgcrypto` exposes no signature functions, so signing and verification are not
-part of the contrib compatibility surface. They are added as an extension-only
-SQL 2.1 API in the 1.1 development line; Ed25519, RSA (2048/3072/4096) and
-ECDSA (NIST P-256/P-384/P-521) signed messages and detached signatures are
-implemented on `main`. See [docs/signing.md](docs/signing.md).
+part of the contrib compatibility surface; they are an extension-only SQL 2.1
+API described below.
+
+### OpenPGP signing and verification (SQL 2.1, extension-only)
+
+SQL 2.1 adds sixteen signing and verification overloads and nothing else, for
+53 functions in total; the frozen `2.0` catalogue stays at the exact 37
+contrib functions. **This API is not compatible with contrib:** the functions
+do not exist there, so a database that uses them cannot be downgraded or
+restored against contrib `pgcrypto`. The full contract, error table and
+algorithm details are in [docs/signing.md](docs/signing.md); the reused armoring,
+NULL-handling and key-handling primitives link to the official PostgreSQL
+manual from there rather than duplicating it.
+
+Signed messages:
+
+- `pgp_sign(text, bytea [, text [, text]]) -> bytea` and
+  `pgp_sign_bytea(bytea, bytea [, text [, text]]) -> bytea`
+- `pgp_verify(bytea, bytea) -> text` and `pgp_verify_bytea(bytea, bytea) -> bytea`
+
+Detached signatures:
+
+- `pgp_sign_detached(text, bytea [, text [, text]]) -> bytea` and
+  `pgp_sign_detached_bytea(bytea, bytea [, text [, text]]) -> bytea`
+- `pgp_verify_detached(text, bytea, bytea) -> boolean` and
+  `pgp_verify_detached_bytea(bytea, bytea, bytea) -> boolean`
+
+The first data argument selects text or raw bytea input; signing overloads
+accept an optional key password (empty means unprotected, `NULL` returns
+`NULL` via `STRICT`) followed by an optional options string, with positional
+arguments and unnamed SQL argument lists. Signing functions are
+`VOLATILE STRICT PARALLEL SAFE`; verification functions are
+`IMMUTABLE STRICT PARALLEL SAFE`. Signing requires an unlocked secret key and
+emits binary OpenPGP output; compose ASCII armor with the existing `armor()` /
+`dearmor()` functions, because armor is not a signing option. A signed message
+contains one-pass signature, literal-data and signature packets; detached
+signing produces one standalone signature packet.
+
+The only option is `digest-algo=sha256|sha384|sha512`. Defaults and minimums
+follow the key: SHA-256 for RSA, Ed25519 and NIST P-256; SHA-384 for P-384
+(which rejects SHA-256); SHA-512 for P-521 (which rejects SHA-256 and SHA-384).
+Malformed, unknown or too-weak options raise SQLSTATE `22023`; key, password,
+parsing and signature failures raise `39000`. `text-mode=1` and `armor` are
+intentionally rejected as options. Verification accepts both binary signatures
+and OpenPGP text signatures (including `gpg --sign --textmode` /
+`--detach-sign --textmode`, with standard LF/CRLF canonicalisation), but the
+signing functions always emit binary signatures.
+
+Signing supports RSA PKCS#1 v1.5 (2048/3072/4096-bit keys), Ed25519 and ECDSA
+over NIST P-256/P-384/P-521, with SHA-256/SHA-384/SHA-512 subject to the curve
+minimums. DSA keys and SHA-1 signatures are accepted on **verification only**
+for legacy OpenPGP data; signing rejects them. Brainpool curves, RFC 9580 v6
+keys and post-quantum algorithms are out of scope for 2.1.
+
+Signing key selection prefers a signing-capable primary key and otherwise uses
+the single signing subkey; public-only keys, keys with no signing capability,
+ambiguous multiple signing subkeys, multiple key blocks and unsupported
+key algorithms/curves are rejected (algorithm support is checked before the
+password). Verification accepts public or secret key blocks and needs no
+password; a signed message returns its verified payload or raises an error and
+never returns unverified data, while detached verification returns `false` for
+a validly parsed supported signature over different data or with a different
+key, and raises an error for malformed, unsupported, multi-signature or
+ambiguous input. Key expiration, revocation and owner trust are not evaluated.
+GnuPG interoperability in both directions, including `gpg --detach-sign` and
+`gpg --verify sig data`, is covered by `scripts/interop-pgp-sign.sh` and the
+committed fixtures in `tests/signed/` and `tests/detached/`; see
+[SECURITY.md](SECURITY.md) for the zeroization, fuzzing and dependency-policy
+notes.
 
 Milestone M7 is complete — install and upgrade scripts:
 
@@ -264,9 +328,9 @@ differential script.
 ## Compatibility
 
 - PostgreSQL 15, 16, 17, 18 and 19.
-- Extension version `2.1` by default on `main` (the upcoming 1.1.0 line), with
-  the frozen `2.0` script still installable and upgrade paths from the contrib
-  versions `1.3` and `1.4` as well as from `2.0`.
+- Extension version `2.1` by default in release 1.1.0, with the frozen `2.0`
+  script still installable and upgrade paths from the contrib versions `1.3`
+  and `1.4` as well as from `2.0`.
 - Function catalog attributes (volatility, strictness, parallel safety) follow
   contrib unless a difference is documented.
 - `pgcrypto.builtin_crypto_enabled` (`on`/`off`/`fips`, `SUSET`) is present
@@ -329,10 +393,10 @@ supported target.
 - **`bp512` crate** (`elliptic-curves#1914`): no pure-Rust brainpool-512
   provider is used by the stack; tracked together with the rPGP blocker and
   not needed for M1.
-- **RFC 9580 v6 keys** (X25519, X448, Ed25519, Ed448): deliberately out of
-  scope for 1.0, because contrib has no v6 compatibility surface and the
-  SQL-visible functions do not sign. The primitives exist in rPGP if v6
-  becomes a compatibility requirement.
+- **RFC 9580 v6 keys** (X25519, X448, Ed25519, Ed448), Brainpool curves and
+  post-quantum algorithms: deliberately out of scope for the 1.1 signing API,
+  which operates on V4 keys and NIST/Ed25519 curves. The primitives for some v6
+  schemes exist in rPGP if v6 becomes a compatibility requirement.
 - **FIPS mode**: impossible by design without OpenSSL. `fips_mode()` returns
   `false` and the `fips` GUC setting behaves like `on`; this is documented
   behaviour rather than a bug.
@@ -378,27 +442,28 @@ and a release build with fat LTO:
 
 ```sh
 scripts/package.sh --pg-config /usr/lib/postgresql/19/bin/pg_config
-# dist/postgresql-19-pgcrypto_1.0.1_amd64.deb
-# dist/pgcrypto_19-1.0.1-1.x86_64.rpm
+# dist/postgresql-19-pgcrypto_1.1.0_amd64.deb
+# dist/pgcrypto_19-1.1.0-1.x86_64.rpm
 ```
 
-The `v1.0.1` GitHub release ships a `.deb` and an `.rpm` for **every**
+The `v1.1.0` GitHub release ships a `.deb` and an `.rpm` for **every**
 supported major version (PostgreSQL 15, 16, 17, 18 and 19), built on
 Ubuntu 22.04 x86_64 against the PGDG server headers, plus `SHA256SUMS`. The
-source package is still `1.0.1`; the published `v1.0.1` packages contain the
-PostgreSQL extension SQL version `2.0`. The `main` branch and packages built
-from it during 1.1 development default to SQL version `2.1` and also ship the
-frozen `2.0` script. For another architecture or distribution, rebuild
-with `scripts/package.sh` on the target (or in a matching container), because
-the binaries are not portable across older glibc versions.
+source package is `1.1.0` and the packages contain the PostgreSQL extension
+SQL version `2.1` together with the frozen `2.0`, `1.4` and `1.3` scripts and
+the `2.0 -> 2.1` upgrade script. The previous `v1.0.1` release contains SQL
+version `2.0`. For another architecture or distribution, rebuild with
+`scripts/package.sh` on the target (or in a matching container), because the
+binaries are not portable across older glibc versions.
 
 `.github/workflows/release.yml` automates that matrix: on a `v*` tag (or by
-manual dispatch) it builds the `.deb` and `.rpm` for PostgreSQL 15–19, installs
-the `.deb` on a throwaway cluster and runs `CREATE EXTENSION pgcrypto` plus
-digest/PGP/crypt/armor calls, checks the `.rpm` file list, writes
+manual dispatch) it builds the `.deb` and `.rpm` for PostgreSQL 15–19, checks
+that both package formats contain the 2.1 install and upgrade scripts, installs
+the `.deb` on a throwaway cluster and smoke-tests a fresh `CREATE EXTENSION`
+at `2.1` (including signing/verification) plus a `2.0 -> 2.1` upgrade, writes
 `dist/SHA256SUMS`, and uploads all ten packages and the checksum file to the
 GitHub release (creating it with generated notes if the tag has none yet).
-The `v1.0.1` assets are built and published by this workflow. The earlier
+The `v1.0.1` assets were built and published by this workflow. The earlier
 `v1.0.0` assets were produced with `scripts/package.sh` before it existed; the
 workflow itself was first verified end-to-end with a manual dispatch (ten
 packages and checksums).
@@ -409,29 +474,28 @@ in `Cargo.toml`:
 - Debian/Ubuntu layout: `postgresql-<major>-pgcrypto`, depending on
   `postgresql-<major>`, installing `/usr/lib/postgresql/<major>/lib/pgcrypto.so`
   and the extension SQL scripts under `/usr/share/postgresql/<major>/extension/`
-  (including the base 1.3, 1.4 and frozen 2.0 scripts, which pgrx does not copy
-  by itself).
+  (including the generated 2.1 base script and `2.0 -> 2.1` upgrade, plus the
+  base 1.3, 1.4 and frozen 2.0 scripts, which pgrx does not copy by itself).
   `Replaces: postgresql-<major>` lets the package take over the contrib
   `pgcrypto` files from the server package; other contrib extensions are not
   touched.
-- RPM/PGDG layout: `pgcrypto_<major>-1.0.1-1`, depending on
+- RPM/PGDG layout: `pgcrypto_<major>-1.1.0-1`, depending on
   `postgresql<major>-server`, installing under `/usr/pgsql-<major>/lib` and
   `/usr/pgsql-<major>/share/extension`. If `postgresql<major>-contrib` is
   installed it owns the same `pgcrypto` files; remove it or install with
   `rpm --replacefiles` when switching that one extension.
 
-The published `1.0.1` packages use SQL version `2.0`; `1.0.1` is the project
-release / package version. SQL version `2.1` (OpenPGP signing and
-verification) is in development on `main` and will ship in the `1.1.0` release
-line; the frozen 2.0 API remains available both in the 1.0.1 packages and in
-1.1 installations. Packages are unsigned and are built
-for the host's architecture and libc, so for a distribution release run
-`scripts/package.sh` on the target distribution (or a matching container).
-The RPM layout follows the PGDG `/usr/pgsql-<major>` convention.
+Release `1.1.0` is the project / package version; the extension SQL version in
+its packages is `2.1`, which adds the extension-only OpenPGP signing and
+verification API. The frozen 2.0 API remains available both in the 1.0.1
+packages and in 1.1 installations via `VERSION '2.0'`. Packages are unsigned
+and are built for the host's architecture and libc, so for a distribution
+release run `scripts/package.sh` on the target distribution (or a matching
+container). The RPM layout follows the PGDG `/usr/pgsql-<major>` convention.
 
 ### Versions and upgrades
 
-The extension installs as version `2.1` by default on `main`. Version `2.0`
+The extension installs as version `2.1` by default. Version `2.0`
 is frozen with the exact contrib 1.4 catalogue (all 37 functions, same
 signatures and attributes); 2.1 adds the sixteen extension-only signed-message
 and detached-signature overloads for 53 functions in total. The legacy scripts

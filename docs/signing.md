@@ -101,10 +101,12 @@ Semantics:
 | `pgp_verify_detached_bytea(data bytea, signature bytea, key bytea)` | `boolean` | `IMMUTABLE STRICT PARALLEL SAFE` |
 | `pgp_verify_detached(data text, signature bytea, key bytea)` | `boolean` | `IMMUTABLE STRICT PARALLEL SAFE` |
 
-Detached signatures use the same positional argument rules as the signed
-message functions: two/three/four arguments mean `(data, key)`,
-`(data, key, password)` and `(data, key, password, options)`, an empty password
-selects an unprotected key, and `NULL` arguments return `NULL` via `STRICT`.
+Detached signing uses the same positional argument rules as the signed-message
+functions: two/three/four arguments mean `(data, key)`, `(data, key, password)`
+and `(data, key, password, options)`, an empty password selects an unprotected
+key, and `NULL` arguments return `NULL` via `STRICT`. Detached verification
+always takes three arguments, `(data, signature, key)` in the matching
+`text`/`bytea` variant, and returns `NULL` if any of them is `NULL`.
 
 Semantics:
 
@@ -140,12 +142,12 @@ The 2.1 parser accepts only:
 
 Parsing rules:
 
-- Input is lowercased as ASCII and truncated at the first NUL byte, matching
-  the contrib option-parser conventions.
+- Input is truncated at the first NUL byte and ASCII-lowercased, matching the
+  contrib option-parser conventions.
 - A `NULL` or whitespace-only options string selects the defaults.
-- Items are separated by commas and must have the form `key=value` with
-  non-empty key and value; empty items, missing `=` or extra `=` are
-  malformed options.
+- Items are separated by commas and ASCII whitespace around items, keys and
+  values is trimmed. Each item must have the form `key=value` with non-empty
+  key and value; empty items, missing `=` or extra `=` are malformed options.
 - Unknown options, including `text-mode`, are rejected with the option name
   rather than ignored on both signed-message and detached signing. `armor` is
   deliberately **not** an option; use `armor()` / `dearmor()`. OpenPGP text
@@ -199,11 +201,13 @@ with SHA-1 is rejected as an unsupported digest (`22023`).
   password validation, so an unsupported key reports
   `Unsupported signing algorithm` even when it is protected.
 - **Verification:** accept a public or secret key block; for a secret key only
-  the public part is parsed and the password is never needed. The signature's
-  issuer key ID / fingerprint must match exactly one candidate key in the
-  supplied block. For signed messages a missing matching key raises `Wrong
-  key`; for detached signatures it returns `false`. More than one matching key
-  raises `Several key blocks given`. A signed message must contain exactly one
+  the public part is parsed and the password is never needed. A signature with
+  issuer key ID or fingerprint subpackets is matched against the primary keys
+  and subkeys in the supplied block; a signature with neither considers every
+  candidate key. Exactly one candidate must match. For signed messages a
+  missing matching key raises `Wrong key`; for detached signatures it returns
+  `false`. More than one matching key raises `Several key blocks given`. A
+  signed message must contain exactly one
   supported V4 data signature and a detached signature exactly one supported
   V4 signature packet; zero signatures, multiple signatures, unsupported
   signature versions/types/hashes and non-signed messages are rejected.

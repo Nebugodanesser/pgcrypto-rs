@@ -1,5 +1,90 @@
 # Changelog
 
+## [1.1.0] - 2026-12-20
+
+OpenPGP signing and verification release. The project/package version is
+`1.1.0`; the extension SQL version is **2.1**. SQL `2.0` remains frozen at
+the 37-function contrib 1.4 catalogue.
+
+### Versioning and compatibility
+
+- Default install is now extension SQL version `2.1` (53 functions). The
+  frozen `2.0` base script (37 contrib functions) and the `1.3`, `1.4`
+  scripts stay installable, and `1.3 -> 2.1`, `1.4 -> 2.1` and
+  `2.0 -> 2.1` upgrades are verified in CI.
+- The signing API is **extension-only and not compatible with contrib**. A
+  database that uses `pgp_sign*` / `pgp_verify*` cannot be run or restored
+  against contrib `pgcrypto`; portable schemas should stay on the `2.0`
+  surface. README and `docs/signing.md` carry an explicit warning.
+- The contrib-compatible 2.0 catalogue, runtime behaviour, contrib regression
+  suite and differential checks are unchanged.
+
+### OpenPGP signing and verification (SQL 2.1)
+
+- Signed messages: `pgp_sign(text, bytea [, text [, text]])`,
+  `pgp_sign_bytea(bytea, bytea [, text [, text]])`, `pgp_verify(bytea, bytea)`
+  and `pgp_verify_bytea(bytea, bytea)`.
+- Detached signatures: `pgp_sign_detached` / `pgp_sign_detached_bytea` with
+  optional password and options, and `pgp_verify_detached` /
+  `pgp_verify_detached_bytea` returning `boolean`.
+- Signatures cover RSA PKCS#1 v1.5 (2048/3072/4096), Ed25519 and ECDSA over
+  NIST P-256/P-384/P-521, both unprotected and S2K-protected V4 keys.
+  DSA keys and SHA-1 signatures are accepted on verification only.
+- Signing selects a signing-capable primary key or the single signing subkey;
+  public-only keys, missing/multiple signing keys, multiple key blocks and
+  unsupported algorithms/curves are rejected with specific errors. Verification
+  accepts public or secret key blocks, checks exactly one signature and one
+  matching key, returns signed-message payloads only after verification, and
+  returns `false` from detached verification for valid signatures over other
+  data or with another key while raising errors for malformed, unsupported or
+  ambiguous input.
+- Options accept only `digest-algo=sha256|sha384|sha512` with curve-aware
+  defaults and minimums (P-384 requires SHA-384+, P-521 requires SHA-512).
+  Malformed, unknown and too-weak options raise SQLSTATE `22023`; key,
+  password, parsing and verification failures raise `39000`.
+- `text-mode=1` is deliberately rejected as a signing option. Signing emits
+  binary OpenPGP packets so callers compose ASCII armor with `armor()` /
+  `dearmor()`. Verification accepts binary and OpenPGP text signatures,
+  including GnuPG `--textmode` signatures with standard CRLF canonicalisation.
+- Brainpool curves, RFC 9580 v6 keys and post-quantum algorithms remain out of
+  scope for 2.1. Key expiration, revocation and owner trust are not evaluated.
+- GnuPG interoperability is verified in both directions, including
+  `gpg --detach-sign` and `gpg --verify sig data`, with committed GnuPG
+  signed-message and detached fixtures.
+
+### Security and hardening
+
+- Secret material is zeroized on drop where practical across PGP key, packet,
+  S2K, session-key, bulk-cipher and intermediate plaintext buffers; residual
+  limitations (PostgreSQL-owned buffers, compiler/allocator copies and block
+  cipher key schedules behind `Box<dyn BlockCipher>`) are documented.
+- Added `fuzz/` with libFuzzer targets for the signed-message parser/verifier,
+  detached-signature parser/verifier and key-block parser; CI compiles them on
+  PostgreSQL 19.
+- Added `deny.toml` and a `cargo deny check` CI job forbidding OpenSSL, C
+  crypto stacks and native compression crates. Three transitive advisories
+  pinned by rPGP 0.22.1 are explicitly ignored with reasons and tracked in
+  `SECURITY.md`.
+- Updated `SECURITY.md` and `docs/signing.md` with the signing key/password
+  exposure model, SHA-1/DSA verification-only policy, nonce generation,
+  constant-time caveats and dependency policy.
+
+### Testing, CI and packaging
+
+- The existing `pg_test` suite, contrib regression suite (25/25) and all
+  three differential scripts against contrib pass unchanged on PostgreSQL
+  15–19.
+- Added signing unit/`pg_test` coverage and `scripts/interop-pgp-sign.sh`
+  (two-way GnuPG interop) to the CI matrix on PostgreSQL 15–19.
+- Release packages for PostgreSQL 15–19 now ship SQL version `2.1` together
+  with the 1.3, 1.4 and frozen 2.0 base scripts and the `2.0 -> 2.1` upgrade
+  script. The release workflow verifies both `.deb` and `.rpm` contents,
+  smoke-tests a fresh 2.1 install (including signing/verification) and a
+  `2.0 -> 2.1` upgrade, and publishes ten packages plus `SHA256SUMS`.
+- Added a README section documenting the extension-only signing/verification
+  API and its incompatibility with contrib, with the full contract in
+  `docs/signing.md`.
+
 ## [1.0.1] - 2026-12-16
 
 Packaging, testing and CI release: the extension SQL version stays `2.0` and
@@ -110,4 +195,5 @@ package version / project release is `1.0.0`.
 - No OpenSSL means no FIPS mode; `fips_mode()` always returns `false`.
 - PostgreSQL 20 support waits for pgrx to support that major version.
 
+[1.1.0]: https://github.com/Nebugodanesser/pgcrypto-rs/releases/tag/v1.1.0
 [1.0.0]: https://github.com/Nebugodanesser/pgcrypto-rs/releases/tag/v1.0.0

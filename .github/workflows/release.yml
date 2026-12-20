@@ -67,6 +67,26 @@ jobs:
       - name: Build the packages
         run: ./scripts/package.sh --pg-config /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
 
+      - name: Verify package contents
+        run: |
+          deb=$(ls dist/postgresql-${{ matrix.pg }}-pgcrypto_*.deb)
+          rpm_pkg=$(ls dist/pgcrypto_${{ matrix.pg }}-*.rpm)
+          dpkg-deb -c "$deb" | awk '{print $6}' | sort > "$RUNNER_TEMP/deb-files.txt"
+          rpm -qlp "$rpm_pkg" | sort > "$RUNNER_TEMP/rpm-files.txt"
+          cat "$RUNNER_TEMP/deb-files.txt"
+          cat "$RUNNER_TEMP/rpm-files.txt"
+          for name in pgcrypto.control pgcrypto--1.3.sql pgcrypto--1.4.sql \
+            pgcrypto--2.0.sql pgcrypto--2.0--2.1.sql pgcrypto--2.1.sql; do
+            grep -q "usr/share/postgresql/${{ matrix.pg }}/extension/$name\$" \
+              "$RUNNER_TEMP/deb-files.txt"
+            grep -q "/usr/pgsql-${{ matrix.pg }}/share/extension/$name\$" \
+              "$RUNNER_TEMP/rpm-files.txt"
+          done
+          grep -q "usr/lib/postgresql/${{ matrix.pg }}/lib/pgcrypto.so\$" \
+            "$RUNNER_TEMP/deb-files.txt"
+          grep -q "/usr/pgsql-${{ matrix.pg }}/lib/pgcrypto.so\$" \
+            "$RUNNER_TEMP/rpm-files.txt"
+
       # Install the .deb, create a cluster with the same major and exercise
       # the extension through SQL. This catches packaging mistakes that a
       # file listing does not (missing SQL, wrong module path, dependency).
@@ -81,26 +101,104 @@ jobs:
             -l "$RUNNER_TEMP/smoke.log" start
           trap '"$pg_bin/pg_ctl" -D "$data" stop >/dev/null' EXIT
           PGHOST="$RUNNER_TEMP" PGPORT=55433 PGUSER=postgres \
-            "$pg_bin/psql" -X -v ON_ERROR_STOP=1 -d postgres <<'SQL'
+            "$pg_bin/psql" -X -v ON_ERROR_STOP=1 -d postgres -v repo_root="$PWD" <<'SQL'
           CREATE EXTENSION pgcrypto;
-          SELECT extversion FROM pg_extension WHERE extname = 'pgcrypto';
+
+          SELECT (extversion = '2.1')::int AS ok
+          FROM pg_extension WHERE extname = 'pgcrypto' \gset
+          \if :ok
+          \else
+            SELECT 1 / 0;
+          \endif
+
+          SELECT (count(*) = 53)::int AS ok
+          FROM pg_depend d JOIN pg_proc p ON p.oid = d.objid
+          WHERE d.classid = 'pg_proc'::regclass
+            AND d.refclassid = 'pg_extension'::regclass
+            AND d.deptype = 'e'
+            AND d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pgcrypto') \gset
+          \if :ok
+          \else
+            SELECT 1 / 0;
+          \endif
+
           SELECT encode(digest('abc', 'sha256'), 'hex');
           SELECT pgp_sym_decrypt(pgp_sym_encrypt('smoke', 'pw'), 'pw');
           SELECT crypt('password', gen_salt('bf')) IS NOT NULL;
           SELECT dearmor(armor('abc'::bytea)) = 'abc'::bytea;
-          SQL
 
-      - name: Verify the .rpm contents
-        run: |
-          rpm -qlp dist/pgcrypto_${{ matrix.pg }}-*.rpm | sort
-          rpm -qlp dist/pgcrypto_${{ matrix.pg }}-*.rpm | grep -q \
-            "/usr/pgsql-${{ matrix.pg }}/share/extension/pgcrypto--2.0.sql"
-          rpm -qlp dist/pgcrypto_${{ matrix.pg }}-*.rpm | grep -q \
-            "/usr/pgsql-${{ matrix.pg }}/share/extension/pgcrypto--2.1.sql"
-          rpm -qlp dist/pgcrypto_${{ matrix.pg }}-*.rpm | grep -q \
-            "/usr/pgsql-${{ matrix.pg }}/share/extension/pgcrypto.control"
-          rpm -qlp dist/pgcrypto_${{ matrix.pg }}-*.rpm | grep -q \
-            "/usr/pgsql-${{ matrix.pg }}/lib/pgcrypto.so"
+          SELECT (pgp_verify_bytea(
+            pgp_sign_bytea('smoke'::bytea,
+              pg_read_binary_file(:'repo_root' || '/tests/keys/rsa2048.sec.gpg')),
+            pg_read_binary_file(:'repo_root' || '/tests/keys/rsa2048.pub.gpg')
+          ) = 'smoke'::bytea)::int AS ok \gset
+          \if :ok
+          \else
+            SELECT 1 / 0;
+          \endif
+
+          SELECT pgp_verify_detached_bytea(
+            'detached smoke'::bytea,
+            pgp_sign_detached_bytea('detached smoke'::bytea,
+              pg_read_binary_file(:'repo_root' || '/tests/keys/rsa2048.sec.gpg')),
+            pg_read_binary_file(:'repo_root' || '/tests/keys/rsa2048.pub.gpg')
+          )::int AS ok \gset
+          \if :ok
+          \else
+            SELECT 1 / 0;
+          \endif
+
+          DROP EXTENSION pgcrypto;
+          CREATE EXTENSION pgcrypto VERSION '2.0';
+
+          SELECT (extversion = '2.0')::int AS ok
+          FROM pg_extension WHERE extname = 'pgcrypto' \gset
+          \if :ok
+          \else
+            SELECT 1 / 0;
+          \endif
+
+          SELECT (count(*) = 37)::int AS ok
+          FROM pg_depend d JOIN pg_proc p ON p.oid = d.objid
+          WHERE d.classid = 'pg_proc'::regclass
+            AND d.refclassid = 'pg_extension'::regclass
+            AND d.deptype = 'e'
+            AND d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pgcrypto') \gset
+          \if :ok
+          \else
+            SELECT 1 / 0;
+          \endif
+
+          ALTER EXTENSION pgcrypto UPDATE TO '2.1';
+
+          SELECT (extversion = '2.1')::int AS ok
+          FROM pg_extension WHERE extname = 'pgcrypto' \gset
+          \if :ok
+          \else
+            SELECT 1 / 0;
+          \endif
+
+          SELECT (count(*) = 53)::int AS ok
+          FROM pg_depend d JOIN pg_proc p ON p.oid = d.objid
+          WHERE d.classid = 'pg_proc'::regclass
+            AND d.refclassid = 'pg_extension'::regclass
+            AND d.deptype = 'e'
+            AND d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pgcrypto') \gset
+          \if :ok
+          \else
+            SELECT 1 / 0;
+          \endif
+
+          SELECT (pgp_verify_bytea(
+            pgp_sign_bytea('after upgrade'::bytea,
+              pg_read_binary_file(:'repo_root' || '/tests/keys/rsa2048.sec.gpg')),
+            pg_read_binary_file(:'repo_root' || '/tests/keys/rsa2048.pub.gpg')
+          ) = 'after upgrade'::bytea)::int AS ok \gset
+          \if :ok
+          \else
+            SELECT 1 / 0;
+          \endif
+          SQL
 
       - name: Upload the packages
         uses: actions/upload-artifact@v4

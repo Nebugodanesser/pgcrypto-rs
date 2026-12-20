@@ -458,10 +458,10 @@ Legend as above: `[x]` done, `[~]` in progress, `[ ]` pending, `[!]` blocked.
 
 ### Stage 6 — documentation and 1.1.0 release
 
-- [ ] README section for signing/verification (2.1, extension-only)
-- [ ] CHANGELOG `[1.1.0]` with explicit SQL version `2.1`
-- [ ] `docs/signing.md` synced with final behaviour
-- [ ] release workflow smoke tests fresh `CREATE EXTENSION` -> 2.1 and
+- [x] README section for signing/verification (2.1, extension-only)
+- [x] CHANGELOG `[1.1.0]` with explicit SQL version `2.1`
+- [x] `docs/signing.md` synced with final behaviour
+- [x] release workflow smoke tests fresh `CREATE EXTENSION` -> 2.1 and
       `2.0 -> 2.1` upgrade; packages include 2.1 scripts
 - [ ] Bump Cargo to `1.1.0`, wait for green CI, tag `v1.1.0`, verify ten
       packages + `SHA256SUMS`

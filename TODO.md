@@ -576,7 +576,9 @@ OpenPGP key block and is never inferred.
       GnuPG interop, release smoke SQL, package contents and fixture
       regeneration locally (Brainpool, RFC 9580 v6 keys, post-quantum
       algorithms and PostgreSQL 20 remain out of scope for 1.x)
-- [~] Commit, push, tag and verify the `1.2.0` release assets/CI
+- [x] Commit, push, tag and verify the `1.2.0` release assets/CI (release
+      `v1.2.0` at `dc21838`; CI and release workflow green; ten `.deb`/`.rpm`
+      assets plus `SHA256SUMS` published and checksums verified)
 
 ## Cross-version verification
 

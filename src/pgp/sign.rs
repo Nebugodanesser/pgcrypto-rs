@@ -3867,6 +3867,196 @@ mod tests {
     }
 
     #[test]
+    fn key_status_large_keyring_soak() {
+        const REPEATS: usize = 64;
+        let mixed_keys: [&[u8]; 9] = [
+            LIFECYCLE_EXPIRED_KEY_PUB,
+            LIFECYCLE_EXPIRED_SUBKEY_PUB,
+            LIFECYCLE_REVOKED_KEY_PUB,
+            LIFECYCLE_REVOKED_SUBKEY_PUB,
+            LIFECYCLE_REVOKED_UID_ONLY_PUB,
+            LIFECYCLE_DESIGNATED_REVOKER_PUB,
+            LIFECYCLE_MULTI_UID_PUB,
+            LIFECYCLE_REVOKED_PRIMARY_SUBKEY_PUB,
+            LIFECYCLE_DOUBLE_REVOKED_KEY_PUB,
+        ];
+        let mut keyring = Vec::new();
+        for _ in 0..REPEATS {
+            keyring.extend_from_slice(LIFECYCLE_CONTROL_PUB);
+        }
+        for key in mixed_keys {
+            keyring.extend_from_slice(key);
+        }
+
+        let good = anchors(&[CONTROL_FPR]);
+        let rows = key_status(&keyring, LIFECYCLE_T0, &good).expect("status");
+        const MIXED_ROWS: usize = 13;
+        assert_eq!(rows.len(), REPEATS + MIXED_ROWS);
+
+        for row in &rows[..REPEATS] {
+            assert_eq!(row.fingerprint, CONTROL_FPR);
+            assert_eq!(row.primary_fingerprint, CONTROL_FPR);
+            assert!(!row.is_subkey);
+            assert!(row.can_certify && row.can_sign);
+            assert!(row.trusted && row.valid);
+            assert_eq!(row.status, "valid");
+            assert_eq!(row.reason, None);
+        }
+
+        let mixed = &rows[REPEATS..];
+        for row in mixed {
+            assert!(!row.trusted, "only the control block is anchored");
+        }
+        assert_eq!(mixed[0].fingerprint, EXPIRED_KEY_FPR);
+        assert!(mixed[0].valid);
+        assert_eq!(mixed[1].fingerprint, EXPIRED_SUBKEY_PRIMARY_FPR);
+        assert!(!mixed[1].is_subkey && mixed[1].valid);
+        assert_eq!(mixed[2].fingerprint, EXPIRED_SUBKEY_FPR);
+        assert!(mixed[2].is_subkey && mixed[2].valid);
+        assert_eq!(mixed[3].fingerprint, REVOKED_KEY_FPR);
+        assert!(mixed[3].valid);
+        assert_eq!(mixed[3].revoked_at, Some(LIFECYCLE_REVOKED_AT));
+        assert_eq!(mixed[4].fingerprint, REVOKED_SUBKEY_PRIMARY_FPR);
+        assert!(!mixed[4].is_subkey && mixed[4].valid);
+        assert!(mixed[5].is_subkey && mixed[5].valid);
+        assert_eq!(mixed[5].revoked_at, Some(LIFECYCLE_REVOKED_AT));
+        assert_eq!(mixed[6].fingerprint, REVOKED_UID_FPR);
+        assert!(mixed[6].valid);
+        assert_eq!(mixed[7].fingerprint, DESIGNATED_REVOKER_FPR);
+        assert!(!mixed[7].valid);
+        assert_eq!(mixed[7].status, "unsupported_revocation");
+        assert_eq!(mixed[8].fingerprint, MULTI_UID_FPR);
+        assert!(!mixed[8].is_subkey && mixed[8].valid);
+        assert_eq!(mixed[9].fingerprint, MULTI_UID_SUBKEY_FPR);
+        assert!(mixed[9].is_subkey && mixed[9].valid);
+        assert_eq!(mixed[10].fingerprint, REVOKED_PRIMARY_SUBKEY_FPR);
+        assert!(!mixed[10].is_subkey && mixed[10].valid);
+        assert_eq!(mixed[10].revoked_at, Some(LIFECYCLE_REVOKED_AT));
+        assert_eq!(mixed[11].fingerprint, REVOKED_PRIMARY_SUBKEY_SUBKEY_FPR);
+        assert!(mixed[11].is_subkey && mixed[11].valid);
+        assert_eq!(mixed[11].revoked_at, Some(LIFECYCLE_REVOKED_AT));
+        assert_eq!(mixed[12].fingerprint, DOUBLE_REVOKED_KEY_FPR);
+        assert!(mixed[12].valid);
+        assert_eq!(mixed[12].revoked_at, Some(LIFECYCLE_REVOKED_AT));
+
+        // Every block keeps its primary row before its subkey rows, and each
+        // subkey names the primary row immediately governing it.
+        let mut current_primary = "";
+        for row in &rows {
+            if row.is_subkey {
+                assert_eq!(row.primary_fingerprint, current_primary);
+            } else {
+                assert_eq!(row.primary_fingerprint, row.fingerprint);
+                current_primary = row.fingerprint.as_str();
+            }
+            assert_eq!(row.valid, row.status == "valid");
+            assert_eq!(row.reason.is_none(), row.valid);
+        }
+    }
+
+    #[test]
+    fn key_status_time_boundaries_and_extremes_soak() {
+        let fixtures: [&[u8]; 10] = [
+            LIFECYCLE_CONTROL_PUB,
+            LIFECYCLE_EXPIRED_KEY_PUB,
+            LIFECYCLE_EXPIRED_SUBKEY_PUB,
+            LIFECYCLE_REVOKED_KEY_PUB,
+            LIFECYCLE_REVOKED_SUBKEY_PUB,
+            LIFECYCLE_REVOKED_UID_ONLY_PUB,
+            LIFECYCLE_DESIGNATED_REVOKER_PUB,
+            LIFECYCLE_MULTI_UID_PUB,
+            LIFECYCLE_REVOKED_PRIMARY_SUBKEY_PUB,
+            LIFECYCLE_DOUBLE_REVOKED_KEY_PUB,
+        ];
+        let times = [
+            i64::MIN,
+            LIFECYCLE_T0 - 1,
+            LIFECYCLE_T0,
+            LIFECYCLE_SIGNED_AT - 1,
+            LIFECYCLE_SIGNED_AT,
+            LIFECYCLE_REVOKED_AT - 1,
+            LIFECYCLE_REVOKED_AT,
+            LIFECYCLE_KEY_EXPIRES - 1,
+            LIFECYCLE_KEY_EXPIRES,
+            LIFECYCLE_KEY_EXPIRES + 1,
+            i64::MAX,
+        ];
+        let good = anchors(&[CONTROL_FPR]);
+        for key in fixtures {
+            for at_time in times {
+                let rows = key_status(key, at_time, &good).expect("valid key block");
+                assert!(!rows.is_empty());
+                for row in &rows {
+                    assert_eq!(row.valid, row.status == "valid");
+                    assert_eq!(row.reason.is_none(), row.valid);
+                    if row.is_subkey {
+                        assert_ne!(row.primary_fingerprint, row.fingerprint);
+                    } else {
+                        assert_eq!(row.primary_fingerprint, row.fingerprint);
+                    }
+                    if at_time < row.created_at && row.status != "unsupported_revocation" {
+                        assert_eq!(row.status, "not_yet_valid");
+                    }
+                    if row.revoked_at.is_some_and(|at| at <= at_time)
+                        && at_time >= row.created_at
+                        && row.status != "unsupported_revocation"
+                    {
+                        assert_eq!(row.status, "revoked");
+                        assert!(!row.valid);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn key_status_malformed_prefixes_and_mutations_soak() {
+        let fixtures: [&[u8]; 10] = [
+            LIFECYCLE_CONTROL_PUB,
+            LIFECYCLE_EXPIRED_KEY_PUB,
+            LIFECYCLE_EXPIRED_SUBKEY_PUB,
+            LIFECYCLE_REVOKED_KEY_PUB,
+            LIFECYCLE_REVOKED_SUBKEY_PUB,
+            LIFECYCLE_REVOKED_UID_ONLY_PUB,
+            LIFECYCLE_DESIGNATED_REVOKER_PUB,
+            LIFECYCLE_MULTI_UID_PUB,
+            LIFECYCLE_REVOKED_PRIMARY_SUBKEY_PUB,
+            LIFECYCLE_DOUBLE_REVOKED_KEY_PUB,
+        ];
+        assert_eq!(
+            key_status(b"", LIFECYCLE_T0, &[]),
+            Err(SignError::CorruptKey)
+        );
+        for key in fixtures {
+            assert_eq!(
+                key_status(&key[..key.len() - 1], LIFECYCLE_T0, &[]),
+                Err(SignError::CorruptKey)
+            );
+            for len in 0..key.len() {
+                if let Ok(rows) = key_status(&key[..len], LIFECYCLE_T0, &[]) {
+                    assert!(!rows.is_empty());
+                }
+            }
+            let stride = (key.len() / 12).max(1);
+            for pos in (0..key.len()).step_by(stride) {
+                let mut mutated = key.to_vec();
+                mutated[pos] ^= 0x01;
+                if let Ok(rows) = key_status(&mutated, LIFECYCLE_T0, &[]) {
+                    assert!(!rows.is_empty());
+                }
+            }
+        }
+        // A corrupt trailing block rejects the entire keyring, including the
+        // already valid prefix block.
+        let mut mixed = LIFECYCLE_CONTROL_PUB.to_vec();
+        mixed.extend_from_slice(&LIFECYCLE_EXPIRED_KEY_PUB[..LIFECYCLE_EXPIRED_KEY_PUB.len() - 1]);
+        assert_eq!(
+            key_status(&mixed, LIFECYCLE_T0, &[]),
+            Err(SignError::CorruptKey)
+        );
+    }
+
+    #[test]
     fn lifecycle_status_helpers_cover_all_statuses_and_precedence() {
         assert_eq!(
             lifecycle_status(10, 20, false, false, false, false, None),

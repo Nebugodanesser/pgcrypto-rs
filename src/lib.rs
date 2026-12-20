@@ -5547,6 +5547,58 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
     }
 
     #[pg_test]
+    fn pgp_key_status_keyring_boundary_soak() {
+        const REPEATS: usize = 8;
+        let mut keyring = Vec::new();
+        for _ in 0..REPEATS {
+            keyring.extend_from_slice(LIFECYCLE_CONTROL_PUB);
+        }
+        for key in [
+            LIFECYCLE_EXPIRED_KEY_PUB,
+            LIFECYCLE_EXPIRED_SUBKEY_PUB,
+            LIFECYCLE_REVOKED_KEY_PUB,
+            LIFECYCLE_REVOKED_SUBKEY_PUB,
+            LIFECYCLE_REVOKED_UID_ONLY_PUB,
+            LIFECYCLE_DESIGNATED_REVOKER_PUB,
+            LIFECYCLE_MULTI_UID_PUB,
+            LIFECYCLE_REVOKED_PRIMARY_SUBKEY_PUB,
+            LIFECYCLE_DOUBLE_REVOKED_KEY_PUB,
+        ] {
+            keyring.extend_from_slice(key);
+        }
+        let blob = hex(&keyring);
+        let anchor = format!("ARRAY['{CONTROL_FPR}']");
+        let summary = |at_time: &str| {
+            query_text(&format!(
+                "SELECT concat_ws('|', \
+                     count(*)::text, \
+                     count(*) FILTER (WHERE trusted)::text, \
+                     count(*) FILTER (WHERE status = 'valid')::text, \
+                     count(*) FILTER (WHERE status = 'expired')::text, \
+                     count(*) FILTER (WHERE status = 'revoked')::text, \
+                     count(*) FILTER (WHERE status = 'unsupported_revocation')::text, \
+                     count(*) FILTER (WHERE is_subkey)::text) \
+                 FROM pgp_key_status(decode('{}', 'hex'), {at_time}, {anchor})",
+                blob,
+            ))
+        };
+        assert_eq!(summary(LIFECYCLE_T0), "21|8|20|0|0|1|4");
+        assert_eq!(summary(LIFECYCLE_KEY_EXPIRES), "21|8|12|2|6|1|4");
+        // A trailing malformed block rejects the whole keyring.
+        let mut corrupt = LIFECYCLE_CONTROL_PUB.to_vec();
+        corrupt
+            .extend_from_slice(&LIFECYCLE_EXPIRED_KEY_PUB[..LIFECYCLE_EXPIRED_KEY_PUB.len() - 1]);
+        expect_sql_error(
+            &format!(
+                "SELECT count(*) FROM pgp_key_status(decode('{}', 'hex'), {LIFECYCLE_T0}, {anchor})",
+                hex(&corrupt)
+            ),
+            "39000",
+            "Corrupt key packet",
+        );
+    }
+
+    #[pg_test]
     fn pgp_sign_error_sqlstates() {
         for options in ["text-mode=1", "digest-algo=sha1", "digest-algo"] {
             for function in ["pgp_sign", "pgp_sign_detached"] {

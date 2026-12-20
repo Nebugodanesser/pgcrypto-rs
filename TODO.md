@@ -655,6 +655,32 @@ post-quantum algorithms and PostgreSQL 20 remain out of scope for 1.x.
       run `50630377812` succeeded; ten `.deb`/`.rpm` assets plus `SHA256SUMS`
       published and checksums verified; expanded release notes published)
 
+## Post-1.3 hardening — nightly fuzzing and soak
+
+- [x] Add `.github/workflows/fuzz.yml`: nightly schedule plus
+      `workflow_dispatch` with a bounded `seconds` input, a matrix over
+      `verify_message`, `detached_signature`, `parse_key_block` and
+      `key_status`, pgrx initialization for PostgreSQL 19, seeded corpus,
+      per-target `-max_total_time`/`-rss_limit_mb`/`-timeout` limits and
+      crash-artifact upload.
+- [x] Add `scripts/fuzz-seeds.sh` to build the ignored `fuzz/corpus` from
+      `tests/signed/`, `tests/detached/`, all `tests/keys/` blocks and
+      lifecycle fixtures prefixed with the `key_status` timestamp encoding.
+- [x] Add deterministic Rust unit soak tests for repeated multi-block
+      keyrings, all truncated prefixes and sampled byte mutations of the
+      lifecycle fixtures, and lifecycle timestamp boundaries including
+      `i64::MIN`/`i64::MAX`.
+- [x] Add the SQL `pg_test` keyring/boundary soak test and document the local
+      and nightly fuzzing workflow in `fuzz/README.md`, `SECURITY.md`,
+      `README.md`, `docs/signing.md` and `CONTRIBUTING.md`.
+- [x] Validate `cargo fmt --check`, `cargo clippy --features pg19
+      --no-default-features -- -D warnings`, `cargo test --lib` (including the
+      new unit/`pg_test` soak tests), `cargo check --locked --manifest-path
+      fuzz/Cargo.toml --bins`, and a local 10-second `cargo +nightly fuzz run`
+      smoke run of all four targets.
+- [ ] Observe the first scheduled/manual GitHub workflow run and triage any
+      uploaded crash artifacts (the nightly schedule starts after the push).
+
 ## Cross-version verification
 
 - [x] Local `cargo pgrx test` on PG 17 and PG 19

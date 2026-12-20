@@ -1,0 +1,111 @@
+name: Fuzz
+
+# Nightly libFuzzer run over the signing/verification and key-status parsers.
+# The stable CI workflow only compile-checks the targets; this workflow seeds
+# the corpus from the committed fixtures and runs every target for a bounded
+# time.  Crashes leave artifacts that are uploaded for triage.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Seconds to fuzz each target (positive integer)"
+        required: false
+        default: "600"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - verify_message
+          - detached_signature
+          - parse_key_block
+          - key_status
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Add the PGDG apt repository
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] \
+            https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+
+      - name: Install PostgreSQL 19 headers
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            postgresql-19 \
+            postgresql-server-dev-19 \
+            clang libclang-dev pkg-config build-essential
+
+      - name: Install Rust stable and nightly
+        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz -> target
+          key: fuzz-${{ matrix.target }}
+
+      - name: Install cargo-pgrx and cargo-fuzz
+        run: |
+          cargo +stable install cargo-pgrx --version 0.20.1 --locked
+          cargo +stable install cargo-fuzz --locked
+
+      - name: Initialise pgrx for PostgreSQL 19
+        run: cargo +stable pgrx init --pg19 /usr/lib/postgresql/19/bin/pg_config
+
+      - name: Seed the fuzz corpus
+        run: ./scripts/fuzz-seeds.sh
+
+      - name: Fuzz ${{ matrix.target }}
+        env:
+          FUZZ_SECONDS: ${{ inputs.seconds || '600' }}
+        run: |
+          case "$FUZZ_SECONDS" in
+            ''|*[!0-9]*) echo "seconds must be a positive integer" >&2; exit 2 ;;
+          esac
+          if [ "$FUZZ_SECONDS" -le 0 ]; then
+            echo "seconds must be a positive integer" >&2
+            exit 2
+          fi
+          mkdir -p "fuzz/artifacts/${{ matrix.target }}"
+          cd fuzz
+          cargo +nightly fuzz run "${{ matrix.target }}" "corpus/${{ matrix.target }}" -- \
+            -max_total_time="$FUZZ_SECONDS" \
+            -artifact_prefix="artifacts/${{ matrix.target }}/" \
+            -rss_limit_mb=2048 \
+            -timeout=30 \
+            -print_final_stats=1
+
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-${{ matrix.target }}-artifacts
+          path: fuzz/artifacts/${{ matrix.target }}/
+          if-no-files-found: ignore
+          retention-days: 30

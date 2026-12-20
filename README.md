@@ -924,7 +924,12 @@ designated revokers, malformed inputs and `STRICT` `NULL` behavior.
 Ed25519, RSA and ECDSA, including `gpg --detach-sign`, `gpg --verify sig
 data`, deterministic `--faked-system-time` lifecycle fixtures, explicit
 time/trust-anchor API behavior, and `pgp_key_status` rows (and runs in CI on
-PostgreSQL 15–19).
+PostgreSQL 15–19). The deterministic soak tests also exercise
+`pgp_key_status` over repeated multi-block keyrings, every truncated prefix and
+sampled byte mutations of the lifecycle fixtures, and timestamp boundaries
+from `i64::MIN` to `i64::MAX`. `.github/workflows/fuzz.yml` runs the four
+`fuzz/` libFuzzer targets nightly (or on manual dispatch) with a corpus seeded
+from the committed fixtures; see [fuzz/README.md](fuzz/README.md).
 
 The full matrix covers all raw cipher and mode combinations, all OpenPGP
 symmetric ciphers, RSA and ElGamal in both directions against contrib, and every

@@ -32,4 +32,11 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "key_status"
+path = "fuzz_targets/key_status.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

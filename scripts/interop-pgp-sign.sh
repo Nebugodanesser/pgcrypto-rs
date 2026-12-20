@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Two-way GnuPG interoperability check for the SQL 2.2 signing API.
+# Two-way GnuPG interoperability check for the SQL 2.2 signing API and the
+# additive SQL 2.3 key-status introspection helper.
 #
 #   * GnuPG signs messages with Ed25519, RSA (2048/3072/4096, protected and
 #     unprotected), ECDSA P-256/P-384/P-521 and DSA; pgp_verify /
@@ -16,6 +17,10 @@
 #     verify at explicit times with caller-supplied trust anchors (including
 #     expiration/signature-expiration boundaries), lifecycle violations fail
 #     closed, and explicit-time pgp_sign* signatures verify with GnuPG.
+#   * Key status 2.3: `pgp_key_status` reports GnuPG lifecycle fixtures with
+#     the expected capabilities, trust, timestamps, status precedence,
+#     subkey cascade, multiple-revocation earliest timestamp, keyring order and
+#     malformed/STRICT input handling.
 #
 # Prerequisites:
 #   * a running PostgreSQL with the Rust pgcrypto extension installed
@@ -628,3 +633,146 @@ expect_sql_error "SELECT pgp_sign_bytea('x'::bytea, (SELECT sec FROM sign_intero
     39000 'Key has expired'
 
 echo "OK: lifecycle-aware SQL 2.2 signing and verification interoperate with GnuPG"
+
+# -- Key-status introspection SQL 2.3 --------------------------------------
+
+MULTI_UID_FPR=E70C79F7337FAC3202E0580CDC8C1EF6EA4584FD
+REVOKED_PRIMARY_SUBKEY_FPR=0B74A29F0F462574FA3E99A321AAEB6748300DFF
+DOUBLE_REVOKED_KEY_FPR=233C1BE7BA910703A01D7E541501C01DAAAFFE37
+TREV2=$((TREV + 3600))
+
+[[ $(sql_hex "SELECT count(*) FROM pg_proc
+            WHERE pronamespace = 'public'::regnamespace
+              AND proname = 'pgp_key_status'
+              AND pg_get_function_identity_arguments(oid) =
+                  'bytea, timestamp with time zone, text[]'
+              AND provolatile = 'i' AND proisstrict AND proparallel = 's'") == 1 ]] \
+    || fail "SQL 2.3 pgp_key_status catalog signature/attributes differ"
+
+status_field_list="fingerprint, key_id, primary_fingerprint, is_subkey, can_certify, \
+can_sign, can_encrypt, can_authenticate, extract(epoch FROM created_at)::bigint, \
+coalesce(extract(epoch FROM expires_at)::bigint::text, 'NULL'), \
+coalesce(extract(epoch FROM revoked_at)::bigint::text, 'NULL'), trusted, valid, status, \
+coalesce(reason, 'NULL')"
+
+control_status=$(sql_hex "SELECT concat_ws('|', $status_field_list)
+    FROM pgp_key_status(
+        (SELECT pub FROM sign_interop_keys WHERE name = 'lifecycle-control'),
+        to_timestamp($TSIGN),
+        ARRAY['  ' || lower('$CONTROL_FPR') || '  ', '$CONTROL_FPR'])")
+expected_control="$CONTROL_FPR|F0834C7C7C189CF7|$CONTROL_FPR|f|t|t|f|f|1735689600|NULL|NULL|t|t|valid|NULL"
+[[ $control_status == "$expected_control" ]] \
+    || fail "pgp_key_status control row differs: $control_status"
+
+# Trust never changes lifecycle validity; empty anchors trust nothing.
+[[ $(sql_hex "SELECT trusted::text || '|' || valid::text || '|' || status
+            FROM pgp_key_status(
+                (SELECT pub FROM sign_interop_keys WHERE name = 'lifecycle-control'),
+                to_timestamp($TSIGN), ARRAY[]::text[])") == "false|true|valid" ]] \
+    || fail "pgp_key_status empty trust anchors changed validity"
+
+# Expiration, future revocation reporting and effective revocation.
+[[ $(sql_hex "SELECT valid::text || '|' || status || '|' || coalesce(reason, 'NULL') || '|' ||
+            extract(epoch FROM expires_at)::bigint
+            FROM pgp_key_status(
+                (SELECT pub FROM sign_interop_keys WHERE name = 'lifecycle-expired-key'),
+                to_timestamp($TKEYEXP), ARRAY[]::text[])") == "false|expired|Key has expired|$TKEYEXP" ]] \
+    || fail "pgp_key_status expired-key row differs"
+[[ $(sql_hex "SELECT valid::text || '|' || status || '|' ||
+            coalesce(extract(epoch FROM revoked_at)::bigint::text, 'NULL')
+            FROM pgp_key_status(
+                (SELECT pub FROM sign_interop_keys WHERE name = 'lifecycle-revoked-key'),
+                to_timestamp($((TREV - 1))), ARRAY[]::text[])") == "true|valid|$TREV" ]] \
+    || fail "pgp_key_status future revocation reporting differs"
+[[ $(sql_hex "SELECT valid::text || '|' || status || '|' || coalesce(reason, 'NULL') || '|' ||
+            coalesce(extract(epoch FROM revoked_at)::bigint::text, 'NULL')
+            FROM pgp_key_status(
+                (SELECT pub FROM sign_interop_keys WHERE name = 'lifecycle-revoked-key'),
+                to_timestamp($TREV), ARRAY[]::text[])") == "false|revoked|Key has been revoked|$TREV" ]] \
+    || fail "pgp_key_status revoked-key row differs"
+
+# Revoking the primary cascades to the subkey row, which keeps its own
+# capabilities; both rows carry the primary revocation boundary.
+revoked_primary_subkey_pub=$(hex "$keys/lifecycle-revoked-primary-subkey.pub.gpg")
+[[ $(sql_hex "SELECT count(*)::text || '|' ||
+            bool_and((NOT valid) AND status = 'revoked' AND reason = 'Key has been revoked'
+                AND extract(epoch FROM revoked_at)::bigint = $TREV)::text || '|' ||
+            max(CASE WHEN is_subkey THEN can_sign::text ELSE can_certify::text END)
+            FROM pgp_key_status(decode('$revoked_primary_subkey_pub', 'hex'),
+                to_timestamp($TREV), ARRAY[]::text[])") == "2|true|true" ]] \
+    || fail "pgp_key_status primary-revocation cascade differs"
+
+# Multiple verified revocations report the earliest timestamp at both
+# revocation times.
+double_revoked_pub=$(hex "$keys/lifecycle-double-revoked-key.pub.gpg")
+for when in "$TREV" "$TREV2"; do
+    [[ $(sql_hex "SELECT extract(epoch FROM revoked_at)::bigint || '|' || status || '|' || coalesce(reason, 'NULL')
+                FROM pgp_key_status(decode('$double_revoked_pub', 'hex'),
+                    to_timestamp($when), ARRAY[]::text[])") == "$TREV|revoked|Key has been revoked" ]] \
+        || fail "pgp_key_status earliest revocation differs at $when"
+done
+
+# Multi-UID fixture: future secondary UID self-signature does not hide the
+# active T0 UID self-signature; primary and subkey are valid at T0 and TSIGN.
+multi_uid_pub=$(hex "$keys/lifecycle-multi-uid.pub.gpg")
+for when in "$T0" "$TSIGN"; do
+    [[ $(sql_hex "SELECT count(*)::text || '|' ||
+                bool_and(valid)::text || '|' ||
+                max(CASE WHEN NOT is_subkey THEN can_certify::text ELSE can_sign::text END)
+                FROM pgp_key_status(decode('$multi_uid_pub', 'hex'),
+                    to_timestamp($when), ARRAY['$MULTI_UID_FPR'])") == "2|true|true" ]] \
+        || fail "pgp_key_status multi-UID fixture differs at $when"
+done
+
+# Revoked-UID-only derived block becomes revoked when its sole UID is revoked.
+uid_only_pub=$(hex "$keys/lifecycle-revoked-uid-only.pub.gpg")
+[[ $(sql_hex "SELECT valid::text || '|' || status || '|' || coalesce(reason, 'NULL') || '|' ||
+            coalesce(extract(epoch FROM revoked_at)::bigint::text, 'NULL')
+            FROM pgp_key_status(decode('$uid_only_pub', 'hex'),
+                to_timestamp($TREV), ARRAY[]::text[])") == "false|revoked|Key has been revoked|$TREV" ]] \
+    || fail "pgp_key_status revoked-UID-only row differs"
+
+# Designated revokers fail closed even when trusted.
+[[ $(sql_hex "SELECT trusted::text || '|' || valid::text || '|' ||
+            can_certify::text || '|' || can_sign::text || '|' ||
+            can_encrypt::text || '|' || can_authenticate::text || '|' ||
+            coalesce(expires_at::text, 'NULL') || '|' || coalesce(revoked_at::text, 'NULL') || '|' ||
+            status || '|' || coalesce(reason, 'NULL')
+            FROM pgp_key_status(decode('$designated_pub', 'hex'),
+                to_timestamp($TSIGN), ARRAY['$DESIGNATED_REVOKER_FPR'])") == "true|false|false|false|false|false|NULL|NULL|unsupported_revocation|Unsupported revocation mechanism" ]] \
+    || fail "pgp_key_status unsupported-revocation row differs"
+
+# Keyring order: block order preserved; primary before its subkeys.
+keyring_hex=$(hex "$keys/lifecycle-control.pub.gpg")$(hex "$keys/lifecycle-expired-subkey.pub.gpg")
+[[ $(sql_hex "SELECT string_agg(fingerprint, ',' ORDER BY rn)
+            FROM (SELECT fingerprint, row_number() OVER () AS rn
+                  FROM pgp_key_status(decode('$keyring_hex', 'hex'),
+                      to_timestamp($TKEYEXP), ARRAY[]::text[])) rows") == \
+    "$CONTROL_FPR,80ACFEC86E57B39DBAB7E394AC52E43A8B28ECDA,8C71B8B51A20A89CB6E5E090D6282482197548FA" ]] \
+    || fail "pgp_key_status keyring order differs"
+
+# Fractional pre-1970 timestamps floor to whole seconds; invalid inputs raise
+# the documented SQLSTATEs and STRICT NULLs return zero rows.
+[[ $(sql_hex "SELECT status FROM pgp_key_status(
+            (SELECT pub FROM sign_interop_keys WHERE name = 'lifecycle-control'),
+            timestamptz '1969-12-31 23:59:59.999999+00', ARRAY[]::text[])") == not_yet_valid ]] \
+    || fail "pgp_key_status fractional timestamp handling differs"
+expect_sql_error "SELECT count(*) FROM pgp_key_status(
+    (SELECT pub FROM sign_interop_keys WHERE name = 'lifecycle-control'),
+    timestamptz 'infinity', ARRAY['$CONTROL_FPR'])" \
+    22023 'Invalid lifecycle time'
+expect_sql_error "SELECT count(*) FROM pgp_key_status(
+    (SELECT pub FROM sign_interop_keys WHERE name = 'lifecycle-control'),
+    to_timestamp($T0), ARRAY['not-a-fingerprint'])" \
+    22023 'Malformed trust anchor "not-a-fingerprint"'
+expect_sql_error "SELECT count(*) FROM pgp_key_status(decode('00', 'hex'),
+    to_timestamp($T0), ARRAY['$CONTROL_FPR'])" \
+    39000 'Corrupt key packet'
+for null_query in \
+    "SELECT count(*) FROM pgp_key_status(NULL, to_timestamp($T0), ARRAY['$CONTROL_FPR'])" \
+    "SELECT count(*) FROM pgp_key_status((SELECT pub FROM sign_interop_keys WHERE name = 'lifecycle-control'), NULL, ARRAY['$CONTROL_FPR'])" \
+    "SELECT count(*) FROM pgp_key_status((SELECT pub FROM sign_interop_keys WHERE name = 'lifecycle-control'), to_timestamp($T0), NULL)"; do
+    [[ $(sql_hex "$null_query") == 0 ]] || fail "pgp_key_status STRICT NULL did not return zero rows"
+done
+
+echo "OK: SQL 2.3 pgp_key_status reports lifecycle fixtures and trust correctly"

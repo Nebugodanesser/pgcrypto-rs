@@ -1,25 +1,31 @@
 # pgcrypto (Rust) — project checklist
 
 Target: drop-in `pgcrypto` replacement, MIT, pure Rust where possible, pgrx 0.20.1,
-PostgreSQL 15–19, install/upgrade scripts `1.3`, `1.4`, `2.0`, `2.1`, `2.2`.
+PostgreSQL 15–19, install/upgrade scripts `1.3`, `1.4`, `2.0`, `2.1`, `2.2`,
+`2.3`.
+Current release: `1.3.0` uses SQL version `2.3` (62 functions), adding the
+additive `pgp_key_status` key-status/introspection helper plus lifecycle
+hardening fixtures, tests and a `key_status` fuzz target. SQL `2.2` stays
+frozen at 61 functions, SQL `2.1` frozen at 53 lifecycle-blind functions and
+SQL `2.0` frozen at the 37-function contrib-compatible catalogue.
 Released `1.1.0` uses SQL version `2.1` and adds the extension-only OpenPGP
-signing API; `2.0` stays frozen and contrib-compatible (37 functions).
-Released `1.1.1` is a security fix on SQL `2.1` that adds cryptographic
-key-binding validation; SQL `2.1` keeps the same 53 functions and attributes.
-Released `1.2.0` uses SQL version `2.2` (61 functions), adding eight
-lifecycle-aware overloads for expiration, revocation and caller-supplied trust
-policy; SQL `2.1` stays frozen at 53 lifecycle-blind functions and SQL `2.0`
-at 37 contrib functions. Previous releases (`1.0.0`, `1.0.1`) use SQL version
-`2.0`; see "Signing and verification — 1.1.0", "1.1.1 — key-binding
-verification" and "1.2.0 — expiration, revocation and trust policy" below.
+signing API. Released `1.1.1` is a security fix on SQL `2.1` that adds
+cryptographic key-binding validation; SQL `2.1` keeps the same 53 functions
+and attributes. Released `1.2.0` uses SQL version `2.2` (61 functions), adding
+eight lifecycle-aware overloads for expiration, revocation and
+caller-supplied trust policy. Previous releases (`1.0.0`, `1.0.1`) use SQL
+version `2.0`; see "Signing and verification — 1.1.0", "1.1.1 — key-binding
+verification", "1.2.0 — expiration, revocation and trust policy" and
+"1.3.0 — key-status introspection" below.
 
-## Resume after a reboot / power loss (updated 2026-12-16)
+## Resume after a reboot / power loss (updated 2026-12-20)
 
-`v1.0.1` is the current release: the same extension SQL version (`2.0`) and
-runtime behaviour as `v1.0.0` (commit `34fb359`), with the testing, CI and
-documentation work below and workflow-built `.deb`/`.rpm` packages plus
-`SHA256SUMS` attached.  Everything below is committed; the CI matrix was green
-on all five majors, and the checklist is kept as a record of that session:
+`v1.3.0` is the current release line (SQL `2.3`, 62 functions); `v1.2.0` (SQL
+`2.2`, 61 functions), `v1.1.1` (SQL `2.1`, 53 functions) and the `v1.0.x`
+releases (SQL `2.0`, 37 functions) remain available and frozen. The 1.3.0
+working checklist is "1.3.0 — key-status introspection" below; the
+environment and historical `v1.0.1` release record are kept here for local
+work after a reboot:
 
 - [x] Analyse CVE-2026-14663 and contrib commits `7f81519ec3` (strict
       base64) and `49e7954148` (`ignore-cipher-failure`); recorded in
@@ -579,6 +585,73 @@ OpenPGP key block and is never inferred.
 - [x] Commit, push, tag and verify the `1.2.0` release assets/CI (release
       `v1.2.0` at `dc21838`; CI and release workflow green; ten `.deb`/`.rpm`
       assets plus `SHA256SUMS` published and checksums verified)
+
+## Key-status introspection and lifecycle hardening — 1.3.0
+
+Target: additive SQL version **2.3** (one function, 62 total) without changing
+frozen SQL `2.0` (37), `2.1` (53) or `2.2` (61). Brainpool, RFC 9580 v6 keys,
+post-quantum algorithms and PostgreSQL 20 remain out of scope for 1.x.
+
+### Design and implementation
+
+- [x] Choose additive SQL 2.3 contract: `pgp_key_status(key bytea, at_time
+      timestamptz, trust_anchors text[]) RETURNS TABLE (...)` as `IMMUTABLE
+      STRICT PARALLEL SAFE`, 15 named `OUT` columns, positional unnamed inputs.
+- [x] Reuse 2.2 key-block parsing/binding validation and add lifecycle
+      evaluators with statuses `valid`, `not_yet_valid`, `expired`, `revoked`,
+      `no_valid_self_signature` and `unsupported_revocation`, using exact 2.2
+      error text in `reason` (`NULL` for `valid`) and frozen 2.2 precedence.
+- [x] Derive capabilities only from newest active verified self-signatures
+      (combined across ties; `can_encrypt` = comms OR storage); record
+      `can_certify`, `can_sign`, `can_encrypt`, `can_authenticate` in verified
+      key packets; emit earliest expiration/revocation boundaries including
+      future verified revocations; cascade primary failure to subkeys while
+      keeping subkey capabilities; fail closed for unsupported revocations.
+- [x] Implement trust anchors per primary block (case-insensitive,
+      whitespace-trimmed, duplicate-safe 40-hex V4 fingerprints; subkey
+      anchors ignored) without altering validity; floor `at_time` to whole
+      Unix seconds including pre-1970 values.
+- [x] Add SQL wrapper, catalog/API block, `scripts/gen-legacy-sql.py`
+      generation of `sql/pgcrypto--2.2--2.3.sql`, frozen
+      `sql/pgcrypto--2.2.sql` base, control/Cargo/package metadata and drift
+      tests (2.2 untouched, 2.3 adds exactly one function).
+- [x] Re-export `key_status`/`fuzz_key_status` and add the
+      `fuzz/fuzz_targets/key_status.rs` target sweeping all lifecycle fixtures
+      around timestamp boundaries plus arbitrary key bytes/`at_time`; wired in
+      `fuzz/Cargo.toml` and `fuzz/README.md`.
+
+### Fixtures, tests and interop
+
+- [x] Add deterministic GnuPG fixtures:
+      `lifecycle-multi-uid` (future second UID valid from `TSIGN`),
+      `lifecycle-revoked-primary-subkey` (primary revocation cascades to
+      signing subkey) and `lifecycle-double-revoked-key` (two verified primary
+      revocations at `TREV` and `TREV + 1h`), with regeneration details in
+      `tests/keys/README.md`.
+- [x] Add Rust unit tests and SQL `pg_test` coverage for catalog attributes,
+      row order/keyrings, capabilities and trust, expiry/revocation/component
+      rows, future UID self-signatures, revoked-UID-only blocks, cascade,
+      multiple revocations/earliest timestamp, designated revokers,
+      floor-to-seconds timestamps, malformed input errors and STRICT NULLs.
+- [x] Extend `scripts/interop-pgp-sign.sh` with SQL 2.3 `pgp_key_status`
+      checks over GnuPG lifecycle fixtures and trust anchors.
+- [x] Update `scripts/test-upgrade.sh`, `.github/workflows/release.yml`,
+      `scripts/install.sh`, `Cargo.toml` package metadata and
+      benchmark/differential test-build guards for 2.3/62 and frozen 2.2.
+- [x] Update `docs/signing.md`, `README.md`, `SECURITY.md`, `CHANGELOG.md`,
+      `CONTRIBUTING.md`, `TODO.md`, `tests/keys/README.md` and `fuzz/README.md`.
+
+### Validation and release
+
+- [x] `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+      `cargo test --lib`, `cargo check --locked --manifest-path fuzz/Cargo.toml --bins`
+- [x] `cargo pgrx test pg17` and `cargo pgrx test pg19`
+- [x] Clean reinstall with `scripts/install.sh`, then `scripts/test-upgrade.sh`,
+      SQL 2.3 smoke checks, `scripts/interop-pgp-sign.sh`, package contents and
+      smoke checks where feasible
+- [ ] Commit, push, wait for green CI across PostgreSQL 15–19, tag `v1.3.0`,
+      push the tag and verify the release workflow publishes ten packages plus
+      `SHA256SUMS`
 
 ## Cross-version verification
 

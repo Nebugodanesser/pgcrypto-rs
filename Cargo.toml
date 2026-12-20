@@ -1,6 +1,6 @@
 [package]
 name = "pgcrypto"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2024"
 rust-version = "1.99.1"
 license = "MIT"
@@ -126,9 +126,9 @@ codegen-units = 1
 
 # Distribution packages built by `cargo pgrx package` (scripts/package.sh).
 # The default pgrx layouts follow Debian/PGDG and PGDG RPM paths; the explicit
-# file lists also ship the base 1.3, 1.4 and frozen 2.0/2.1 install scripts,
-# which pgrx only copies as upgrade scripts.  The extension version in
-# pgcrypto.control is 2.2 for the 1.2.x line; the Cargo version is the
+# file lists also ship the base 1.3, 1.4 and frozen 2.0/2.1/2.2 install
+# scripts, which pgrx only copies as upgrade scripts.  The extension version in
+# pgcrypto.control is 2.3 for the 1.3.x line; the Cargo version is the
 # project release.
 [package.metadata.deb]
 section = "database"
@@ -141,6 +141,7 @@ files = [
   { source = "sql/pgcrypto--1.4.sql", dest = "/usr/share/postgresql/${PG_MAJOR_VERSION}/extension/pgcrypto--1.4.sql", mode = "0644" },
   { source = "sql/pgcrypto--2.0.sql", dest = "/usr/share/postgresql/${PG_MAJOR_VERSION}/extension/pgcrypto--2.0.sql", mode = "0644" },
   { source = "sql/pgcrypto--2.1.sql", dest = "/usr/share/postgresql/${PG_MAJOR_VERSION}/extension/pgcrypto--2.1.sql", mode = "0644" },
+  { source = "sql/pgcrypto--2.2.sql", dest = "/usr/share/postgresql/${PG_MAJOR_VERSION}/extension/pgcrypto--2.2.sql", mode = "0644" },
   { source = "LICENSE", dest = "/usr/share/doc/postgresql-${PG_MAJOR_VERSION}-${DEB_NAME}/copyright", mode = "0644" },
   { source = "README.md", dest = "/usr/share/doc/postgresql-${PG_MAJOR_VERSION}-${DEB_NAME}/README.md", mode = "0644" },
 ]
@@ -154,6 +155,7 @@ files = [
   { source = "sql/pgcrypto--1.4.sql", dest = "/usr/pgsql-${PG_MAJOR_VERSION}/share/extension/pgcrypto--1.4.sql", mode = "0644" },
   { source = "sql/pgcrypto--2.0.sql", dest = "/usr/pgsql-${PG_MAJOR_VERSION}/share/extension/pgcrypto--2.0.sql", mode = "0644" },
   { source = "sql/pgcrypto--2.1.sql", dest = "/usr/pgsql-${PG_MAJOR_VERSION}/share/extension/pgcrypto--2.1.sql", mode = "0644" },
+  { source = "sql/pgcrypto--2.2.sql", dest = "/usr/pgsql-${PG_MAJOR_VERSION}/share/extension/pgcrypto--2.2.sql", mode = "0644" },
   { source = "LICENSE", dest = "/usr/share/doc/pgcrypto_${PG_MAJOR_VERSION}/LICENSE", mode = "0644" },
   { source = "README.md", dest = "/usr/share/doc/pgcrypto_${PG_MAJOR_VERSION}/README.md", mode = "0644" },
 ]

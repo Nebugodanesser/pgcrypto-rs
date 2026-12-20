@@ -200,11 +200,16 @@ struct VerifiedSig {
     created: Option<i64>,
     signature_expiration: Option<u32>,
     key_expiration: Option<u32>,
+    can_certify: bool,
     can_sign: bool,
+    can_encrypt_comms: bool,
+    can_encrypt_storage: bool,
+    can_authenticate: bool,
 }
 
 impl VerifiedSig {
     fn from_signature(signature: &Signature) -> Self {
+        let flags = signature.key_flags();
         Self {
             created: signature
                 .created()
@@ -215,7 +220,11 @@ impl VerifiedSig {
             key_expiration: signature
                 .key_expiration_time()
                 .and_then(|duration| duration.as_secs()),
-            can_sign: signature.key_flags().sign(),
+            can_certify: flags.certify(),
+            can_sign: flags.sign(),
+            can_encrypt_comms: flags.encrypt_comms(),
+            can_encrypt_storage: flags.encrypt_storage(),
+            can_authenticate: flags.authentication(),
         }
     }
 
@@ -745,18 +754,25 @@ fn newest_active(active: Vec<&VerifiedSig>) -> Result<(i64, Vec<&VerifiedSig>), 
     Ok((newest_created, newest))
 }
 
-fn key_expiration_check(
+fn key_expiration_time(
     newest: &[&VerifiedSig],
     component_created: i64,
-    at_time: i64,
-) -> Result<(), SignError> {
+) -> Result<Option<i64>, SignError> {
     let mut earliest_expiration: Option<i64> = None;
     for signature in newest {
         if let Some(expires) = signature.key_expires_at(component_created)? {
             earliest_expiration = Some(earliest_expiration.map_or(expires, |old| old.min(expires)));
         }
     }
-    if let Some(expires) = earliest_expiration
+    Ok(earliest_expiration)
+}
+
+fn key_expiration_check(
+    newest: &[&VerifiedSig],
+    component_created: i64,
+    at_time: i64,
+) -> Result<(), SignError> {
+    if let Some(expires) = key_expiration_time(newest, component_created)?
         && at_time >= expires
     {
         return Err(SignError::KeyExpired);
@@ -848,6 +864,314 @@ fn evaluate_subkey_lifecycle(
     Ok(SubkeyStatus {
         sign_capable: newest.iter().any(|signature| signature.can_sign),
     })
+}
+
+/// One row returned by the SQL 2.3 key-status introspection helper.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct KeyStatus {
+    pub(crate) fingerprint: String,
+    pub(crate) key_id: String,
+    pub(crate) primary_fingerprint: String,
+    pub(crate) is_subkey: bool,
+    pub(crate) can_certify: bool,
+    pub(crate) can_sign: bool,
+    pub(crate) can_encrypt: bool,
+    pub(crate) can_authenticate: bool,
+    pub(crate) created_at: i64,
+    pub(crate) expires_at: Option<i64>,
+    pub(crate) revoked_at: Option<i64>,
+    pub(crate) trusted: bool,
+    pub(crate) valid: bool,
+    pub(crate) status: &'static str,
+    pub(crate) reason: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Capabilities {
+    certify: bool,
+    sign: bool,
+    encrypt: bool,
+    authenticate: bool,
+}
+
+impl Capabilities {
+    fn from_newest(newest: &[&VerifiedSig]) -> Self {
+        Self {
+            certify: newest.iter().any(|signature| signature.can_certify),
+            sign: newest.iter().any(|signature| signature.can_sign),
+            encrypt: newest
+                .iter()
+                .any(|signature| signature.can_encrypt_comms || signature.can_encrypt_storage),
+            authenticate: newest.iter().any(|signature| signature.can_authenticate),
+        }
+    }
+}
+
+fn upper_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn earliest_revocation_at(signatures: &[VerifiedSig]) -> Result<Option<i64>, SignError> {
+    let mut earliest: Option<i64> = None;
+    for signature in signatures {
+        let created = signature.created()?;
+        earliest = Some(earliest.map_or(created, |old| old.min(created)));
+    }
+    Ok(earliest)
+}
+
+fn lifecycle_status(
+    at_time: i64,
+    created_at: i64,
+    effective_revocation: bool,
+    active_empty: bool,
+    saw_revoked: bool,
+    saw_expired: bool,
+    expires_at: Option<i64>,
+) -> (bool, &'static str, Option<&'static str>) {
+    if at_time < created_at {
+        return (false, "not_yet_valid", Some("Key is not yet valid"));
+    }
+    if effective_revocation {
+        return (false, "revoked", Some("Key has been revoked"));
+    }
+    if active_empty {
+        if saw_revoked {
+            return (false, "revoked", Some("Key has been revoked"));
+        }
+        if saw_expired {
+            return (false, "expired", Some("Key has expired"));
+        }
+        return (
+            false,
+            "no_valid_self_signature",
+            Some("Key has no valid self-signature"),
+        );
+    }
+    if expires_at.is_some_and(|expires| at_time >= expires) {
+        return (false, "expired", Some("Key has expired"));
+    }
+    (true, "valid", None)
+}
+
+fn evaluate_primary_status(
+    block: &RawKeyBlock,
+    at_time: i64,
+    primary_fingerprint: &str,
+    trusted: bool,
+) -> Result<KeyStatus, SignError> {
+    let created_at = i64::from(block.primary.public.created_at);
+    let direct_revoked_at = earliest_revocation_at(&block.primary_revocations)?;
+    let effective_direct_revocation = direct_revoked_at.is_some_and(|at| at <= at_time);
+
+    let mut saw_expired = false;
+    let mut saw_revoked = false;
+    let mut effective_user_revoked_at: Option<i64> = None;
+    let mut active = collect_active_self_sigs(&block.primary_direct, at_time, &mut saw_expired)?;
+    for user in &block.users {
+        let user_revoked_at = earliest_revocation_at(&user.revocations)?;
+        if user_revoked_at.is_some_and(|at| at <= at_time) {
+            if !user.certifications.is_empty() {
+                saw_revoked = true;
+                effective_user_revoked_at = Some(effective_user_revoked_at.map_or_else(
+                    || user_revoked_at.expect("revoked at time"),
+                    |old| old.min(user_revoked_at.expect("revoked at time")),
+                ));
+            }
+            continue;
+        }
+        active.extend(collect_active_self_sigs(
+            &user.certifications,
+            at_time,
+            &mut saw_expired,
+        )?);
+    }
+
+    let (newest, expires_at) = if active.is_empty() {
+        (Vec::new(), None)
+    } else {
+        let (_, newest) = newest_active(active)?;
+        let expires_at = key_expiration_time(&newest, created_at)?;
+        (newest, expires_at)
+    };
+    let capabilities = Capabilities::from_newest(&newest);
+    let (valid, status, reason) = lifecycle_status(
+        at_time,
+        created_at,
+        effective_direct_revocation,
+        newest.is_empty(),
+        saw_revoked,
+        saw_expired,
+        expires_at,
+    );
+    let user_revoked_at = if newest.is_empty() && saw_revoked {
+        effective_user_revoked_at
+    } else {
+        None
+    };
+    let revoked_at = direct_revoked_at.or(user_revoked_at);
+
+    Ok(KeyStatus {
+        fingerprint: primary_fingerprint.to_owned(),
+        key_id: upper_hex(&block.primary.public.key_id),
+        primary_fingerprint: primary_fingerprint.to_owned(),
+        is_subkey: false,
+        can_certify: capabilities.certify,
+        can_sign: capabilities.sign,
+        can_encrypt: capabilities.encrypt,
+        can_authenticate: capabilities.authenticate,
+        created_at,
+        expires_at,
+        revoked_at,
+        trusted,
+        valid,
+        status,
+        reason,
+    })
+}
+
+fn evaluate_subkey_status(
+    subkey: &ValidatedSubkey,
+    at_time: i64,
+    primary_fingerprint: &str,
+    trusted: bool,
+) -> Result<KeyStatus, SignError> {
+    let created_at = i64::from(subkey.packet.public.created_at);
+    let revoked_at = earliest_revocation_at(&subkey.revocations)?;
+    let effective_revocation = revoked_at.is_some_and(|at| at <= at_time);
+    let mut saw_expired = false;
+    let active = collect_active_self_sigs(&subkey.bindings, at_time, &mut saw_expired)?;
+    let (newest, expires_at) = if active.is_empty() {
+        (Vec::new(), None)
+    } else {
+        let (_, newest) = newest_active(active)?;
+        let expires_at = key_expiration_time(&newest, created_at)?;
+        (newest, expires_at)
+    };
+    let capabilities = Capabilities::from_newest(&newest);
+    let (valid, status, reason) = lifecycle_status(
+        at_time,
+        created_at,
+        effective_revocation,
+        newest.is_empty(),
+        false,
+        saw_expired,
+        expires_at,
+    );
+
+    Ok(KeyStatus {
+        fingerprint: upper_hex(&subkey.packet.public.fingerprint),
+        key_id: upper_hex(&subkey.packet.public.key_id),
+        primary_fingerprint: primary_fingerprint.to_owned(),
+        is_subkey: true,
+        can_certify: capabilities.certify,
+        can_sign: capabilities.sign,
+        can_encrypt: capabilities.encrypt,
+        can_authenticate: capabilities.authenticate,
+        created_at,
+        expires_at,
+        revoked_at,
+        trusted,
+        valid,
+        status,
+        reason,
+    })
+}
+
+fn unsupported_revocation_status(
+    packet: &RawKeyPacket,
+    primary_fingerprint: &str,
+    is_subkey: bool,
+    trusted: bool,
+) -> KeyStatus {
+    let fingerprint = if is_subkey {
+        upper_hex(&packet.public.fingerprint)
+    } else {
+        primary_fingerprint.to_owned()
+    };
+    KeyStatus {
+        fingerprint,
+        key_id: upper_hex(&packet.public.key_id),
+        primary_fingerprint: primary_fingerprint.to_owned(),
+        is_subkey,
+        can_certify: false,
+        can_sign: false,
+        can_encrypt: false,
+        can_authenticate: false,
+        created_at: i64::from(packet.public.created_at),
+        expires_at: None,
+        revoked_at: None,
+        trusted,
+        valid: false,
+        status: "unsupported_revocation",
+        reason: Some("Unsupported revocation mechanism"),
+    }
+}
+
+fn earliest_optional(first: Option<i64>, second: Option<i64>) -> Option<i64> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(first.min(second)),
+        (Some(value), None) | (None, Some(value)) => Some(value),
+        (None, None) => None,
+    }
+}
+
+/// Evaluate a cryptographically validated key block (or keyring) at an
+/// explicit time and return one row per primary key and subkey.
+pub(crate) fn key_status(
+    key: &[u8],
+    at_time: i64,
+    trust_anchors: &[[u8; 20]],
+) -> Result<Vec<KeyStatus>, SignError> {
+    let blocks = parse_verification_blocks(key)?;
+    let mut rows = Vec::new();
+    for block in &blocks {
+        let primary_fingerprint = upper_hex(&block.primary.public.fingerprint);
+        let trusted = trust_anchors.contains(&block.primary.public.fingerprint);
+        if block.unsupported_revocation {
+            rows.push(unsupported_revocation_status(
+                &block.primary,
+                &primary_fingerprint,
+                false,
+                trusted,
+            ));
+            for subkey in &block.subkeys {
+                rows.push(unsupported_revocation_status(
+                    &subkey.packet,
+                    &primary_fingerprint,
+                    true,
+                    trusted,
+                ));
+            }
+            continue;
+        }
+
+        let primary = evaluate_primary_status(block, at_time, &primary_fingerprint, trusted)?;
+        rows.push(primary.clone());
+        for subkey in &block.subkeys {
+            let mut row = evaluate_subkey_status(subkey, at_time, &primary_fingerprint, trusted)?;
+            // A subkey can only be used while its primary key is valid; SQL
+            // 2.2 checks the primary first, so report the primary failure on
+            // the subkey row as well (fail closed).
+            if !primary.valid {
+                row.valid = false;
+                row.status = primary.status;
+                row.reason = primary.reason;
+            }
+            // Both the primary and the subkey must be unexpired/unrevoked;
+            // report the earliest effective boundary for the row.
+            row.expires_at = earliest_optional(row.expires_at, primary.expires_at);
+            row.revoked_at = earliest_optional(row.revoked_at, primary.revoked_at);
+            rows.push(row);
+        }
+    }
+    Ok(rows)
 }
 
 fn validate_data_signature_lifecycle(signature: &Signature, at_time: i64) -> Result<(), SignError> {
@@ -1540,6 +1864,11 @@ pub(crate) fn fuzz_parse_key_block(key: &[u8]) -> bool {
     parse_key_blocks(key).is_ok()
 }
 
+#[cfg(feature = "fuzzing")]
+pub(crate) fn fuzz_key_status(key: &[u8], at_time: i64) -> bool {
+    key_status(key, at_time, &[]).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1618,6 +1947,12 @@ mod tests {
         include_bytes!("../../tests/keys/lifecycle-revoked-uid-old.pub.gpg");
     const LIFECYCLE_DESIGNATED_REVOKER_PUB: &[u8] =
         include_bytes!("../../tests/keys/lifecycle-designated-revoker.pub.gpg");
+    const LIFECYCLE_MULTI_UID_PUB: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-multi-uid.pub.gpg");
+    const LIFECYCLE_REVOKED_PRIMARY_SUBKEY_PUB: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-revoked-primary-subkey.pub.gpg");
+    const LIFECYCLE_DOUBLE_REVOKED_KEY_PUB: &[u8] =
+        include_bytes!("../../tests/keys/lifecycle-double-revoked-key.pub.gpg");
     const LIFECYCLE_CONTROL_MESSAGE: &[u8] =
         include_bytes!("../../tests/keys/lifecycle-control.bin");
     const LIFECYCLE_CONTROL_SIG: &[u8] = include_bytes!("../../tests/keys/lifecycle-control.sig");
@@ -1654,6 +1989,7 @@ mod tests {
     const LIFECYCLE_T0: i64 = 1_735_689_600;
     const LIFECYCLE_SIGNED_AT: i64 = LIFECYCLE_T0 + 3_600;
     const LIFECYCLE_REVOKED_AT: i64 = LIFECYCLE_T0 + 7_200;
+    const LIFECYCLE_REVOKED_AT_2: i64 = LIFECYCLE_T0 + 10_800;
     const LIFECYCLE_KEY_EXPIRES: i64 = LIFECYCLE_T0 + 86_400;
     const LIFECYCLE_SIG_EXPIRES: i64 = LIFECYCLE_SIGNED_AT + 86_400;
 
@@ -1665,6 +2001,11 @@ mod tests {
     const REVOKED_SUBKEY_PRIMARY_FPR: &str = "F7B5EC41968E875CE4D045A71E727920291496AB";
     const REVOKED_UID_FPR: &str = "F84C21A75F84A9C89CAF816E884ED17A870CB4F0";
     const DESIGNATED_REVOKER_FPR: &str = "7DE4679358958404FDF72A529D4BAD522C9B79C9";
+    const MULTI_UID_FPR: &str = "E70C79F7337FAC3202E0580CDC8C1EF6EA4584FD";
+    const MULTI_UID_SUBKEY_FPR: &str = "BEDB80229D2DCD2D46192A93EEA79F38B534E466";
+    const REVOKED_PRIMARY_SUBKEY_FPR: &str = "0B74A29F0F462574FA3E99A321AAEB6748300DFF";
+    const REVOKED_PRIMARY_SUBKEY_SUBKEY_FPR: &str = "14DF3365FAE61BFEC9C9C585CDAF288CE2D0D1D6";
+    const DOUBLE_REVOKED_KEY_FPR: &str = "233C1BE7BA910703A01D7E541501C01DAAAFFE37";
 
     fn anchors(fingerprints: &[&str]) -> Vec<[u8; 20]> {
         parse_trust_anchors(fingerprints.iter().map(|fingerprint| Some(*fingerprint)))
@@ -3281,6 +3622,352 @@ mod tests {
             ),
             Ok(payload.to_vec())
         );
+    }
+
+    #[test]
+    fn key_status_capabilities_and_trust() {
+        let good = anchors(&[CONTROL_FPR]);
+        let rows = key_status(LIFECYCLE_CONTROL_PUB, LIFECYCLE_T0, &good).expect("status");
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.fingerprint, CONTROL_FPR);
+        assert_eq!(row.key_id, "F0834C7C7C189CF7");
+        assert_eq!(row.primary_fingerprint, CONTROL_FPR);
+        assert!(!row.is_subkey);
+        assert!(row.can_certify);
+        assert!(row.can_sign);
+        assert!(!row.can_encrypt);
+        assert!(!row.can_authenticate);
+        assert_eq!(row.created_at, LIFECYCLE_T0);
+        assert_eq!(row.expires_at, None);
+        assert_eq!(row.revoked_at, None);
+        assert!(row.trusted);
+        assert!(row.valid);
+        assert_eq!(row.status, "valid");
+        assert_eq!(row.reason, None);
+
+        // Trust does not change lifecycle validity and accepts case/whitespace
+        // through the shared anchor parser.
+        let padded = anchors(&[" 295f44c997a36054d83cef79f0834c7c7c189cf7\t"]);
+        let rows = key_status(LIFECYCLE_CONTROL_PUB, LIFECYCLE_T0, &padded).expect("status");
+        assert!(rows[0].trusted && rows[0].valid);
+        let untrusted = key_status(LIFECYCLE_CONTROL_PUB, LIFECYCLE_T0, &[]).expect("status");
+        assert!(!untrusted[0].trusted && untrusted[0].valid);
+        let subkey_anchor = anchors(&[EXPIRED_SUBKEY_FPR]);
+        let subkey_untrusted =
+            key_status(LIFECYCLE_CONTROL_PUB, LIFECYCLE_T0, &subkey_anchor).expect("status");
+        assert!(!subkey_untrusted[0].trusted && subkey_untrusted[0].valid);
+
+        // Exact creation is valid; one second early is not yet valid. The
+        // conversion helper floors fractional/negative times, so the same
+        // boundary holds for arbitrary signed Unix seconds.
+        let before = key_status(LIFECYCLE_CONTROL_PUB, LIFECYCLE_T0 - 1, &good).expect("status");
+        assert!(!before[0].valid);
+        assert_eq!(before[0].status, "not_yet_valid");
+        assert_eq!(before[0].reason, Some("Key is not yet valid"));
+        let negative =
+            key_status(LIFECYCLE_CONTROL_PUB, -1, &good).expect("status before Unix epoch");
+        assert_eq!(negative[0].status, "not_yet_valid");
+
+        assert_eq!(
+            key_status(b"not a key", LIFECYCLE_T0, &good),
+            Err(SignError::CorruptKey)
+        );
+        assert_eq!(
+            key_status(b"", LIFECYCLE_T0, &good),
+            Err(SignError::CorruptKey)
+        );
+    }
+
+    #[test]
+    fn key_status_expiration_and_component_rows() {
+        let early =
+            key_status(LIFECYCLE_EXPIRED_KEY_PUB, LIFECYCLE_KEY_EXPIRES - 1, &[]).expect("status");
+        assert!(early[0].valid && early[0].status == "valid");
+        assert_eq!(early[0].expires_at, Some(LIFECYCLE_KEY_EXPIRES));
+
+        for at_time in [LIFECYCLE_KEY_EXPIRES, LIFECYCLE_KEY_EXPIRES + 1] {
+            let expired = key_status(LIFECYCLE_EXPIRED_KEY_PUB, at_time, &[]).expect("status");
+            assert!(!expired[0].valid);
+            assert_eq!(expired[0].status, "expired");
+            assert_eq!(expired[0].reason, Some("Key has expired"));
+            assert_eq!(expired[0].expires_at, Some(LIFECYCLE_KEY_EXPIRES));
+        }
+
+        let rows = key_status(LIFECYCLE_EXPIRED_SUBKEY_PUB, LIFECYCLE_KEY_EXPIRES - 1, &[])
+            .expect("status");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].fingerprint, EXPIRED_SUBKEY_PRIMARY_FPR);
+        assert!(!rows[0].is_subkey);
+        assert!(rows[0].valid && rows[0].can_certify && !rows[0].can_sign);
+        assert_eq!(rows[0].expires_at, None);
+        assert_eq!(rows[1].fingerprint, EXPIRED_SUBKEY_FPR);
+        assert_eq!(rows[1].key_id, "D6282482197548FA");
+        assert_eq!(rows[1].primary_fingerprint, EXPIRED_SUBKEY_PRIMARY_FPR);
+        assert!(rows[1].is_subkey && rows[1].valid && rows[1].can_sign);
+        assert_eq!(rows[1].expires_at, Some(LIFECYCLE_KEY_EXPIRES));
+
+        let expired =
+            key_status(LIFECYCLE_EXPIRED_SUBKEY_PUB, LIFECYCLE_KEY_EXPIRES, &[]).expect("status");
+        assert!(expired[0].valid, "the primary key itself has no expiry");
+        assert!(!expired[1].valid);
+        assert_eq!(expired[1].status, "expired");
+        assert_eq!(expired[1].reason, Some("Key has expired"));
+    }
+
+    #[test]
+    fn key_status_revocation_multiple_revocations_and_cascade() {
+        let before =
+            key_status(LIFECYCLE_REVOKED_KEY_PUB, LIFECYCLE_REVOKED_AT - 1, &[]).expect("status");
+        assert!(before[0].valid);
+        // A verified future revocation is already reported, but only becomes
+        // effective at its creation time.
+        assert_eq!(before[0].revoked_at, Some(LIFECYCLE_REVOKED_AT));
+
+        for at_time in [LIFECYCLE_REVOKED_AT, LIFECYCLE_REVOKED_AT + 1] {
+            let revoked = key_status(LIFECYCLE_REVOKED_KEY_PUB, at_time, &[]).expect("status");
+            assert!(!revoked[0].valid);
+            assert_eq!(revoked[0].status, "revoked");
+            assert_eq!(revoked[0].reason, Some("Key has been revoked"));
+            assert_eq!(revoked[0].revoked_at, Some(LIFECYCLE_REVOKED_AT));
+        }
+        let old = key_status(
+            LIFECYCLE_REVOKED_KEY_OLD_PUB,
+            LIFECYCLE_REVOKED_AT + 1_000,
+            &[],
+        )
+        .expect("status");
+        assert!(old[0].valid);
+        assert_eq!(old[0].revoked_at, None);
+
+        // Multiple verified revocations select the earliest timestamp.
+        let double = key_status(LIFECYCLE_DOUBLE_REVOKED_KEY_PUB, LIFECYCLE_REVOKED_AT, &[])
+            .expect("status");
+        assert_eq!(double[0].fingerprint, DOUBLE_REVOKED_KEY_FPR);
+        assert_eq!(double[0].status, "revoked");
+        assert_eq!(double[0].revoked_at, Some(LIFECYCLE_REVOKED_AT));
+        let double_later = key_status(
+            LIFECYCLE_DOUBLE_REVOKED_KEY_PUB,
+            LIFECYCLE_REVOKED_AT_2,
+            &[],
+        )
+        .expect("status");
+        assert_eq!(double_later[0].revoked_at, Some(LIFECYCLE_REVOKED_AT));
+
+        // Revoked signing subkey leaves the primary valid, then fails itself.
+        let primary_valid = key_status(LIFECYCLE_REVOKED_SUBKEY_PUB, LIFECYCLE_REVOKED_AT - 1, &[])
+            .expect("status");
+        assert_eq!(primary_valid.len(), 2);
+        assert!(primary_valid[0].valid && primary_valid[1].valid);
+        let subkey_revoked =
+            key_status(LIFECYCLE_REVOKED_SUBKEY_PUB, LIFECYCLE_REVOKED_AT, &[]).expect("status");
+        assert!(subkey_revoked[0].valid);
+        assert!(!subkey_revoked[1].valid);
+        assert_eq!(subkey_revoked[1].status, "revoked");
+        assert_eq!(subkey_revoked[1].revoked_at, Some(LIFECYCLE_REVOKED_AT));
+
+        // Revoking the primary key makes every subkey row invalid too
+        // (primary-first, fail-closed), even though the subkey itself has no
+        // revocation packet.
+        let cascade_before = key_status(
+            LIFECYCLE_REVOKED_PRIMARY_SUBKEY_PUB,
+            LIFECYCLE_REVOKED_AT - 1,
+            &[],
+        )
+        .expect("status");
+        assert_eq!(cascade_before.len(), 2);
+        assert!(cascade_before[0].valid && cascade_before[1].valid);
+        let cascade = key_status(
+            LIFECYCLE_REVOKED_PRIMARY_SUBKEY_PUB,
+            LIFECYCLE_REVOKED_AT,
+            &[],
+        )
+        .expect("status");
+        assert_eq!(cascade[0].fingerprint, REVOKED_PRIMARY_SUBKEY_FPR);
+        assert_eq!(cascade[1].fingerprint, REVOKED_PRIMARY_SUBKEY_SUBKEY_FPR);
+        assert!(!cascade[0].valid && cascade[0].status == "revoked");
+        assert!(!cascade[1].valid);
+        assert_eq!(cascade[1].status, "revoked");
+        assert_eq!(cascade[1].reason, Some("Key has been revoked"));
+        assert_eq!(cascade[1].revoked_at, Some(LIFECYCLE_REVOKED_AT));
+        assert!(
+            cascade[1].can_sign,
+            "capabilities still come from the subkey"
+        );
+    }
+
+    #[test]
+    fn key_status_future_self_signature_and_uid_revocation() {
+        let rows = key_status(LIFECYCLE_MULTI_UID_PUB, LIFECYCLE_T0, &[]).expect("status");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].fingerprint, MULTI_UID_FPR);
+        assert!(rows[0].valid && rows[0].can_certify && !rows[0].can_sign);
+        assert_eq!(rows[1].fingerprint, MULTI_UID_SUBKEY_FPR);
+        assert!(rows[1].is_subkey && rows[1].valid && rows[1].can_sign);
+
+        let later = key_status(LIFECYCLE_MULTI_UID_PUB, LIFECYCLE_SIGNED_AT, &[]).expect("status");
+        assert!(later[0].valid && later[1].valid);
+        let not_yet = key_status(LIFECYCLE_MULTI_UID_PUB, LIFECYCLE_T0 - 1, &[]).expect("status");
+        assert!(!not_yet[0].valid && !not_yet[1].valid);
+        assert_eq!(not_yet[0].status, "not_yet_valid");
+        assert_eq!(not_yet[1].status, "not_yet_valid");
+
+        // Revoking a non-primary UID leaves the primary valid; a block whose
+        // only UID is revoked becomes revoked at the revocation time.
+        let uid_normal =
+            key_status(LIFECYCLE_REVOKED_UID_PUB, LIFECYCLE_REVOKED_AT, &[]).expect("status");
+        assert!(uid_normal[0].valid);
+        assert_eq!(uid_normal[0].revoked_at, None);
+        let uid_only =
+            key_status(LIFECYCLE_REVOKED_UID_ONLY_PUB, LIFECYCLE_REVOKED_AT, &[]).expect("status");
+        assert!(!uid_only[0].valid);
+        assert_eq!(uid_only[0].status, "revoked");
+        assert_eq!(uid_only[0].revoked_at, Some(LIFECYCLE_REVOKED_AT));
+        let uid_only_before = key_status(
+            LIFECYCLE_REVOKED_UID_ONLY_PUB,
+            LIFECYCLE_REVOKED_AT - 1,
+            &[],
+        )
+        .expect("status");
+        assert!(uid_only_before[0].valid);
+    }
+
+    #[test]
+    fn key_status_unsupported_revocation_is_fail_closed() {
+        let good = anchors(&[DESIGNATED_REVOKER_FPR]);
+        let rows = key_status(LIFECYCLE_DESIGNATED_REVOKER_PUB, LIFECYCLE_SIGNED_AT, &good)
+            .expect("status");
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.fingerprint, DESIGNATED_REVOKER_FPR);
+        assert!(row.trusted);
+        assert!(!row.valid);
+        assert_eq!(row.status, "unsupported_revocation");
+        assert_eq!(row.reason, Some("Unsupported revocation mechanism"));
+        assert!(!row.can_certify && !row.can_sign);
+        assert!(!row.can_encrypt && !row.can_authenticate);
+        assert_eq!(row.expires_at, None);
+        assert_eq!(row.revoked_at, None);
+    }
+
+    #[test]
+    fn key_status_keyring_order_and_trust_per_block() {
+        let mut keyring = LIFECYCLE_CONTROL_PUB.to_vec();
+        keyring.extend_from_slice(LIFECYCLE_EXPIRED_SUBKEY_PUB);
+        let good = anchors(&[EXPIRED_KEY_FPR]);
+        let rows = key_status(&keyring, LIFECYCLE_KEY_EXPIRES, &good).expect("status");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].fingerprint, CONTROL_FPR);
+        assert!(!rows[0].trusted && rows[0].valid);
+        assert_eq!(rows[1].fingerprint, EXPIRED_SUBKEY_PRIMARY_FPR);
+        assert!(!rows[1].trusted && rows[1].valid);
+        assert_eq!(rows[2].fingerprint, EXPIRED_SUBKEY_FPR);
+        assert!(!rows[2].trusted && !rows[2].valid);
+        assert_eq!(rows[2].status, "expired");
+    }
+
+    #[test]
+    fn lifecycle_status_helpers_cover_all_statuses_and_precedence() {
+        assert_eq!(
+            lifecycle_status(10, 20, false, false, false, false, None),
+            (false, "not_yet_valid", Some("Key is not yet valid"))
+        );
+        // Not-yet-valid takes precedence over revocation.
+        assert_eq!(
+            lifecycle_status(10, 20, true, true, true, true, None),
+            (false, "not_yet_valid", Some("Key is not yet valid"))
+        );
+        assert_eq!(
+            lifecycle_status(20, 20, true, true, true, true, None),
+            (false, "revoked", Some("Key has been revoked"))
+        );
+        assert_eq!(
+            lifecycle_status(20, 20, false, true, true, true, None),
+            (false, "revoked", Some("Key has been revoked"))
+        );
+        assert_eq!(
+            lifecycle_status(20, 20, false, true, false, true, None),
+            (false, "expired", Some("Key has expired"))
+        );
+        assert_eq!(
+            lifecycle_status(20, 20, false, true, false, false, None),
+            (
+                false,
+                "no_valid_self_signature",
+                Some("Key has no valid self-signature")
+            )
+        );
+        assert_eq!(
+            lifecycle_status(20, 10, false, false, false, false, Some(20)),
+            (false, "expired", Some("Key has expired"))
+        );
+        assert_eq!(
+            lifecycle_status(19, 10, false, false, false, false, Some(20)),
+            (true, "valid", None)
+        );
+        assert_eq!(
+            lifecycle_status(21, 10, false, false, false, false, Some(20)),
+            (false, "expired", Some("Key has expired"))
+        );
+    }
+
+    #[test]
+    fn revocation_and_expiry_helpers_select_earliest() {
+        fn sig(created: Option<i64>) -> VerifiedSig {
+            VerifiedSig {
+                created,
+                signature_expiration: None,
+                key_expiration: None,
+                can_certify: false,
+                can_sign: false,
+                can_encrypt_comms: false,
+                can_encrypt_storage: false,
+                can_authenticate: false,
+            }
+        }
+        assert_eq!(earliest_revocation_at(&[]), Ok(None));
+        assert_eq!(
+            earliest_revocation_at(&[sig(Some(100)), sig(Some(50)), sig(Some(75))]),
+            Ok(Some(50))
+        );
+        assert_eq!(
+            earliest_revocation_at(&[sig(Some(100)), sig(None)]),
+            Err(SignError::CorruptKey)
+        );
+        assert_eq!(earliest_optional(None, None), None);
+        assert_eq!(earliest_optional(Some(100), None), Some(100));
+        assert_eq!(earliest_optional(None, Some(100)), Some(100));
+        assert_eq!(earliest_optional(Some(100), Some(50)), Some(50));
+        assert_eq!(earliest_optional(Some(50), Some(100)), Some(50));
+
+        let capability = |certify, sign, comms, storage, auth| VerifiedSig {
+            created: Some(100),
+            signature_expiration: None,
+            key_expiration: None,
+            can_certify: certify,
+            can_sign: sign,
+            can_encrypt_comms: comms,
+            can_encrypt_storage: storage,
+            can_authenticate: auth,
+        };
+        let first = capability(false, true, false, false, false);
+        let second = capability(true, false, false, true, true);
+        let combined = Capabilities::from_newest(&[&first, &second]);
+        assert_eq!(
+            combined,
+            Capabilities {
+                certify: true,
+                sign: true,
+                encrypt: true,
+                authenticate: true,
+            }
+        );
+        let normal = Capabilities::from_newest(&[&first]);
+        assert!(!normal.certify && normal.sign && !normal.encrypt && !normal.authenticate);
+        let encrypt_comms = capability(false, false, true, false, false);
+        assert!(Capabilities::from_newest(&[&encrypt_comms]).encrypt);
+        let empty = Capabilities::from_newest(&[]);
+        assert_eq!(empty, Capabilities::default());
     }
 
     #[test]

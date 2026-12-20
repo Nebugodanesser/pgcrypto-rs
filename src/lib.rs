@@ -41,6 +41,10 @@ pub mod fuzz {
     pub fn parse_key_block(key: &[u8]) -> bool {
         crate::pgp::fuzz_parse_key_block(key)
     }
+
+    pub fn key_status(key: &[u8], at_time: i64) -> bool {
+        crate::pgp::fuzz_key_status(key, at_time)
+    }
 }
 
 #[pg_extern(name = "digest", immutable, strict, parallel_safe)]
@@ -611,6 +615,70 @@ fn pgp_sign_detached_bytea_at(
         .unwrap_or_else(|err| error::signing(err))
 }
 
+// -- PGP key-status introspection (extension-only SQL 2.3) ------------------
+
+fn unix_seconds_to_timestamptz(seconds: i64) -> pgrx::datum::TimestampWithTimeZone {
+    let micros = seconds
+        .checked_mul(1_000_000)
+        .and_then(|value| value.checked_sub(PG_EPOCH_OFFSET_MICROS))
+        .unwrap_or_else(|| error::signing(pgp::SignError::InvalidTime));
+    pgrx::datum::TimestampWithTimeZone::try_from(micros)
+        .unwrap_or_else(|_| error::signing(pgp::SignError::InvalidTime))
+}
+
+#[pg_extern(immutable, strict, parallel_safe)]
+#[allow(clippy::type_complexity)]
+fn pgp_key_status<'a>(
+    key: &[u8],
+    at_time: pgrx::datum::TimestampWithTimeZone,
+    trust_anchors: pgrx::datum::Array<'a, &'a str>,
+) -> TableIterator<
+    'static,
+    (
+        name!(fingerprint, String),
+        name!(key_id, String),
+        name!(primary_fingerprint, String),
+        name!(is_subkey, bool),
+        name!(can_certify, bool),
+        name!(can_sign, bool),
+        name!(can_encrypt, bool),
+        name!(can_authenticate, bool),
+        name!(created_at, pgrx::datum::TimestampWithTimeZone),
+        name!(expires_at, Option<pgrx::datum::TimestampWithTimeZone>),
+        name!(revoked_at, Option<pgrx::datum::TimestampWithTimeZone>),
+        name!(trusted, bool),
+        name!(valid, bool),
+        name!(status, String),
+        name!(reason, Option<String>),
+    ),
+> {
+    let at_time = timestamptz_to_unix_seconds(at_time);
+    let anchors = trust_anchors_from_array(trust_anchors);
+    let rows = pgp::key_status(key, at_time, &anchors)
+        .unwrap_or_else(|err| error::signing(err))
+        .into_iter()
+        .map(|row| {
+            (
+                row.fingerprint,
+                row.key_id,
+                row.primary_fingerprint,
+                row.is_subkey,
+                row.can_certify,
+                row.can_sign,
+                row.can_encrypt,
+                row.can_authenticate,
+                unix_seconds_to_timestamptz(row.created_at),
+                row.expires_at.map(unix_seconds_to_timestamptz),
+                row.revoked_at.map(unix_seconds_to_timestamptz),
+                row.trusted,
+                row.valid,
+                row.status.to_owned(),
+                row.reason.map(str::to_owned),
+            )
+        });
+    TableIterator::new(rows)
+}
+
 /// `parse_key_value_arrays()`: validate the header arrays and pair them up.
 ///
 /// `Array::into_array_type()` is used to recover the dimensionality that
@@ -1059,6 +1127,39 @@ LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
     ]
 );
 
+// Extension-only SQL 2.3 key-status introspection API.
+//
+// pgrx emits named arguments for the wrapper; recreate the public signature
+// with unnamed input arguments and named OUT columns, matching the style of
+// the frozen 2.0/2.1/2.2 APIs. The frozen earlier functions stay untouched.
+::pgrx::extension_sql!(
+    r#"
+DROP FUNCTION pgp_key_status(bytea, timestamptz, text[]);
+CREATE FUNCTION pgp_key_status(bytea, timestamptz, text[])
+RETURNS TABLE (
+    fingerprint text,
+    key_id text,
+    primary_fingerprint text,
+    is_subkey boolean,
+    can_certify boolean,
+    can_sign boolean,
+    can_encrypt boolean,
+    can_authenticate boolean,
+    created_at timestamptz,
+    expires_at timestamptz,
+    revoked_at timestamptz,
+    trusted boolean,
+    valid boolean,
+    status text,
+    reason text
+)
+AS 'MODULE_PATHNAME', 'pgp_key_status_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+"#,
+    name = "key_status_api",
+    requires = [pgp_key_status]
+);
+
 #[cfg(any(test, feature = "pg_test"))]
 #[pg_schema]
 mod tests {
@@ -1174,6 +1275,30 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
         assert!(
             v21.contains("pgp_sign(text, bytea)") && !v21.contains("timestamptz"),
             "sql/pgcrypto--2.1.sql must be the frozen 2.1 script"
+        );
+        let key_status = source_block("key_status_api");
+        assert_eq!(
+            script("pgcrypto--2.2--2.3.sql"),
+            key_status,
+            "sql/pgcrypto--2.2--2.3.sql is stale"
+        );
+        assert_eq!(
+            key_status.len(),
+            1,
+            "SQL 2.3 adds exactly one key-status helper"
+        );
+        assert!(
+            key_status[0].starts_with("CREATE FUNCTION pgp_key_status(bytea, timestamptz, text[])"),
+            "SQL 2.3 key-status helper has the expected signature"
+        );
+        let v22 = std::fs::read_to_string(format!("{manifest}/sql/pgcrypto--2.2.sql"))
+            .expect("frozen 2.2 script");
+        assert!(
+            v22.contains("pgp_verify_detached(bytea, bytea, bytea, timestamptz, text[])")
+                && v22.contains("pgp_sign_detached_bytea(bytea, bytea, text, text, timestamptz)")
+                && !v22.contains("pgp_key_status")
+                && !v22.contains("FUNCTION tests."),
+            "sql/pgcrypto--2.2.sql must be the clean frozen 2.2 script"
         );
         let v20 = std::fs::read_to_string(format!("{manifest}/sql/pgcrypto--2.0.sql"))
             .expect("frozen 2.0 script");
@@ -1522,9 +1647,10 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
 
         // contrib's scripts issue no GRANTs: the 37 contrib functions rely on
         // the default PUBLIC EXECUTE privilege (proacl IS NULL) and belong to
-        // the extension.  The 16 extension-only 2.1 signing functions and the
-        // 8 extension-only 2.2 lifecycle overloads keep the same default.  An
-        // explicit ACL would silently break callers that rely on the default.
+        // the extension.  The 16 extension-only 2.1 signing functions, the 8
+        // extension-only 2.2 lifecycle overloads and the 2.3 key-status
+        // helper keep the same default.  An explicit ACL would silently break
+        // callers that rely on the default.
         // Restrict to the extension's own schema: a
         // `cargo pgrx test` install also registers the `tests` schema
         // functions as extension members.
@@ -1538,7 +1664,7 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
                    AND p.pronamespace = \
                        (SELECT extnamespace FROM pg_extension WHERE extname = 'pgcrypto')"
             ),
-            "61"
+            "62"
         );
         assert_eq!(
             query_text(
@@ -3549,6 +3675,12 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
         include_bytes!("../tests/keys/lifecycle-designated-revoker.bin");
     const LIFECYCLE_DESIGNATED_REVOKER_SIG: &[u8] =
         include_bytes!("../tests/keys/lifecycle-designated-revoker.sig");
+    const LIFECYCLE_MULTI_UID_PUB: &[u8] =
+        include_bytes!("../tests/keys/lifecycle-multi-uid.pub.gpg");
+    const LIFECYCLE_REVOKED_PRIMARY_SUBKEY_PUB: &[u8] =
+        include_bytes!("../tests/keys/lifecycle-revoked-primary-subkey.pub.gpg");
+    const LIFECYCLE_DOUBLE_REVOKED_KEY_PUB: &[u8] =
+        include_bytes!("../tests/keys/lifecycle-double-revoked-key.pub.gpg");
 
     const LIFECYCLE_T0: &str = "timestamptz '2025-01-01 00:00:00+00'";
     const LIFECYCLE_SIGNED_AT: &str = "timestamptz '2025-01-01 01:00:00+00'";
@@ -3559,10 +3691,17 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
     const CONTROL_FPR: &str = "295F44C997A36054D83CEF79F0834C7C7C189CF7";
     const EXPIRED_KEY_FPR: &str = "0A3E333C95EB3F3E2D6E1A29D7ACFF02F4CA3C9F";
     const EXPIRED_SUBKEY_PRIMARY_FPR: &str = "80ACFEC86E57B39DBAB7E394AC52E43A8B28ECDA";
+    const EXPIRED_SUBKEY_FPR: &str = "8C71B8B51A20A89CB6E5E090D6282482197548FA";
     const REVOKED_KEY_FPR: &str = "B49C6F436E9826130826C762101ADF9F6C0004E7";
     const REVOKED_SUBKEY_PRIMARY_FPR: &str = "F7B5EC41968E875CE4D045A71E727920291496AB";
+    const REVOKED_SUBKEY_SUBKEY_FPR: &str = "CB3016D74F43DACD697A8E10C49ABE29FF41032A";
     const REVOKED_UID_FPR: &str = "F84C21A75F84A9C89CAF816E884ED17A870CB4F0";
     const DESIGNATED_REVOKER_FPR: &str = "7DE4679358958404FDF72A529D4BAD522C9B79C9";
+    const MULTI_UID_FPR: &str = "E70C79F7337FAC3202E0580CDC8C1EF6EA4584FD";
+    const MULTI_UID_SUBKEY_FPR: &str = "BEDB80229D2DCD2D46192A93EEA79F38B534E466";
+    const REVOKED_PRIMARY_SUBKEY_FPR: &str = "0B74A29F0F462574FA3E99A321AAEB6748300DFF";
+    const REVOKED_PRIMARY_SUBKEY_SUBKEY_FPR: &str = "14DF3365FAE61BFEC9C9C585CDAF288CE2D0D1D6";
+    const DOUBLE_REVOKED_KEY_FPR: &str = "233C1BE7BA910703A01D7E541501C01DAAAFFE37";
 
     #[pg_test]
     fn pgp_sign_catalog_matches_api() {
@@ -5034,6 +5173,377 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
             hex(LIFECYCLE_DESIGNATED_REVOKER_SIG),
             hex(LIFECYCLE_DESIGNATED_REVOKER_PUB),
         )));
+    }
+
+    // -- pgp_key_status() introspection (SQL 2.3) ---------------------------
+
+    fn status_rows_sql(key: &[u8], at_time: &str, anchors: &str) -> String {
+        format!(
+            "SELECT coalesce(string_agg(concat_ws('|', \
+                 fingerprint, key_id, primary_fingerprint, \
+                 is_subkey::text, can_certify::text, can_sign::text, \
+                 can_encrypt::text, can_authenticate::text, \
+                 extract(epoch FROM created_at)::bigint::text, \
+                 coalesce(extract(epoch FROM expires_at)::bigint::text, 'NULL'), \
+                 coalesce(extract(epoch FROM revoked_at)::bigint::text, 'NULL'), \
+                 trusted::text, valid::text, status, coalesce(reason, 'NULL')), \
+                 E'\\n' ORDER BY fingerprint), '') \
+             FROM pgp_key_status(decode('{}', 'hex'), {at_time}, {anchors})",
+            hex(key),
+        )
+    }
+
+    fn status_rows(key: &[u8], at_time: &str, anchors: &str) -> String {
+        query_text(&status_rows_sql(key, at_time, anchors))
+    }
+
+    #[pg_test]
+    fn pgp_key_status_catalog_matches_api() {
+        assert_eq!(
+            query_text(
+                "SELECT proname || '(' || pg_get_function_identity_arguments(oid) || \
+                 '):' || provolatile::text || ':' || proisstrict::text || ':' || \
+                 proparallel::text || ':' || pg_get_function_result(oid) \
+                 FROM pg_proc \
+                 WHERE pronamespace = 'public'::regnamespace AND proname = 'pgp_key_status'"
+            ),
+            "pgp_key_status(bytea, timestamp with time zone, text[]):i:true:s:\
+             TABLE(fingerprint text, key_id text, primary_fingerprint text, \
+             is_subkey boolean, can_certify boolean, can_sign boolean, \
+             can_encrypt boolean, can_authenticate boolean, \
+             created_at timestamp with time zone, expires_at timestamp with time zone, \
+             revoked_at timestamp with time zone, trusted boolean, valid boolean, \
+             status text, reason text)"
+        );
+        // The public SQL signature uses positional inputs and named OUT
+        // columns, like the frozen 2.0/2.1/2.2 APIs.
+        assert!(query_bool(
+            "SELECT proargnames IS NOT NULL AND proargmodes = \
+                    ARRAY['i','i','i','t','t','t','t','t','t','t','t','t','t','t','t','t','t','t']::\"char\"[] \
+             FROM pg_proc \
+             WHERE pronamespace = 'public'::regnamespace AND proname = 'pgp_key_status'"
+        ));
+    }
+
+    #[pg_test]
+    fn pgp_key_status_rows_capabilities_and_trust() {
+        let anchor = format!("ARRAY['{CONTROL_FPR}']");
+        assert_eq!(
+            status_rows(LIFECYCLE_CONTROL_PUB, LIFECYCLE_T0, &anchor),
+            format!(
+                "{CONTROL_FPR}|F0834C7C7C189CF7|{CONTROL_FPR}|\
+                 false|true|true|false|false|1735689600|NULL|NULL|true|true|valid|NULL"
+            )
+        );
+        // Trust anchors are whitespace-trimmed and case-insensitive; duplicate
+        // anchors are harmless. Trust never changes lifecycle validity.
+        let padded = format!(
+            "ARRAY['  {}  ', '{}']",
+            CONTROL_FPR.to_ascii_lowercase(),
+            CONTROL_FPR
+        );
+        assert_eq!(
+            status_rows(LIFECYCLE_CONTROL_PUB, LIFECYCLE_T0, &padded),
+            status_rows(LIFECYCLE_CONTROL_PUB, LIFECYCLE_T0, &anchor)
+        );
+        assert!(
+            status_rows(LIFECYCLE_CONTROL_PUB, LIFECYCLE_T0, "ARRAY[]::text[]")
+                .contains("|false|true|valid|NULL")
+        );
+        // A subkey fingerprint never makes the primary key trusted.
+        assert_eq!(
+            status_rows(
+                LIFECYCLE_CONTROL_PUB,
+                LIFECYCLE_T0,
+                &format!("ARRAY['{EXPIRED_SUBKEY_FPR}']")
+            ),
+            status_rows(LIFECYCLE_CONTROL_PUB, LIFECYCLE_T0, "ARRAY[]::text[]")
+        );
+        // Public and secret key blocks both work; secret key material is not
+        // exposed in the status rows.
+        assert_eq!(
+            status_rows(LIFECYCLE_CONTROL_SEC, LIFECYCLE_T0, &anchor),
+            status_rows(LIFECYCLE_CONTROL_PUB, LIFECYCLE_T0, &anchor)
+        );
+        // Negative and fractional timestamps use floor-to-seconds semantics.
+        assert!(
+            status_rows(
+                LIFECYCLE_CONTROL_PUB,
+                "timestamptz '1969-12-31 23:59:59.999999+00'",
+                &anchor
+            )
+            .contains("|false|not_yet_valid|Key is not yet valid")
+        );
+        assert!(
+            status_rows(
+                LIFECYCLE_CONTROL_PUB,
+                "timestamptz '2024-12-31 23:59:59.999999+00'",
+                &anchor
+            )
+            .contains("|false|not_yet_valid|Key is not yet valid")
+        );
+        assert!(
+            status_rows(
+                LIFECYCLE_CONTROL_PUB,
+                "timestamptz '2025-01-01 00:00:00.000000+00'",
+                &anchor
+            )
+            .contains("|true|true|valid|NULL")
+        );
+    }
+
+    #[pg_test]
+    fn pgp_key_status_expiry_revocation_and_component_rows() {
+        let last_valid = "timestamptz '2025-01-01 23:59:59+00'";
+        let expired_pub = status_rows(LIFECYCLE_EXPIRED_KEY_PUB, last_valid, "ARRAY[]::text[]");
+        assert!(expired_pub.contains(&format!(
+            "{EXPIRED_KEY_FPR}|D7ACFF02F4CA3C9F|{EXPIRED_KEY_FPR}|\
+             false|true|true|false|false|1735689600|1735776000|NULL|false|true|valid|NULL"
+        )));
+        let expired = status_rows(
+            LIFECYCLE_EXPIRED_KEY_PUB,
+            LIFECYCLE_KEY_EXPIRES,
+            "ARRAY[]::text[]",
+        );
+        assert!(expired.contains(&format!(
+            "{EXPIRED_KEY_FPR}|D7ACFF02F4CA3C9F|{EXPIRED_KEY_FPR}|\
+             false|true|true|false|false|1735689600|1735776000|NULL|\
+             false|false|expired|Key has expired"
+        )));
+
+        // Primary row first, then subkey row; each carries its own capability
+        // set and effective expiry boundary.
+        let subkeys = status_rows(LIFECYCLE_EXPIRED_SUBKEY_PUB, last_valid, "ARRAY[]::text[]");
+        assert_eq!(
+            subkeys,
+            format!(
+                "{EXPIRED_SUBKEY_PRIMARY_FPR}|AC52E43A8B28ECDA|{EXPIRED_SUBKEY_PRIMARY_FPR}|\
+                 false|true|false|false|false|1735689600|NULL|NULL|false|true|valid|NULL\n\
+                 {EXPIRED_SUBKEY_FPR}|D6282482197548FA|{EXPIRED_SUBKEY_PRIMARY_FPR}|\
+                 true|false|true|false|false|1735689600|1735776000|NULL|false|true|valid|NULL"
+            )
+        );
+        let subkey_expired = status_rows(
+            LIFECYCLE_EXPIRED_SUBKEY_PUB,
+            LIFECYCLE_KEY_EXPIRES,
+            "ARRAY[]::text[]",
+        );
+        assert!(subkey_expired.contains(&format!(
+            "{EXPIRED_SUBKEY_PRIMARY_FPR}|AC52E43A8B28ECDA|{EXPIRED_SUBKEY_PRIMARY_FPR}|\
+             false|true|false|false|false|1735689600|NULL|NULL|false|true|valid|NULL"
+        )));
+        assert!(subkey_expired.contains(&format!(
+            "{EXPIRED_SUBKEY_FPR}|D6282482197548FA|{EXPIRED_SUBKEY_PRIMARY_FPR}|\
+             true|false|true|false|false|1735689600|1735776000|NULL|\
+             false|false|expired|Key has expired"
+        )));
+
+        // A future verified revocation is reported in revoked_at, but becomes
+        // effective only at the revocation timestamp.
+        let revoked_before = status_rows(
+            LIFECYCLE_REVOKED_KEY_PUB,
+            "timestamptz '2025-01-01 01:59:59+00'",
+            "ARRAY[]::text[]",
+        );
+        assert!(revoked_before.contains(&format!(
+            "{REVOKED_KEY_FPR}|101ADF9F6C0004E7|{REVOKED_KEY_FPR}|"
+        )));
+        assert!(revoked_before.contains("|1735696800|false|true|valid|NULL"));
+        let revoked = status_rows(
+            LIFECYCLE_REVOKED_KEY_PUB,
+            LIFECYCLE_REVOKED_AT,
+            "ARRAY[]::text[]",
+        );
+        assert!(revoked.contains("|1735696800|false|false|revoked|Key has been revoked"));
+        assert!(
+            status_rows(
+                LIFECYCLE_REVOKED_KEY_OLD_PUB,
+                LIFECYCLE_REVOKED_AT,
+                "ARRAY[]::text[]"
+            )
+            .contains("|false|true|valid|NULL")
+        );
+
+        // Revoking a subkey leaves the primary valid; revoking the primary
+        // fails closed for every subkey row and carries the primary boundary.
+        let revoked_subkey = status_rows(
+            LIFECYCLE_REVOKED_SUBKEY_PUB,
+            LIFECYCLE_REVOKED_AT,
+            "ARRAY[]::text[]",
+        );
+        assert!(revoked_subkey.contains(&format!(
+            "{REVOKED_SUBKEY_PRIMARY_FPR}|1E727920291496AB|{REVOKED_SUBKEY_PRIMARY_FPR}|\
+             false|true|false|false|false|1735689600|NULL|NULL|false|true|valid|NULL"
+        )));
+        assert!(revoked_subkey.contains(&format!(
+            "{REVOKED_SUBKEY_SUBKEY_FPR}|C49ABE29FF41032A|{REVOKED_SUBKEY_PRIMARY_FPR}|\
+             true|false|true|false|false|1735689600|NULL|1735696800|\
+             false|false|revoked|Key has been revoked"
+        )));
+
+        let cascade_before = status_rows(
+            LIFECYCLE_REVOKED_PRIMARY_SUBKEY_PUB,
+            "timestamptz '2025-01-01 01:59:59+00'",
+            "ARRAY[]::text[]",
+        );
+        assert!(cascade_before.contains(&format!(
+            "{REVOKED_PRIMARY_SUBKEY_FPR}|21AAEB6748300DFF|{REVOKED_PRIMARY_SUBKEY_FPR}|\
+             false|true|false|false|false|1735689600|NULL|1735696800|\
+             false|true|valid|NULL"
+        )));
+        assert!(cascade_before.contains(&format!(
+            "{REVOKED_PRIMARY_SUBKEY_SUBKEY_FPR}|CDAF288CE2D0D1D6|{REVOKED_PRIMARY_SUBKEY_FPR}|\
+             true|false|true|false|false|1735689600|NULL|1735696800|\
+             false|true|valid|NULL"
+        )));
+        let cascade = status_rows(
+            LIFECYCLE_REVOKED_PRIMARY_SUBKEY_PUB,
+            LIFECYCLE_REVOKED_AT,
+            "ARRAY[]::text[]",
+        );
+        assert!(cascade.contains(&format!(
+            "{REVOKED_PRIMARY_SUBKEY_FPR}|21AAEB6748300DFF|{REVOKED_PRIMARY_SUBKEY_FPR}|\
+             false|true|false|false|false|1735689600|NULL|1735696800|\
+             false|false|revoked|Key has been revoked"
+        )));
+        assert!(cascade.contains(&format!(
+            "{REVOKED_PRIMARY_SUBKEY_SUBKEY_FPR}|CDAF288CE2D0D1D6|{REVOKED_PRIMARY_SUBKEY_FPR}|\
+             true|false|true|false|false|1735689600|NULL|1735696800|\
+             false|false|revoked|Key has been revoked"
+        )));
+
+        // Multiple verified revocations report the earliest timestamp.
+        let double = status_rows(
+            LIFECYCLE_DOUBLE_REVOKED_KEY_PUB,
+            LIFECYCLE_REVOKED_AT,
+            "ARRAY[]::text[]",
+        );
+        assert!(double.starts_with(&format!("{DOUBLE_REVOKED_KEY_FPR}|")));
+        assert!(double.contains("|1735696800|false|false|revoked|Key has been revoked"));
+    }
+
+    #[pg_test]
+    fn pgp_key_status_future_uid_unsupported_and_keyring() {
+        // A future secondary UID does not hide active primary self-signatures.
+        let multi = status_rows(LIFECYCLE_MULTI_UID_PUB, LIFECYCLE_T0, "ARRAY[]::text[]");
+        assert!(multi.contains(&format!(
+            "{MULTI_UID_FPR}|DC8C1EF6EA4584FD|{MULTI_UID_FPR}|\
+             false|true|false|false|false|1735689600|NULL|NULL|false|true|valid|NULL"
+        )));
+        assert!(multi.contains(&format!(
+            "{MULTI_UID_SUBKEY_FPR}|EEA79F38B534E466|{MULTI_UID_FPR}|\
+             true|false|true|false|false|1735689600|NULL|NULL|false|true|valid|NULL"
+        )));
+
+        // Revoking a non-primary UID leaves the key valid; a block whose only
+        // UID is revoked becomes revoked at the revocation timestamp.
+        let uid = status_rows(
+            LIFECYCLE_REVOKED_UID_PUB,
+            LIFECYCLE_REVOKED_AT,
+            "ARRAY[]::text[]",
+        );
+        assert!(uid.contains("|false|true|valid|NULL"));
+        let uid_only = status_rows(
+            LIFECYCLE_REVOKED_UID_ONLY_PUB,
+            LIFECYCLE_REVOKED_AT,
+            "ARRAY[]::text[]",
+        );
+        assert!(uid_only.contains("|1735696800|false|false|revoked|Key has been revoked"));
+
+        // Designated revokers fail closed, even when trusted and while the
+        // primary key would otherwise be valid.
+        let designated = status_rows(
+            LIFECYCLE_DESIGNATED_REVOKER_PUB,
+            LIFECYCLE_SIGNED_AT,
+            &format!("ARRAY['{DESIGNATED_REVOKER_FPR}']"),
+        );
+        assert!(designated.contains(&format!(
+            "{DESIGNATED_REVOKER_FPR}|9D4BAD522C9B79C9|{DESIGNATED_REVOKER_FPR}|\
+             false|false|false|false|false|1735689600|NULL|NULL|\
+             true|false|unsupported_revocation|Unsupported revocation mechanism"
+        )));
+
+        // Keyring order is preserved per block, and trust is per primary key.
+        let mut keyring = LIFECYCLE_CONTROL_PUB.to_vec();
+        keyring.extend_from_slice(LIFECYCLE_EXPIRED_SUBKEY_PUB);
+        let ordered = query_text(&format!(
+            "SELECT string_agg(fingerprint, ',' ORDER BY rn) FROM (                SELECT fingerprint, row_number() OVER () AS rn                FROM pgp_key_status(decode('{}', 'hex'), {LIFECYCLE_KEY_EXPIRES}, ARRAY['{EXPIRED_SUBKEY_PRIMARY_FPR}'])              ) rows",
+            hex(&keyring),
+        ));
+        assert_eq!(
+            ordered,
+            format!("{CONTROL_FPR},{EXPIRED_SUBKEY_PRIMARY_FPR},{EXPIRED_SUBKEY_FPR}")
+        );
+        let rows = status_rows(
+            &keyring,
+            LIFECYCLE_KEY_EXPIRES,
+            &format!("ARRAY['{EXPIRED_SUBKEY_PRIMARY_FPR}']"),
+        );
+        let lines: Vec<&str> = rows.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].starts_with(&format!("{CONTROL_FPR}|F0834C7C7C189CF7|")));
+        assert!(lines[0].contains("|false|true|valid|NULL"));
+        assert!(lines[1].starts_with(&format!("{EXPIRED_SUBKEY_PRIMARY_FPR}|AC52E43A8B28ECDA|")));
+        assert!(lines[1].contains("|true|true|valid|NULL"));
+        assert!(lines[2].starts_with(&format!("{EXPIRED_SUBKEY_FPR}|D6282482197548FA|")));
+        assert!(lines[2].contains("|true|false|expired|Key has expired"));
+    }
+
+    #[pg_test]
+    fn pgp_key_status_rejects_bad_inputs_and_is_strict() {
+        let anchor = format!("ARRAY['{CONTROL_FPR}']");
+        for at_time in ["timestamptz 'infinity'", "timestamptz '-infinity'"] {
+            expect_sql_error(
+                &format!(
+                    "SELECT count(*) FROM pgp_key_status(decode('{}', 'hex'), {at_time}, {anchor})",
+                    hex(LIFECYCLE_CONTROL_PUB)
+                ),
+                "22023",
+                "Invalid lifecycle time",
+            );
+        }
+        for (anchors, message) in [
+            (
+                "ARRAY['not-a-fingerprint']",
+                "Malformed trust anchor \"not-a-fingerprint\"",
+            ),
+            ("ARRAY['  ']", "Malformed trust anchor \"  \""),
+            ("ARRAY[NULL]::text[]", "Malformed trust anchor \"\""),
+        ] {
+            expect_sql_error(
+                &format!(
+                    "SELECT count(*) FROM pgp_key_status(decode('{}', 'hex'), {LIFECYCLE_T0}, {anchors})",
+                    hex(LIFECYCLE_CONTROL_PUB)
+                ),
+                "22023",
+                message,
+            );
+        }
+        expect_sql_error(
+            &format!(
+                "SELECT count(*) FROM pgp_key_status(decode('00', 'hex'), {LIFECYCLE_T0}, {anchor})"
+            ),
+            "39000",
+            "Corrupt key packet",
+        );
+        // STRICT: NULL in any argument yields an empty result set.
+        for statement in [
+            format!("SELECT count(*)::text FROM pgp_key_status(NULL, {LIFECYCLE_T0}, {anchor})"),
+            format!(
+                "SELECT count(*)::text FROM pgp_key_status(decode('{}', 'hex'), NULL, {anchor})",
+                hex(LIFECYCLE_CONTROL_PUB)
+            ),
+            format!(
+                "SELECT count(*)::text FROM pgp_key_status(decode('{}', 'hex'), {LIFECYCLE_T0}, NULL)",
+                hex(LIFECYCLE_CONTROL_PUB)
+            ),
+            format!(
+                "SELECT count(*)::text FROM pgp_key_status(decode('{}', 'hex'), NULL, NULL)",
+                hex(LIFECYCLE_CONTROL_PUB)
+            ),
+        ] {
+            assert_eq!(query_text(&statement), "0");
+        }
     }
 
     #[pg_test]

@@ -1,12 +1,15 @@
-# OpenPGP signing and verification (SQL versions 2.1 and 2.2)
+# OpenPGP signing and verification (SQL versions 2.1, 2.2 and 2.3)
 
 This document defines the extension-only signing API introduced by SQL version
 **2.1** for release **1.1.0**, the cryptographic key-binding validation added
-by **1.1.1** without changing that SQL contract, and the lifecycle-aware,
-explicit-time overloads added by SQL version **2.2** in release **1.2.0**.
-The 2.1 contract is frozen and remains lifecycle-blind; 2.2 adds expiration,
-revocation and caller-supplied trust policy. The contract below is fixed;
-implementation changes that affect it must update this file in the same change.
+by **1.1.1** without changing that SQL contract, the lifecycle-aware,
+explicit-time overloads added by SQL version **2.2** in release **1.2.0**,
+and the additive key-status introspection helper added by SQL version **2.3**
+in release **1.3.0**. The 2.1 contract is frozen and remains lifecycle-blind;
+2.2 adds expiration, revocation and caller-supplied trust policy; 2.3 adds
+only `pgp_key_status` for inspecting the same lifecycle state without changing
+any earlier object. The contract below is fixed; implementation changes that
+affect it must update this file in the same change.
 
 ## Relationship to the official `pgcrypto` documentation
 
@@ -47,17 +50,20 @@ reference for contrib's documented behaviour.
 - `2.1` is frozen: it adds the sixteen signing/verification and
   detached-signature overloads listed below and nothing else, for 53 functions
   in total. Its verification functions stay `IMMUTABLE` and lifecycle-blind.
-- `2.2` adds eight lifecycle-aware overloads (four signing and four
-  verification) for 61 functions in total. It does not alter the 2.0 or 2.1
+- `2.2` is frozen at 61 functions: it adds eight lifecycle-aware overloads
+  (four signing and four verification) and does not alter the 2.0 or 2.1
   objects, attributes or behaviour.
-- `CREATE EXTENSION pgcrypto` installs `2.2`; a database may still request
-  `VERSION '2.1'`, `'2.0'`, `'1.4'` or `'1.3'`.
-- Upgrade paths to test: `2.1 -> 2.2`, `2.0 -> 2.2` (through `2.0 -> 2.1 ->
-  2.2`), `1.4 -> 2.2` and `1.3 -> 2.2`, in addition to the existing
-  `1.3 -> 1.4 -> 2.0` chain. A database upgraded in place keeps every existing
-  object.
+- `2.3` adds one additive key-status introspection helper,
+  `pgp_key_status(bytea, timestamptz, text[])`, for 62 functions in total. It
+  does not alter any 2.0, 2.1 or 2.2 signature, attribute or behaviour.
+- `CREATE EXTENSION pgcrypto` installs `2.3`; a database may still request
+  `VERSION '2.2'`, `'2.1'`, `'2.0'`, `'1.4'` or `'1.3'`.
+- Upgrade paths to test: `2.2 -> 2.3`, `2.1 -> 2.3` (through `2.1 -> 2.2 ->
+  2.3`), `2.0 -> 2.3`, `1.4 -> 2.3`, `1.3 -> 2.3`, and each intermediate
+  `2.0 -> 2.1 -> 2.2` and `1.3 -> 1.4 -> 2.0` step. A database upgraded in
+  place keeps every existing object.
 - This API is a **superset**, not part of contrib. A database that creates or
-  calls any 2.1 or 2.2 function cannot be restored or run against contrib
+  calls any 2.1, 2.2 or 2.3 function cannot be restored or run against contrib
   `pgcrypto` until those functions and the extension version are removed.
   Portable SQL should restrict itself to the 2.0 surface.
 
@@ -261,13 +267,98 @@ frozen 2.1 functions never evaluate any of it.
   2.2 verification, and a signature produced at a historical `at_time` carries
   the current creation time so it is not yet valid at that historical time.
   `at_time` also does not add signature-expiration options.
-- **No key-status helper in 1.2.0.** A structured key-status/introspection
-  function (fingerprint, validity window, revocation/expiration reason,
-  capabilities) was considered for release 1.2.0 and deliberately omitted.
-  The 1.2.0 contract consists only of the eight overloads above; callers can
-  inspect key packets with external OpenPGP tooling or rely on the stable
-  verification errors. A future SQL version can add an introspection helper
-  without changing 2.2.
+- **No key-status helper in 2.2.** The 1.2.0 contract consists only of the
+  eight overloads above; a structured introspection helper was deliberately
+  omitted from that release. SQL 2.3 adds `pgp_key_status` additively without
+  changing the frozen 2.2 functions or behaviour (see below).
+
+### Key-status introspection (2.3)
+
+| Function | Returns | Attributes |
+| --- | --- | --- |
+| `pgp_key_status(key bytea, at_time timestamptz, trust_anchors text[])` | `TABLE (fingerprint text, key_id text, primary_fingerprint text, is_subkey boolean, can_certify boolean, can_sign boolean, can_encrypt boolean, can_authenticate boolean, created_at timestamptz, expires_at timestamptz, revoked_at timestamptz, trusted boolean, valid boolean, status text, reason text)` | `IMMUTABLE STRICT PARALLEL SAFE` |
+
+`pgp_key_status` is the only SQL 2.3 addition. Its three input arguments are
+positional and unnamed, matching the earlier APIs; the fifteen `OUT` columns
+are named as listed. `STRICT` means a `NULL` `key`, `at_time` or
+`trust_anchors` returns zero rows.
+
+Semantics:
+
+- **Key blocks and keyrings.** `key` is parsed and cryptographically validated
+  exactly like a 2.2 verification key block, including key-binding validation
+  (primary self-signatures, user IDs, subkey bindings, back-signatures and
+  third-party-signature exclusion). Malformed, truncated or invalid blocks
+  still raise `Corrupt key packet` (SQLSTATE `39000`). Public and secret key
+  blocks are both accepted; no password is needed or used, and secret material
+  never appears in the output. A keyring produces rows for every block in
+  input order, and within each block the primary key row comes first followed
+  by its subkey rows in packet order.
+- **Input validation.** `at_time` and `trust_anchors` use the same parsing as
+  2.2: `infinity`, `-infinity` and unrepresentable times raise `Invalid
+  lifecycle time` (`22023`), malformed anchors and `NULL` anchor elements
+  raise `Malformed trust anchor "<value>"` (`22023`), and anchor matching is
+  full 40-hex V4 primary-fingerprint matching with ASCII whitespace trimmed
+  and letter case ignored. Duplicate anchors are harmless; an empty array is
+  valid and trusts nothing; a subkey fingerprint never establishes trust.
+  Unlike 2.2 verification, lifecycle, revocation or trust failures are
+  reported in the returned rows instead of raising an error.
+- **Time conversion.** As in 2.2, `at_time` is converted to whole Unix seconds
+  by flooring (`micros.div_euclid(1_000_000)`). Fractional timestamps floor
+  to the containing whole second, including pre-1970 values (for example
+  `1969-12-31 23:59:59.999999+00` becomes `-1`).
+- **Columns.** `fingerprint` and `key_id` are upper-case hex; subkey rows carry
+  the primary's `primary_fingerprint` and `is_subkey = true`. `created_at` is
+  the component creation time and `expires_at` is the active self-signature
+  key-expiration boundary (for a subkey row, the earliest of its own and its
+  primary's expiry), or `NULL` when no active signature supplies one.
+  `revoked_at` is the earliest verified direct key or subkey revocation
+  timestamp, including a future revocation whose time has not yet been reached;
+  on a primary row it is populated from a user-ID revocation only when no
+  active self-signature remains and an effective revoked UID with
+  certifications was seen. For subkey rows it is the earliest of the subkey's
+  and primary's revocation timestamp. Neither timestamp changes `valid` on its
+  own; `valid` and `status` are evaluated at `at_time`.
+- **Capabilities.** `can_certify`, `can_sign`, `can_encrypt` and
+  `can_authenticate` come from the newest active verified self-signature(s),
+  combined across signatures that share the newest creation time. `can_encrypt`
+  is true when the communications or storage encryption key flag is present.
+  Capabilities are derived from the component's own newest active
+  self-signature even when the component's lifecycle is invalid (for example a
+  revoked subkey still reports its bound capabilities, and a subkey of an
+  invalid primary still reports its binding's capabilities); all four are
+  `false` for `unsupported_revocation` rows.
+- **Trust.** `trusted` is true only when the block's primary fingerprint is in
+  `trust_anchors`; it is evaluated per primary block and copied to that
+  block's subkey rows. It never changes `valid` or `status`. A caller that
+  uses the helper for authorization must therefore check `trusted`, `valid`,
+  the required capability and its own signature verification, or use the 2.2
+  verification functions which enforce all of them.
+- **Status precedence.** `status` is one of the codes below and `reason` is
+  the exact 2.2 error message (or `NULL` for `valid`), with the same
+  precedence as the frozen 2.2 lifecycle evaluator: `not_yet_valid` first;
+  then an effective revocation; then, if no active self-signature remains,
+  `revoked` (an effective revoked UID with certifications was seen), else
+  `expired` (an expired self-signature was seen), else
+  `no_valid_self_signature`; then expiration at `at_time >= expires_at`;
+  otherwise `valid`. `unsupported_revocation` is reported whenever the block
+  carries a designated revoker or an unverifiable revocation mechanism,
+  regardless of `at_time`, and fails closed with all capabilities false and
+  `expires_at`/`revoked_at` `NULL` for the primary and every subkey row.
+- **Subkey fail-closed rows.** A subkey is valid only while its primary is
+  valid. When the primary is invalid, every subkey row has `valid = false` and
+  copies the primary's `status` and `reason`, while still reporting the
+  subkey's own fingerprint/capabilities and the earliest primary/subkey
+  expiration and revocation boundaries.
+
+| `status` | `reason` | Meaning |
+| --- | --- | --- |
+| `valid` | `NULL` | Valid at `at_time` (lifecycle only; check `trusted` and capabilities separately) |
+| `not_yet_valid` | `Key is not yet valid` | `at_time` is before the primary or subkey creation time |
+| `revoked` | `Key has been revoked` | Effective direct primary/subkey revocation, or no active self-signature remains after an effective UID revocation with certifications |
+| `expired` | `Key has expired` | `at_time` is at/after the active key expiration, or no active self-signature remains because the self-signature expired |
+| `no_valid_self_signature` | `Key has no valid self-signature` | No verified self-signature is active at `at_time` |
+| `unsupported_revocation` | `Unsupported revocation mechanism` | The block contains a designated revoker or unverifiable revocation |
 
 ### Options
 
@@ -390,7 +481,7 @@ use SQLSTATE `22023`; key, password, parsing and verification failures use
 | `39000` | `Need password for secret key` | protected key with missing or empty password |
 | `39000` | `Wrong password for secret key` | protected key with an incorrect password |
 | `39000` | `Unsupported cipher algorithm` | protected key using an unsupported S2K cipher |
-| `39000` | `Corrupt key packet` | malformed/truncated key block or failed key-binding validation (unsigned component, invalid self-signature, invalid subkey binding or missing back-signature) |
+| `39000` | `Corrupt key packet` | malformed/truncated key block (2.1/2.2/2.3) or failed key-binding validation (unsigned component, invalid self-signature, invalid subkey binding or missing back-signature) |
 | `39000` | `Malformed signed message` | truncated/corrupt OpenPGP signed message (`pgp_verify*`) or malformed detached signature packet/non-signature packet (`pgp_verify_detached*`) |
 | `39000` | `Message is not signed` | valid literal message without a data signature (`pgp_verify*`) |
 | `39000` | `Unsupported signature` | unsupported signature version, type or hash, or encrypted signed message |
@@ -398,8 +489,8 @@ use SQLSTATE `22023`; key, password, parsing and verification failures use
 | `39000` | `Wrong key` | no candidate key in the block matches the issuer (signed-message verify only; detached verify returns `false`) |
 | `39000` | `Signature verification failed` | payload or signature bytes do not verify (signed-message verify only; detached verify returns `false`) |
 | `39000` | `Signing failed` | rPGP failed to construct the signature/message, including detached signatures |
-| `22023` | `Invalid lifecycle time` | 2.2 `at_time` is `infinity`, `-infinity` or unrepresentable |
-| `22023` | `Malformed trust anchor "<value>"` | 2.2 `trust_anchors` entry is not 40 hex characters; `NULL` element reports `""` |
+| `22023` | `Invalid lifecycle time` | 2.2/2.3 `at_time` is `infinity`, `-infinity` or unrepresentable |
+| `22023` | `Malformed trust anchor "<value>"` | 2.2/2.3 `trust_anchors` entry is not 40 hex characters; `NULL` element reports `""` |
 | `39000` | `Key is not trusted` | 2.2 key block's primary fingerprint is not in `trust_anchors` |
 | `39000` | `Key is not yet valid` | 2.2 primary key or subkey creation time is after `at_time` |
 | `39000` | `Key has no valid self-signature` | 2.2 key has no active verified self-signature at `at_time` |
@@ -443,6 +534,13 @@ use SQLSTATE `22023`; key, password, parsing and verification failures use
   packet parsing, key selection, checksum/MDC comparisons and legacy bigint
   arithmetic are not constant-time, and the upstream advisories tracked in
   `SECURITY.md` remain residual risks.
+- `pgp_key_status` is read-only introspection over the same validated
+  self-signatures and revocation packets. It does not verify a data signature
+  and its `valid` flag is lifecycle-only: callers must still check `trusted`,
+  the required capability and signature validity (or use the 2.2 verification
+  functions). Lifecycle failures are returned as status/reason rows instead of
+  errors, while malformed blocks, invalid times and malformed anchors still
+  raise the documented SQLSTATEs.
 - SHA-1 signatures and DSA keys are accepted for verification only. Signing
   accepts only `sha256`, `sha384` and `sha512`; do not treat legacy SHA-1/DSA
   support as a recommendation for new signatures.
@@ -502,10 +600,14 @@ GnuPG under `--faked-system-time` at fixed timestamps: a valid control key, an
 expired primary key, an expired signing subkey, an expired signature, a
 revoked primary key, a revoked signing subkey, a revoked user ID (including a
 derived block whose only user ID is revoked and old blocks without revocation
-packets) and a designated-revoker fixture. The table, fixed timestamps,
-fingerprints and regeneration commands are in `tests/keys/README.md`. They
-cover 2.2 boundary checks plus the old-key-block caveat and fail-closed
-designated-revoker behaviour.
+packets), a designated-revoker fixture, a multi-UID key with a future
+self-certification, a primary-revoked key with a signing subkey (cascade), and
+a key carrying two verified primary revocations at `TREV` and `TREV + 1h`.
+The table, fixed timestamps, fingerprints and regeneration commands are in
+`tests/keys/README.md`. They cover 2.2 boundary checks plus the old-key-block
+caveat and fail-closed designated-revoker behaviour, and provide 2.3
+introspection rows for capabilities, trust, future revocations, cascade and
+earliest-revocation reporting.
 
 Both directions are exercised:
 
@@ -527,8 +629,9 @@ Both directions are exercised:
   under `--faked-system-time` verify with explicit times and trust anchors,
   signature/signature-expiration boundaries, untrusted and malformed anchors,
   revoked-key and designated-revoker failures, the old-key-block caveat and
-  2.1 lifecycle-blind compatibility, plus explicit-time 2.2 signatures
-  verified by GnuPG. The script runs in CI on PostgreSQL 15–19.
+  2.1 lifecycle-blind compatibility, explicit-time 2.2 signatures verified by
+  GnuPG, and `pgp_key_status` rows for the lifecycle fixtures. The script runs
+  in CI on PostgreSQL 15–19.
 
 The keys and the commands used to regenerate the key corpus are documented in
 `tests/keys/README.md`.
@@ -597,8 +700,11 @@ remain ours, consistent with the existing PGP implementation.
 8. Lifecycle-aware SQL 2.2 overloads: explicit time, caller trust anchors,
    signature/key/subkey expiration, primary/subkey/user-ID revocation,
    fail-closed designated revokers, deterministic GnuPG fixtures and tests.
-   Key-status introspection helper deliberately omitted. **(released as
-   v1.2.0 on 2026-12-20)**
+   Key-status introspection helper deliberately omitted from 1.2.0.
+   **(released as v1.2.0 on 2026-12-20)**
+9. Additive SQL 2.3 key-status introspection (`pgp_key_status`), lifecycle
+   hardening fixtures/tests and `key_status` fuzz target without changing
+   frozen 2.0/2.1/2.2. **(planned for v1.3.0)**
 
 Each slice updates this document if it changes a decision, and updates the
 checklist in `TODO.md`.

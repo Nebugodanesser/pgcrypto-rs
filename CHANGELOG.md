@@ -1,5 +1,93 @@
 # Changelog
 
+## [1.3.0] - 2026-12-20
+
+Key-status introspection and lifecycle hardening release for the extension-only
+OpenPGP signing API. The project and package version is `1.3.0`; the extension
+SQL version is **2.3** with 62 functions. SQL `2.2` stays frozen at 61
+functions, SQL `2.1` stays frozen at 53 lifecycle-blind functions and SQL
+`2.0` stays frozen at the 37-function contrib 1.4 catalogue. The 2.3 helper is
+additive and does not change any 2.0, 2.1 or 2.2 signature, attribute or
+behaviour.
+
+### Versioning and compatibility
+
+- Default install is now extension SQL version `2.3` (62 functions). The
+  frozen `2.2` base script (61 functions), `2.1` (53), `2.0` (37) and the
+  `1.4`/`1.3` scripts stay installable; `2.2 -> 2.3`, `2.1 -> 2.3`,
+  `2.0 -> 2.3`, `1.4 -> 2.3` and `1.3 -> 2.3` upgrades (including every
+  intermediate step) are verified.
+- Added `sql/pgcrypto--2.2.sql` as the frozen 2.2 base script and
+  `sql/pgcrypto--2.2--2.3.sql` as the generated 2.3 upgrade path (the 2.3 base
+  script is emitted by pgrx at install/package time). `.deb` and `.rpm`
+  packages now ship the frozen 2.2 script alongside 2.3 and `2.2 -> 2.3`, in
+  addition to the earlier base and upgrade scripts. The release workflow
+  smoke-tests a fresh 2.3 install, a direct 2.2 install upgraded to 2.3, and a
+  `2.0 -> 2.1 -> 2.2 -> 2.3` chain.
+- The contrib-compatible 2.0 catalogue, runtime behaviour, regression suite
+  and differential checks are unchanged. The signing and key-status APIs
+  remain extension-only and incompatible with contrib.
+
+### Key-status introspection (SQL 2.3)
+
+- Added the single function
+  `pgp_key_status(key bytea, at_time timestamptz, trust_anchors text[])`
+  returning `TABLE (fingerprint text, key_id text, primary_fingerprint text,
+  is_subkey boolean, can_certify boolean, can_sign boolean, can_encrypt
+  boolean, can_authenticate boolean, created_at timestamptz, expires_at
+  timestamptz, revoked_at timestamptz, trusted boolean, valid boolean, status
+  text, reason text)` as `IMMUTABLE STRICT PARALLEL SAFE`, with positional
+  unnamed inputs and named `OUT` columns.
+- The helper parses and cryptographically validates key blocks through the
+  same binding checks as 2.2 verification, accepts public and secret blocks
+  without using a password, and returns rows in block/keyring order (primary
+  then subkeys per block, with upper-case hex fingerprints/key IDs).
+- Lifecycle failures map to `status`/`reason` rows instead of raising:
+  `valid` (`reason NULL`), `not_yet_valid` (`Key is not yet valid`), `expired`
+  (`Key has expired`), `revoked` (`Key has been revoked`),
+  `no_valid_self_signature` (`Key has no valid self-signature`) and
+  fail-closed `unsupported_revocation` (`Unsupported revocation mechanism`,
+  capabilities false and timestamps NULL). Precedence matches the frozen 2.2
+  evaluator. Malformed key blocks still raise `Corrupt key packet` (`39000`);
+  invalid times and malformed/NULL anchors raise the 2.2 `22023` errors; NULL
+  arguments return zero rows through `STRICT`.
+- Capabilities are combined from the newest active verified
+  self-signature(s), with `can_encrypt` true for either communications or
+  storage encryption flags. `expires_at` and `revoked_at` report earliest
+  component boundaries, including future verified revocations; subkeys fail
+  closed with the primary's status/reason when the primary is invalid while
+  retaining their own reported capabilities. Trust is per primary block
+  (case-insensitive, whitespace-trimmed 40-hex V4 primary fingerprints,
+  duplicate-safe; subkey anchors never establish trust) and never changes
+  `valid`/`status`. `at_time` floors fractional and pre-1970 microseconds to
+  whole Unix seconds exactly as in 2.2.
+
+### Hardening, fuzzing and tests
+
+- Added deterministic GnuPG fixtures for a multi-UID key with a future
+  self-certification valid from `TSIGN`, a primary-revoked key with a signing
+  subkey (revocation cascade), and a key with two verified primary revocations
+  at `TREV` and `TREV + 1h` (earliest-revocation selection), with regeneration
+  and packet details in `tests/keys/README.md`.
+- Added Rust unit tests and a SQL `pg_test` suite for the 2.3 catalog
+  signature/attributes, row order, capabilities/trust, floor-to-seconds
+  boundaries, expiration/revocation/component rows, future UID
+  self-signatures, revoked-UID-only blocks, primary-revocation cascade,
+  multiple revocations, fail-closed designated revokers, keyrings and
+  malformed/STRICT inputs.
+- Added the `fuzz/fuzz_targets/key_status.rs` libFuzzer target (wired into
+  `fuzz/Cargo.toml` and documented in `fuzz/README.md`); it sweeps all
+  lifecycle fixtures around their timestamp boundaries and fuzzes arbitrary
+  key bytes plus `at_time`. `cargo check --locked` for the fuzz crate passes.
+- Extended `scripts/interop-pgp-sign.sh` with SQL 2.3 `pgp_key_status` checks
+  against GnuPG lifecycle fixtures, and updated `scripts/test-upgrade.sh`,
+  release workflows, package metadata and drift tests to keep frozen 2.2
+  untouched and 2.3 at exactly one added function.
+- Updated `README.md`, `docs/signing.md`, `SECURITY.md`, `CONTRIBUTING.md`,
+  `TODO.md`, `fuzz/README.md` and `tests/keys/README.md` for `1.3.0`/SQL 2.3.
+- Brainpool curves, RFC 9580 v6 keys, post-quantum algorithms and PostgreSQL
+  20 remain out of scope for 1.x.
+
 ## [1.2.0] - 2026-12-20
 
 Lifecycle release for the extension-only OpenPGP signing API. The project and
@@ -326,6 +414,8 @@ package version / project release is `1.0.0`.
 - No OpenSSL means no FIPS mode; `fips_mode()` always returns `false`.
 - PostgreSQL 20 support waits for pgrx to support that major version.
 
+[1.3.0]: https://github.com/Nebugodanesser/pgcrypto-rs/releases/tag/v1.3.0
+[1.2.0]: https://github.com/Nebugodanesser/pgcrypto-rs/releases/tag/v1.2.0
 [1.1.1]: https://github.com/Nebugodanesser/pgcrypto-rs/releases/tag/v1.1.1
 [1.1.0]: https://github.com/Nebugodanesser/pgcrypto-rs/releases/tag/v1.1.0
 [1.0.0]: https://github.com/Nebugodanesser/pgcrypto-rs/releases/tag/v1.0.0

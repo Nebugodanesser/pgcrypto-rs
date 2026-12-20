@@ -17,11 +17,11 @@ mod sign;
 pub(crate) use key::key_id;
 pub(crate) use pubkey::{decrypt as pub_decrypt, encrypt as pub_encrypt};
 pub(crate) use sign::{
-    SignError, parse_trust_anchors, sign_detached, sign_detached_at, sign_message, sign_message_at,
-    verify_detached, verify_detached_at, verify_message, verify_message_at,
+    SignError, key_status, parse_trust_anchors, sign_detached, sign_detached_at, sign_message,
+    sign_message_at, verify_detached, verify_detached_at, verify_message, verify_message_at,
 };
 #[cfg(feature = "fuzzing")]
-pub(crate) use sign::{fuzz_parse_detached_signature, fuzz_parse_key_block};
+pub(crate) use sign::{fuzz_key_status, fuzz_parse_detached_signature, fuzz_parse_key_block};
 mod s2k;
 #[cfg(test)]
 mod vectors;

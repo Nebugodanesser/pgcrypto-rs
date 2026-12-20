@@ -8,7 +8,8 @@ as its server major is.
 
 | Extension | PostgreSQL | Supported |
 | --------- | ---------- | --------- |
-| 2.2       | 15 – 19    | yes (release 1.2.x) |
+| 2.3       | 15 – 19    | yes (release 1.3.x) |
+| 2.2       | 15 – 19    | yes (release 1.2.x, frozen) |
 | 2.1       | 15 – 19    | yes (release 1.1.x, frozen, lifecycle-blind) |
 | 2.0       | 15 – 19    | yes (release 1.0.x, frozen) |
 | 1.3, 1.4  | 15 – 19    | upgrade path only, same code |
@@ -18,9 +19,11 @@ that databases created by contrib, or by an older release of this extension,
 can be upgraded in place. They do not select a different implementation.
 `2.0` is frozen at the 37 contrib functions; `2.1` is frozen at 53 functions
 and adds the extension-only signing API while keeping the `2.0` objects
-intact; `2.2` adds eight lifecycle-aware, explicit-time and explicit-trust
-overloads for 61 functions in total without changing the frozen 2.0 or 2.1
-objects or attributes.
+intact; `2.2` is frozen at 61 functions, adding eight lifecycle-aware,
+explicit-time and explicit-trust overloads without changing the 2.0 or 2.1
+objects or attributes; `2.3` adds the single `pgp_key_status` introspection
+helper for 62 functions in total without changing any frozen 2.0, 2.1 or 2.2
+object.
 
 ## Reporting a vulnerability
 
@@ -62,7 +65,7 @@ a superuser, read the server memory or the WAL can read keys and plaintext.
   argument of `pgp_sign*` / `pgp_sign_detached*`; signing arguments can also
   appear in query history and error reports.
 - **Signing expands the trusted code and key-handling surface.** The extension
-  SQL 2.1/2.2 API signs and verifies OpenPGP messages and detached signatures
+  SQL 2.1/2.2/2.3 API signs and verifies OpenPGP messages and detached signatures
   with the supplied V4 keys. Before key selection or verification it validates
   the supplied key block cryptographically: primary self-signatures, user-ID
   and user-attribute certifications, subkey binding signatures and
@@ -100,7 +103,29 @@ a superuser, read the server memory or the WAL can read keys and plaintext.
   overloads validate/select the key at `at_time` but do not backdate
   signatures: rPGP stamps them with the current wall-clock time, so a key
   valid historically but expired now cannot produce a 2.2-verifiable
-  signature. No structured key-status helper is exposed in 1.2.0.
+  signature. No structured key-status helper was exposed in 1.2.0.
+- **Key-status introspection is explicit policy and lifecycle-only in SQL 2.3.**
+  `pgp_key_status(key, at_time, trust_anchors)` parses and cryptographically
+  validates each supplied key block exactly like 2.2 verification, then
+  returns one row per primary key and subkey (primary first, then subkeys, in
+  block/keyring order). Malformed blocks still raise `Corrupt key packet`
+  (`39000`); invalid times or malformed/NULL anchor elements raise `22023` with
+  the same messages as 2.2; `STRICT` NULL arguments return zero rows. Lifecycle,
+  revocation and trust failures are reported as row `status`/`reason` values
+  instead of errors, using the frozen 2.2 error text and precedence including
+  fail-closed `unsupported_revocation` rows (all capabilities false,
+  `expires_at`/`revoked_at` NULL). Capabilities come only from verified active
+  self-signatures; `expires_at`/`revoked_at` report the earliest active or
+  verified boundary (including a future verified revocation), and a subkey
+  whose primary is invalid fails closed with the primary's status while
+  retaining its own reported capabilities. `trusted` reflects membership of
+  the block's primary fingerprint in `trust_anchors` and is copied to its
+  subkey rows; it never changes `valid`/`status`. The helper does not verify
+  data signatures, and `valid` is lifecycle-only, so authorization callers
+  must check `trusted`, `valid`, the required capability and their own
+  signature verification (or use the 2.2 verification functions). Secret key
+  blocks are accepted without a password and secret material is never
+  returned.
 - **SHA-1 is verification-only.** `pgp_sign*` and `pgp_sign_detached*` accept
   only `sha256`, `sha384` and `sha512`. Verification still accepts legacy
   SHA-1 signatures (and DSA keys in verify-only mode) for old OpenPGP data,
@@ -149,7 +174,7 @@ a superuser, read the server memory or the WAL can read keys and plaintext.
   upstream timing and implementation notes in its RustCrypto dependencies.
 - **Randomness** for the existing API comes from PostgreSQL's
   `pg_strong_random()`, the same source contrib uses; see the signing bullet
-  for how it is used by the 2.1/2.2 API.
+  for how it is used by the 2.1/2.2/2.3 API.
 
 ## CVE-2026-14663
 
@@ -194,8 +219,10 @@ suite and in `scripts/differential-pgp.sh`.
   constant-time guarantees cover them.
 - `fuzz/` contains `cargo-fuzz`/libFuzzer targets for the signed-message
   verification parser (`verify_message`), detached-signature parsing and
-  verification (`detached_signature`), and key-block parsing
-  (`parse_key_block`), backed by feature-gated entry points in
+  verification (`detached_signature`), key-block parsing
+  (`parse_key_block`), and SQL 2.3 key-status evaluation (`key_status`, which
+  sweeps all lifecycle fixtures around their timestamp boundaries and fuzzes
+  arbitrary key bytes plus `at_time`), backed by feature-gated entry points in
   `pgcrypto::fuzz`. CI compiles the targets on PostgreSQL 19; run them locally
   with nightly and `cargo fuzz`. Fuzzing is a defect-finding aid, not a proof
   of safety.

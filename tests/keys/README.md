@@ -414,14 +414,15 @@ detach_fixture 170D2063D839F77F63CF472FBFA604F5E1F8985B '' SHA256 \
     $'GnuPG DSA verify\n' tests/detached/gpg-dsa2048.sig
 ```
 
-## Lifecycle fixtures (SQL 2.2)
+## Lifecycle fixtures (SQL 2.2 and 2.3)
 
 These fixtures exercise explicit-time signature/key expiration and revocation
-in the lifecycle-aware SQL 2.2 API. All key generations, certifications,
-revocations and signatures were made with GnuPG `--faked-system-time` at
-fixed Unix timestamps, so their OpenPGP creation/revocation/expiration times
-are deterministic. The key material itself is random and these committed
-files are the test corpus.
+in the lifecycle-aware SQL 2.2 API and the SQL 2.3 `pgp_key_status`
+introspection helper. All key generations, certifications, revocations and
+signatures were made with GnuPG `--faked-system-time` at fixed Unix
+timestamps, so their OpenPGP creation/revocation/expiration times are
+deterministic. The key material itself is random and these committed files are
+the test corpus.
 
 | File prefix | Scenario | Primary fingerprint | Expected lifecycle |
 | --- | --- | --- | --- |
@@ -433,13 +434,21 @@ files are the test corpus.
 | `lifecycle-revoked-subkey` | signing subkey revoked at `T0 + 2h` | `F7B5EC41968E875CE4D045A71E727920291496AB` | revoked from `T0 + 2h` |
 | `lifecycle-revoked-uid` | second UID revoked at `T0 + 2h` | `F84C21A75F84A9C89CAF816E884ED17A870CB4F0` | primary remains valid through the first UID |
 | `lifecycle-designated-revoker` | designated-revoker subpacket present | `7DE4679358958404FDF72A529D4BAD522C9B79C9` | unsupported revocation fails closed |
+| `lifecycle-multi-uid` | cert-only primary + signing subkey; second UID certified at `TSIGN` | `E70C79F7337FAC3202E0580CDC8C1EF6EA4584FD` (subkey `BEDB80229D2DCD2D46192A93EEA79F38B534E466`) | primary/subkey valid from `T0`; second UID self-assertion becomes active at `TSIGN` |
+| `lifecycle-revoked-primary-subkey` | cert-only primary + signing subkey; primary revoked at `TREV` | `0B74A29F0F462574FA3E99A321AAEB6748300DFF` (subkey `14DF3365FAE61BFEC9C9C585CDAF288CE2D0D1D6`) | primary and subkey revoked from `TREV` (cascade) |
+| `lifecycle-double-revoked-key` | primary carries two verified revocations at `TREV` and `TREV2` | `233C1BE7BA910703A01D7E541501C01DAAAFFE37` | revoked from `TREV`; earliest revocation timestamp is `TREV` |
 
 Fixed times: `T0=1735689600` (2025-01-01 00:00:00 UTC), signatures made at
 `TSIGN=1735693200` (`T0 + 1h`), revocations made at `TREV=1735696800`
-(`T0 + 2h`), key expiry `T0 + 1d` = `1735776000`, signature expiry
-`TSIGN + 1d` = `1735779600`. Each `*.bin` is a
+(`T0 + 2h`) and `TREV2=1735700400` (`TREV + 1h`), key expiry `T0 + 1d` =
+`1735776000`, signature expiry `TSIGN + 1d` = `1735779600`. Each `*.bin` is a
 binary signed message over `lifecycle payload <prefix>\n`; each `*.sig` is the
 matching detached signature over the same text. Secret keys are unprotected.
+The three 1.3.0 hardening fixtures (`lifecycle-multi-uid`,
+`lifecycle-revoked-primary-subkey` and `lifecycle-double-revoked-key`) are
+public-only blocks without `.sec.gpg` or `.sig` files; `lifecycle-multi-uid`
+has a secondary UID `Lifecycle Future UID <future@example.org>`, and the other
+two record the labelled revocation reasons shown above.
 
 Regeneration script (produces a work directory; copy the `.bin`, `.sig`,
 `.pub.gpg` and `.sec.gpg` files into `tests/keys/`):
@@ -542,6 +551,28 @@ gpg --batch --yes --pinentry-mode loopback --passphrase '' --faked-system-time "
     --quick-revoke-uid "$fpr_u" 'Lifecycle Secondary UID <revuid2@example.org>'
 gpg --export "$fpr_u" > "$WORK/lifecycle-revoked-uid.pub.gpg"
 gpg --batch --pinentry-mode loopback --passphrase '' --export-secret-keys "$fpr_u" > "$WORK/lifecycle-revoked-uid.sec.gpg"
+
+# Multi-UID key: cert-only primary and signing subkey created at T0, then a
+# second UID self-certification made at TSIGN (future relative to T0).
+gpg --batch --pinentry-mode loopback --passphrase '' --faked-system-time "${T0}!" \
+    --quick-gen-key 'Lifecycle Multi UID <multi@example.org>' ed25519 cert never
+fpr_mu=$(fpr_of multi@example.org)
+gpg --batch --pinentry-mode loopback --passphrase '' --faked-system-time "${T0}!" \
+    --quick-add-key "$fpr_mu" ed25519 sign never
+gpg --batch --pinentry-mode loopback --passphrase '' --faked-system-time "${TSIGN}!" \
+    --quick-add-uid "$fpr_mu" 'Lifecycle Future UID <future@example.org>'
+gpg --export "$fpr_mu" > "$WORK/lifecycle-multi-uid.pub.gpg"
+
+# Cert-only primary with a signing subkey, with the primary revoked at TREV.
+gpg --batch --pinentry-mode loopback --passphrase '' --faked-system-time "${T0}!" \
+    --quick-gen-key 'Lifecycle Revoked Primary Subkey <revps@example.org>' ed25519 cert never
+fpr_rps=$(fpr_of revps@example.org)
+gpg --batch --pinentry-mode loopback --passphrase '' --faked-system-time "${T0}!" \
+    --quick-add-key "$fpr_rps" ed25519 sign never
+printf 'revkey\ny\n0\nprimary rotated\n\ny\nsave\n' | gpg --batch --yes \
+    --pinentry-mode loopback --passphrase '' --faked-system-time "${TREV}!" \
+    --command-fd 0 --edit-key "$fpr_rps" > "$WORK/revps.log" 2>&1
+gpg --export "$fpr_rps" > "$WORK/lifecycle-revoked-primary-subkey.pub.gpg"
 ```
 
 The designated-revoker fixture is generated with a separate revoker key and a
@@ -568,6 +599,50 @@ gpg --batch --yes --pinentry-mode loopback --passphrase '' --faked-system-time "
     --digest-algo SHA256 --local-user "$tgt!" \
     --output "$WORK/lifecycle-designated-revoker.bin" --sign "$WORK/lifecycle-designated-revoker.txt"
 ```
+
+The double-revoked fixture is produced by revoking two copies of the same T0
+key at `TREV` (`first`) and `TREV2` (`second`) and splicing the second
+revocation signature packet into the first export (GnuPG exports only the
+latest revocation from a single keyring):
+
+```bash
+set -euo pipefail
+export GNUPGHOME=$(mktemp -d)
+chmod 700 "$GNUPGHOME"
+trap 'gpgconf --homedir "$GNUPGHOME" --kill gpg-agent >/dev/null 2>&1 || true; rm -rf "$GNUPGHOME"' EXIT
+
+T0=1735689600
+TREV=$((T0 + 7200))
+TREV2=$((T0 + 10800))
+WORK=/tmp/lifecycle-fixtures
+rm -rf "$WORK" && mkdir -p "$WORK"
+
+fpr_of() { gpg --batch --with-colons --list-keys "$1" | awk -F: '/^fpr:/{print $10; exit}'; }
+gpg --batch --pinentry-mode loopback --passphrase '' --faked-system-time "${T0}!" \
+    --quick-gen-key 'Lifecycle Double Revoked <dblrev@example.org>' ed25519 sign,cert never
+fpr_dr=$(fpr_of dblrev@example.org)
+gpgconf --homedir "$GNUPGHOME" --kill gpg-agent >/dev/null 2>&1 || true
+cp -a "$GNUPGHOME" "$WORK/gnupg-double-orig"
+
+printf 'revkey\ny\n0\nfirst\n\ny\nsave\n' | gpg --batch --yes \
+    --pinentry-mode loopback --passphrase '' --faked-system-time "${TREV}!" \
+    --command-fd 0 --edit-key "$fpr_dr" > "$WORK/drev1.log" 2>&1
+gpg --export "$fpr_dr" > "$WORK/double-revoked-first.pub.gpg"
+
+gpgconf --homedir "$GNUPGHOME" --kill gpg-agent >/dev/null 2>&1 || true
+rm -rf "$GNUPGHOME"
+cp -a "$WORK/gnupg-double-orig" "$GNUPGHOME"
+printf 'revkey\ny\n0\nsecond\n\ny\nsave\n' | gpg --batch --yes \
+    --pinentry-mode loopback --passphrase '' --faked-system-time "${TREV2}!" \
+    --command-fd 0 --edit-key "$fpr_dr" > "$WORK/drev2.log" 2>&1
+gpg --export "$fpr_dr" > "$WORK/double-revoked-second.pub.gpg"
+```
+
+The exported blocks each have packet tags `[6, 2, 13, 2]` (primary,
+revocation, UID, UID self-certification). Combine them with the packet splitter
+below: keep the primary and first revocation from the first export, insert the
+second export's revocation packet, then append the remaining packets from the
+first export. The result has tags `[6, 2, 2, 13, 2]`.
 
 The revoked-UID `-only` and `-old` variants are derived by splicing packets
 from `lifecycle-revoked-uid.pub.gpg` (they are not separate GnuPG exports):
@@ -622,5 +697,15 @@ packets = split_packets((keys / "lifecycle-revoked-uid.pub.gpg").read_bytes())
 )
 (keys / "lifecycle-revoked-uid-old.pub.gpg").write_bytes(
     b"".join(packets[i][1] for i in (0, 3, 5))
+)
+
+first = split_packets(Path("/tmp/lifecycle-fixtures/double-revoked-first.pub.gpg").read_bytes())
+second = split_packets(Path("/tmp/lifecycle-fixtures/double-revoked-second.pub.gpg").read_bytes())
+assert [tag for tag, _ in first] == [6, 2, 13, 2]
+assert [tag for tag, _ in second] == [6, 2, 13, 2]
+(keys / "lifecycle-double-revoked-key.pub.gpg").write_bytes(
+    b"".join(first[i][1] for i in (0, 1))
+    + second[1][1]
+    + b"".join(first[i][1] for i in (2, 3))
 )
 ```

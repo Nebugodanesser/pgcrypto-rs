@@ -704,8 +704,12 @@ post-quantum algorithms and PostgreSQL 20 remain out of scope for 1.x.
       without `fuzzing`, `cargo test --lib` (248 passed), the stable fuzz
       compile check, additive-seed preservation, and 5-second local smoke runs
       of all seven nightly targets with no crash artifacts.
-- [ ] Trigger and observe the manual GitHub fuzz workflow to confirm corpus
-      restore/save on the Actions cache and clean runs of the new targets.
+- [x] Trigger and observe manual GitHub fuzz workflow runs
+      `50638405907` (`seconds=30`) and `50639351591` (`seconds=5`): all seven
+      targets passed with no crash artifacts; the first run saved all seven
+      per-target `fuzz-corpus-*` caches, and the second restored every cache
+      (`Cache restored from key: fuzz-corpus-<target>-50638405907-1`) before
+      seeding and saved the newly evolved corpora.
 
 ## Cross-version verification
 

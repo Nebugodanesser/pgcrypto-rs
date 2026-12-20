@@ -2,10 +2,10 @@
 
 Target: drop-in `pgcrypto` replacement, MIT, pure Rust where possible, pgrx 0.20.1,
 PostgreSQL 15–19, install/upgrade scripts `1.3`, `1.4`, `2.0`, `2.1`.
-Released `1.0.1` uses SQL version `2.0`; the `main` development branch defaults
-to `2.1` and `2.0` stays frozen and contrib-compatible. Next release `1.1.0`
-adds the extension-only signing API in `2.1` (see "Signing and verification —
-1.1.0" below).
+Released `1.1.0` uses SQL version `2.1` and adds the extension-only OpenPGP
+signing API; `2.0` stays frozen and contrib-compatible (37 functions).
+Previous releases (`1.0.0`, `1.0.1`) use SQL version `2.0`; see "Signing and
+verification — 1.1.0" below.
 
 ## Resume after a reboot / power loss (updated 2026-12-16)
 
@@ -340,7 +340,7 @@ implementations coexist on one server and one PG version:
       verified the workflow-created release: ten packages plus `SHA256SUMS`,
       all checksums match and the deb/rpm metadata reports `1.0.1`
 
-## Signing and verification — 1.1.0 / SQL 2.1 (in progress)
+## Signing and verification — 1.1.0 / SQL 2.1 (complete)
 
 Design doc: `docs/signing.md`. New API is extension-only and not compatible
 with contrib; SQL `2.0` stays frozen. Target: release `1.1.0`, extension SQL
@@ -456,15 +456,18 @@ Legend as above: `[x]` done, `[~]` in progress, `[ ]` pending, `[!]` blocked.
       verification policy, nonce generation, constant-time checks (plus
       zeroization limits, ignored upstream advisories and fuzzing coverage)
 
-### Stage 6 — documentation and 1.1.0 release
+### Stage 6 — documentation and 1.1.0 release (complete)
 
 - [x] README section for signing/verification (2.1, extension-only)
 - [x] CHANGELOG `[1.1.0]` with explicit SQL version `2.1`
 - [x] `docs/signing.md` synced with final behaviour
 - [x] release workflow smoke tests fresh `CREATE EXTENSION` -> 2.1 and
       `2.0 -> 2.1` upgrade; packages include 2.1 scripts
-- [ ] Bump Cargo to `1.1.0`, wait for green CI, tag `v1.1.0`, verify ten
-      packages + `SHA256SUMS`
+- [x] Bump Cargo to `1.1.0`, wait for green CI, tag `v1.1.0`, verify ten
+      packages + `SHA256SUMS` (CI green on `0f49d10`; release workflow run
+      `50605790047` succeeded; all ten packages report version `1.1.0` and
+      include `pgcrypto--2.1.sql` + `pgcrypto--2.0--2.1.sql`; all checksums
+      match)
 
 ## Cross-version verification
 

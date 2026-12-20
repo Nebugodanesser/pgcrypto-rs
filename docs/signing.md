@@ -399,8 +399,7 @@ remain ours, consistent with the existing PGP implementation.
    GnuPG `--textmode` are verified with standard CRLF canonicalisation.
    **(complete)**
 6. Test corpus, fuzzing, zeroize, `cargo-deny`, docs and the 1.1.0 release.
-   **(in progress: hardening, security docs and dependency checks done; release
-   packaging remains)**
+   **(complete: released as v1.1.0 on 2026-12-20)**
 
 Each slice updates this document if it changes a decision, and updates the
 checklist in `TODO.md`.

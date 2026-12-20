@@ -1,5 +1,42 @@
 # Changelog
 
+## [1.1.1] - 2026-12-20
+
+Security fix for the extension-only SQL 2.1 signing API. The project/package
+version is `1.1.1`; the extension SQL version stays **2.1** with the same 53
+functions and attributes. SQL `2.0` remains frozen at the 37-function contrib
+1.4 catalogue.
+
+### Security
+
+- Cryptographically validate OpenPGP key blocks before key selection or
+  signature verification: primary self-signatures, user-ID/user-attribute
+  certifications, subkey binding signatures and signing-subkey back-signatures
+  are now verified. Unsigned components, invalid self-issued signatures,
+  invalid subkey bindings and signing-capable subkey bindings without a valid
+  embedded back-signature make the key block fail with `Corrupt key packet`
+  (SQLSTATE `39000`).
+- Derive signing capability (`key_flags().sign()`) only from verified
+  self-signatures. Third-party certifications are ignored and can no longer
+  grant signing flags to a key.
+- This fixes a key-substitution vulnerability where a forged key block could
+  combine a victim primary key and user ID with an attacker-controlled signing
+  subkey (or a forged issuer claim) and still verify attacker-signed data.
+  GnuPG already rejected such blocks; the extension now does too.
+- Secret key blocks are validated the same way from their public key material
+  before signing.
+
+### Tests and documentation
+
+- Added unit and `pg_test` regressions for rogue/forged subkeys, forged issuer
+  claims, unsigned subkeys, unsigned user IDs, tampered user-ID
+  self-signatures, signing-subkey bindings missing the back-signature, and
+  third-party certifications carrying signing flags.
+- Added derived regression fixtures under `tests/keys/` with regeneration
+  instructions, and updated `docs/signing.md`, `SECURITY.md` and `README.md`.
+- Key expiration, revocation state and owner trust remain out of scope for
+  this release; callers must still enforce key lifecycle and trust policy.
+
 ## [1.1.0] - 2026-12-20
 
 OpenPGP signing and verification release. The project/package version is
@@ -195,5 +232,6 @@ package version / project release is `1.0.0`.
 - No OpenSSL means no FIPS mode; `fips_mode()` always returns `false`.
 - PostgreSQL 20 support waits for pgrx to support that major version.
 
+[1.1.1]: https://github.com/Nebugodanesser/pgcrypto-rs/releases/tag/v1.1.1
 [1.1.0]: https://github.com/Nebugodanesser/pgcrypto-rs/releases/tag/v1.1.0
 [1.0.0]: https://github.com/Nebugodanesser/pgcrypto-rs/releases/tag/v1.0.0

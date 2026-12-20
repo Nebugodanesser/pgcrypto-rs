@@ -1,8 +1,9 @@
 # OpenPGP signing and verification (SQL version 2.1)
 
 This document defines the extension-only signing API introduced by SQL version
-**2.1** for release **1.1.0**. The contract below is fixed; implementation
-changes that affect it must update this file in the same change.
+**2.1** for release **1.1.0**. Release **1.1.1** adds cryptographic key-binding
+validation without changing the SQL contract. The contract below is fixed;
+implementation changes that affect it must update this file in the same change.
 
 ## Relationship to the official `pgcrypto` documentation
 
@@ -191,10 +192,10 @@ with SHA-1 is rejected as an unsupported digest (`22023`).
 ### Key selection
 
 - **Signing:** select the primary key when it is signing-capable, otherwise a
-  signing subkey. Signing capability comes from `key_flags().sign()` on direct
-  key signatures (`0x1F`) or user-certification signatures
-  (`0x10..=0x13`) for the primary key, and from the `SubkeyBinding` signature
-  (`0x18`) for subkeys. A key block with no signing-capable key, or a
+  signing subkey. Signing capability comes only from verified self-signatures:
+  `key_flags().sign()` on direct key signatures (`0x1F`) or user-certification
+  signatures (`0x10..=0x13`) for the primary key, and on the `SubkeyBinding`
+  signature (`0x18`) for subkeys. A key block with no signing-capable key, or a
   certify-only primary with more than one signing subkey, raises an error
   rather than guessing. The key must be a secret key block; a public key passed
   to `pgp_sign*` is rejected. Algorithm/curve support is checked before
@@ -214,8 +215,22 @@ with SHA-1 is rejected as an unsupported digest (`22023`).
 - Protected secret keys use the existing S2K unwrapping (modes 0/1/3, checksum
   and SHA-1 hide types) and the supplied password. A missing password, wrong
   password, unsupported cipher and corrupt key packet produce distinct errors.
-- Key expiration, revocation and owner-trust packets are **not** evaluated by
-  data-signature verification; they are out of scope for this SQL API.
+- **Key-binding validation:** before key selection or signature verification,
+  the supplied key block is validated cryptographically. Every primary key
+  needs a verified positive self-signature (a direct-key signature or a
+  positive user-ID/user-attribute certification); every user ID and user
+  attribute needs a verified positive certification; every subkey needs a
+  verified binding signature; and a signing-capable subkey binding needs a
+  verified embedded back-signature from the subkey. Unsigned components,
+  invalid self-issued signatures (including tampered bytes), forged bindings
+  and missing signing-subkey back-signatures make the whole block fail with
+  `Corrupt key packet`. Third-party signatures are ignored and can never grant
+  key flags. Secret key blocks are validated the same way from their public
+  key material before any signing operation.
+- Key expiration, revocation state and owner-trust policy are **not**
+  evaluated by this SQL API; key-binding validation only proves that the
+  supplied key block itself is internally signed. Callers must enforce key
+  lifecycle and trust policy (planned for a later release).
 
 ### Errors
 
@@ -238,7 +253,7 @@ use SQLSTATE `22023`; key, password, parsing and verification failures use
 | `39000` | `Need password for secret key` | protected key with missing or empty password |
 | `39000` | `Wrong password for secret key` | protected key with an incorrect password |
 | `39000` | `Unsupported cipher algorithm` | protected key using an unsupported S2K cipher |
-| `39000` | `Corrupt key packet` | malformed or truncated key block |
+| `39000` | `Corrupt key packet` | malformed/truncated key block or failed key-binding validation (unsigned component, invalid self-signature, invalid subkey binding or missing back-signature) |
 | `39000` | `Malformed signed message` | truncated/corrupt OpenPGP signed message (`pgp_verify*`) or malformed detached signature packet/non-signature packet (`pgp_verify_detached*`) |
 | `39000` | `Message is not signed` | valid literal message without a data signature (`pgp_verify*`) |
 | `39000` | `Unsupported signature` | unsupported signature version, type or hash, or encrypted signed message |
@@ -263,6 +278,13 @@ use SQLSTATE `22023`; key, password, parsing and verification failures use
   owns SQL argument buffers and returned payloads, compiler/allocator copies
   may remain, and block-cipher key schedules/hash states do not expose a
   zeroize hook through `Box<dyn BlockCipher>`. See `SECURITY.md`.
+- Key blocks are cryptographically validated before use: primary
+  self-signatures, user-ID/user-attribute certifications, subkey bindings and
+  signing-subkey back-signatures are verified, and key flags come only from
+  those verified self-signatures. This prevents forged or unsigned subkeys /
+  identities from being attached to another key. It does not establish key
+  expiry, revocation status or owner trust; callers remain responsible for
+  key lifecycle and trust policy.
 - Signature verification does not release payload bytes until verification
   succeeds. Verification is delegated to rPGP/RustCrypto primitives; local
   packet parsing, key selection, checksum/MDC comparisons and legacy bigint
@@ -400,6 +422,9 @@ remain ours, consistent with the existing PGP implementation.
    **(complete)**
 6. Test corpus, fuzzing, zeroize, `cargo-deny`, docs and the 1.1.0 release.
    **(complete: released as v1.1.0 on 2026-12-20)**
+7. Cryptographic key-binding validation and negative regression fixtures
+   (primary self-signature, user certifications, subkey bindings,
+   back-signatures). **(released as v1.1.1 on 2026-12-20)**
 
 Each slice updates this document if it changes a decision, and updates the
 checklist in `TODO.md`.

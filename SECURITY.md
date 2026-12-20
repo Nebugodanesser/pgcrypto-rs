@@ -59,8 +59,16 @@ a superuser, read the server memory or the WAL can read keys and plaintext.
   appear in query history and error reports.
 - **Signing expands the trusted code and key-handling surface.** The extension
   SQL 2.1 API signs and verifies OpenPGP messages and detached signatures with
-  the supplied V4 keys. It does not evaluate key expiration, revocation or
-  owner trust, so callers must enforce key lifecycle policy. Verification
+  the supplied V4 keys. Before key selection or verification it validates the
+  supplied key block cryptographically: primary self-signatures, user-ID and
+  user-attribute certifications, subkey binding signatures and signing-subkey
+  back-signatures must verify, unsigned or invalid components are rejected as
+  `Corrupt key packet`, and key flags are taken only from verified
+  self-signatures (third-party certifications are ignored). This binding check
+  does not evaluate key expiration, revocation state or owner trust, so
+  callers must still enforce key lifecycle and trust policy; owner trust is
+  not derivable from a portable OpenPGP key block and must be supplied as
+  caller policy. Verification
   accepts public or secret key blocks, does not need a password and never
   returns unverified payload bytes. Signing requires an unlocked secret key;
   missing, wrong and unsupported-cipher passwords/keys fail with distinct

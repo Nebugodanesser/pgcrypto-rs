@@ -11,10 +11,11 @@ contrib module uses. The long-term goal is a superset of the contrib API,
 including modern hash names and elliptic curves.
 
 > **Extension-only SQL 2.1 API — not compatible with contrib.**
-> Release 1.1.0 adds OpenPGP signing and verification (`pgp_sign*` /
+> Release 1.1.0 added OpenPGP signing and verification (`pgp_sign*` /
 > `pgp_verify*`) as extension SQL version **2.1**: Ed25519, RSA
 > (2048/3072/4096) and ECDSA (NIST P-256/P-384/P-521) signed messages and
-> detached signatures. These functions do not exist in contrib `pgcrypto`.
+> detached signatures. Release **1.1.1** is a security fix that validates key
+> bindings before using any key. These functions do not exist in contrib `pgcrypto`.
 > A database that uses them cannot be downgraded or restored against contrib.
 > The existing `2.0` surface stays frozen and contrib-compatible (37
 > functions); see [docs/signing.md](docs/signing.md) for the API contract and
@@ -22,7 +23,7 @@ including modern hash names and elliptic curves.
 
 ## Status
 
-Current release: **1.1.0**, extension SQL version **2.1** (the contrib-compatible
+Current release: **1.1.1**, extension SQL version **2.1** (the contrib-compatible
 `2.0` surface plus the extension-only OpenPGP signing and verification API).
 Database `2.0` remains frozen at the 37-function contrib 1.4 catalogue and is
 still installable with `CREATE EXTENSION pgcrypto VERSION '2.0'`; databases
@@ -178,7 +179,12 @@ Signing key selection prefers a signing-capable primary key and otherwise uses
 the single signing subkey; public-only keys, keys with no signing capability,
 ambiguous multiple signing subkeys, multiple key blocks and unsupported
 key algorithms/curves are rejected (algorithm support is checked before the
-password). Verification accepts public or secret key blocks and needs no
+password). Key blocks are cryptographically validated before use in release
+1.1.1: primary self-signatures, user-ID/user-attribute certifications, subkey
+bindings and signing-subkey back-signatures must verify, unsigned or forged
+components are rejected as `Corrupt key packet`, and key flags come only from
+verified self-signatures (third-party certifications are ignored).
+Verification accepts public or secret key blocks and needs no
 password; a signed message returns its verified payload or raises an error and
 never returns unverified data, while detached verification returns `false` for
 a validly parsed supported signature over different data or with a different
@@ -328,7 +334,7 @@ differential script.
 ## Compatibility
 
 - PostgreSQL 15, 16, 17, 18 and 19.
-- Extension version `2.1` by default in release 1.1.0, with the frozen `2.0`
+- Extension version `2.1` by default in release 1.1.1, with the frozen `2.0`
   script still installable and upgrade paths from the contrib versions `1.3`
   and `1.4` as well as from `2.0`.
 - Function catalog attributes (volatility, strictness, parallel safety) follow
@@ -442,17 +448,17 @@ and a release build with fat LTO:
 
 ```sh
 scripts/package.sh --pg-config /usr/lib/postgresql/19/bin/pg_config
-# dist/postgresql-19-pgcrypto_1.1.0_amd64.deb
-# dist/pgcrypto_19-1.1.0-1.x86_64.rpm
+# dist/postgresql-19-pgcrypto_1.1.1_amd64.deb
+# dist/pgcrypto_19-1.1.1-1.x86_64.rpm
 ```
 
-The `v1.1.0` GitHub release ships a `.deb` and an `.rpm` for **every**
+The `v1.1.1` GitHub release ships a `.deb` and an `.rpm` for **every**
 supported major version (PostgreSQL 15, 16, 17, 18 and 19), built on
 Ubuntu 22.04 x86_64 against the PGDG server headers, plus `SHA256SUMS`. The
-source package is `1.1.0` and the packages contain the PostgreSQL extension
+source package is `1.1.1` and the packages contain the PostgreSQL extension
 SQL version `2.1` together with the frozen `2.0`, `1.4` and `1.3` scripts and
-the `2.0 -> 2.1` upgrade script. The previous `v1.0.1` release contains SQL
-version `2.0`. For another architecture or distribution, rebuild with
+the `2.0 -> 2.1` upgrade script. The previous `v1.1.0` release introduced the
+SQL `2.1` signing API; `v1.0.1` contains SQL version `2.0`. For another architecture or distribution, rebuild with
 `scripts/package.sh` on the target (or in a matching container), because the
 binaries are not portable across older glibc versions.
 
@@ -479,16 +485,16 @@ in `Cargo.toml`:
   `Replaces: postgresql-<major>` lets the package take over the contrib
   `pgcrypto` files from the server package; other contrib extensions are not
   touched.
-- RPM/PGDG layout: `pgcrypto_<major>-1.1.0-1`, depending on
+- RPM/PGDG layout: `pgcrypto_<major>-1.1.1-1`, depending on
   `postgresql<major>-server`, installing under `/usr/pgsql-<major>/lib` and
   `/usr/pgsql-<major>/share/extension`. If `postgresql<major>-contrib` is
   installed it owns the same `pgcrypto` files; remove it or install with
   `rpm --replacefiles` when switching that one extension.
 
-Release `1.1.0` is the project / package version; the extension SQL version in
+Release `1.1.1` is the project / package version; the extension SQL version in
 its packages is `2.1`, which adds the extension-only OpenPGP signing and
 verification API. The frozen 2.0 API remains available both in the 1.0.1
-packages and in 1.1 installations via `VERSION '2.0'`. Packages are unsigned
+packages and in 1.1.x installations via `VERSION '2.0'`. Packages are unsigned
 and are built for the host's architecture and libc, so for a distribution
 release run `scripts/package.sh` on the target distribution (or a matching
 container). The RPM layout follows the PGDG `/usr/pgsql-<major>` convention.

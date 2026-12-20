@@ -3215,6 +3215,9 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
     const ECDSA_P521_PUB: &[u8] = include_bytes!("../tests/keys/ecdsa-p521.sec.pub.gpg");
     const DSA_VERIFY_SEC: &[u8] = include_bytes!("../tests/keys/dsa2048-verify.sec.gpg");
     const ENCRYPT_ONLY_SEC: &[u8] = include_bytes!("../tests/keys/encrypt-only.sec.gpg");
+    const ROGUE_SUBKEY_PUB: &[u8] = include_bytes!("../tests/keys/rogue-subkey.pub.gpg");
+    const ROGUE_SUBKEY_SEC: &[u8] = include_bytes!("../tests/keys/rogue-subkey.sec.gpg");
+    const UNSIGNED_SUBKEY_PUB: &[u8] = include_bytes!("../tests/keys/unsigned-subkey.pub.gpg");
     const ED25519_MULTISUB_SEC: &[u8] = include_bytes!("../tests/keys/ed25519-multisub.sec.gpg");
     const ED25519_PRIMARY_SUB_SEC: &[u8] =
         include_bytes!("../tests/keys/ed25519-primary-sub.sec.gpg");
@@ -3478,6 +3481,39 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
                 "GnuPG fixture did not verify: {label}"
             );
         }
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Corrupt key packet")]
+    fn pgp_verify_rejects_forged_subkey_block() {
+        let _ = query_text(&format!(
+            "SELECT pgp_verify_bytea( \
+               pgp_sign_bytea(decode('78', 'hex'), decode('{}', 'hex')), \
+               decode('{}', 'hex'))",
+            hex(ED25519_SUB_SEC),
+            hex(ROGUE_SUBKEY_PUB),
+        ));
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Corrupt key packet")]
+    fn pgp_verify_rejects_unsigned_subkey_block() {
+        let _ = query_text(&format!(
+            "SELECT pgp_verify_bytea( \
+               pgp_sign_bytea(decode('78', 'hex'), decode('{}', 'hex')), \
+               decode('{}', 'hex'))",
+            hex(ED25519_SUB_SEC),
+            hex(UNSIGNED_SUBKEY_PUB),
+        ));
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Corrupt key packet")]
+    fn pgp_sign_rejects_forged_subkey_secret_block() {
+        let _ = query_text(&format!(
+            "SELECT pgp_sign('x'::text, decode('{}', 'hex'))",
+            hex(ROGUE_SUBKEY_SEC),
+        ));
     }
 
     #[pg_test]
@@ -4159,6 +4195,10 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
             format!(
                 "PERFORM pgp_verify_bytea(decode('00', 'hex'), decode('{}', 'hex'));",
                 hex(ED25519_SUB_PUB),
+            ),
+            format!(
+                "PERFORM pgp_sign('x'::text, decode('{}', 'hex'));",
+                hex(ROGUE_SUBKEY_SEC),
             ),
             format!(
                 "PERFORM pgp_sign_detached('x'::text, decode('{}', 'hex'));",

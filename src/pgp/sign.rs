@@ -185,6 +185,30 @@ struct RawKeyBlock {
     subkeys: Vec<RawKeyPacket>,
 }
 
+struct ParsedUser {
+    tag: u8,
+    body: Zeroizing<Vec<u8>>,
+    signatures: Vec<Signature>,
+}
+
+struct ParsedSubkey {
+    packet: RawKeyPacket,
+    signatures: Vec<Signature>,
+}
+
+struct ParsedKeyBlock {
+    primary: RawKeyPacket,
+    primary_signatures: Vec<Signature>,
+    users: Vec<ParsedUser>,
+    subkeys: Vec<ParsedSubkey>,
+}
+
+enum SignatureTarget {
+    Primary,
+    User(usize),
+    Subkey(usize),
+}
+
 fn map_key_parse_error(error: Error) -> SignError {
     match error {
         Error::UnknownPubAlgo => SignError::UnsupportedSigningAlgorithm,
@@ -211,17 +235,230 @@ fn parse_signature(body: &[u8]) -> Result<Signature, SignError> {
     Signature::try_from_reader(header, body).map_err(|_| SignError::CorruptKey)
 }
 
-/// Parse key blocks from raw packets.
+fn parse_rpgp_primary(packet: &RawKeyPacket) -> Result<RpgpPublicKey, SignError> {
+    let len = u32::try_from(packet.public.public_len).map_err(|_| SignError::CorruptKey)?;
+    let public_body = packet
+        .body
+        .get(..packet.public.public_len)
+        .ok_or(SignError::CorruptKey)?;
+    let header = PacketHeader::new_fixed(Tag::PublicKey, len);
+    RpgpPublicKey::try_from_reader(header, public_body).map_err(|_| SignError::CorruptKey)
+}
+
+fn parse_rpgp_subkey(packet: &RawKeyPacket) -> Result<RpgpPublicSubkey, SignError> {
+    let len = u32::try_from(packet.public.public_len).map_err(|_| SignError::CorruptKey)?;
+    let public_body = packet
+        .body
+        .get(..packet.public.public_len)
+        .ok_or(SignError::CorruptKey)?;
+    let header = PacketHeader::new_fixed(Tag::PublicSubkey, len);
+    RpgpPublicSubkey::try_from_reader(header, public_body).map_err(|_| SignError::CorruptKey)
+}
+
+fn signature_has_issuer(signature: &Signature) -> bool {
+    !signature.issuer_key_id().is_empty() || !signature.issuer_fingerprint().is_empty()
+}
+
+fn signature_issuer_is_primary(signature: &Signature, primary: &RpgpPublicKey) -> bool {
+    let key_id = primary.legacy_key_id();
+    let fingerprint = primary.fingerprint();
+    signature
+        .issuer_key_id()
+        .into_iter()
+        .any(|id| id == &key_id)
+        || signature
+            .issuer_fingerprint()
+            .into_iter()
+            .any(|fp| fp == &fingerprint)
+}
+
+fn signature_may_be_self(signature: &Signature, primary: &RpgpPublicKey) -> bool {
+    !signature_has_issuer(signature) || signature_issuer_is_primary(signature, primary)
+}
+
+fn check_self_signature(
+    signature: &Signature,
+    primary: &RpgpPublicKey,
+    result: ::pgp::errors::Result<()>,
+) -> Result<bool, SignError> {
+    match result {
+        Ok(()) => Ok(true),
+        // An explicitly self-issued signature that does not verify means the
+        // key block has been corrupted or forged. A signature with no issuer
+        // fields may be an old third-party certification; it is ignored when
+        // it does not verify and can never contribute key flags.
+        Err(_) if signature_issuer_is_primary(signature, primary) => Err(SignError::CorruptKey),
+        Err(_) => Ok(false),
+    }
+}
+
+fn is_positive_certification(typ: SignatureType) -> bool {
+    matches!(
+        typ,
+        SignatureType::CertGeneric
+            | SignatureType::CertPersona
+            | SignatureType::CertCasual
+            | SignatureType::CertPositive
+    )
+}
+
+fn validate_key_block(block: ParsedKeyBlock) -> Result<RawKeyBlock, SignError> {
+    let ParsedKeyBlock {
+        mut primary,
+        primary_signatures,
+        users,
+        subkeys,
+    } = block;
+    let primary_key = parse_rpgp_primary(&primary)?;
+    let mut primary_has_positive_self_signature = false;
+    let mut primary_can_sign = false;
+
+    for signature in &primary_signatures {
+        let Some(typ) = signature.typ() else {
+            continue;
+        };
+        if !matches!(typ, SignatureType::Key | SignatureType::KeyRevocation) {
+            continue;
+        }
+        if !signature_may_be_self(signature, &primary_key) {
+            continue;
+        }
+        let valid =
+            check_self_signature(signature, &primary_key, signature.verify_key(&primary_key))?;
+        if valid && typ == SignatureType::Key {
+            primary_has_positive_self_signature = true;
+            if signature.key_flags().sign() {
+                primary_can_sign = true;
+            }
+        }
+    }
+
+    for user in users {
+        let tag = match user.tag {
+            TAG_USER_ID => Tag::UserId,
+            TAG_USER_ATTR => Tag::UserAttribute,
+            _ => return Err(SignError::CorruptKey),
+        };
+        let len = u32::try_from(user.body.len()).map_err(|_| SignError::CorruptKey)?;
+        let header = PacketHeader::new_fixed(tag, len);
+        enum Identity {
+            UserId(::pgp::packet::UserId),
+            UserAttribute(::pgp::packet::UserAttribute),
+        }
+        let identity = match tag {
+            Tag::UserId => Identity::UserId(
+                ::pgp::packet::UserId::try_from_reader(header, user.body.as_slice())
+                    .map_err(|_| SignError::CorruptKey)?,
+            ),
+            Tag::UserAttribute => Identity::UserAttribute(
+                ::pgp::packet::UserAttribute::try_from_reader(header, user.body.as_slice())
+                    .map_err(|_| SignError::CorruptKey)?,
+            ),
+            _ => return Err(SignError::CorruptKey),
+        };
+        let mut has_positive_certification = false;
+        for signature in &user.signatures {
+            let Some(typ) = signature.typ() else {
+                continue;
+            };
+            if !is_positive_certification(typ) && typ != SignatureType::CertRevocation {
+                continue;
+            }
+            if !signature_may_be_self(signature, &primary_key) {
+                continue;
+            }
+            let result = match &identity {
+                Identity::UserId(id) => {
+                    signature.verify_certification(&primary_key, Tag::UserId, id)
+                }
+                Identity::UserAttribute(attr) => {
+                    signature.verify_certification(&primary_key, Tag::UserAttribute, attr)
+                }
+            };
+            let valid = check_self_signature(signature, &primary_key, result)?;
+            if valid && is_positive_certification(typ) {
+                has_positive_certification = true;
+                if signature.key_flags().sign() {
+                    primary_can_sign = true;
+                }
+            }
+        }
+        if !has_positive_certification {
+            return Err(SignError::CorruptKey);
+        }
+        primary_has_positive_self_signature = true;
+    }
+
+    if !primary_has_positive_self_signature {
+        return Err(SignError::CorruptKey);
+    }
+    primary.can_sign = primary_can_sign;
+
+    let mut validated_subkeys = Vec::with_capacity(subkeys.len());
+    for subkey in subkeys {
+        let ParsedSubkey {
+            mut packet,
+            signatures,
+        } = subkey;
+        let subkey_key = parse_rpgp_subkey(&packet)?;
+        let mut has_binding = false;
+        let mut can_sign = false;
+        for signature in &signatures {
+            let Some(typ) = signature.typ() else {
+                continue;
+            };
+            if !matches!(
+                typ,
+                SignatureType::SubkeyBinding | SignatureType::SubkeyRevocation
+            ) {
+                continue;
+            }
+            if !signature_may_be_self(signature, &primary_key) {
+                continue;
+            }
+            let result = signature.verify_subkey_binding(&primary_key, &subkey_key);
+            let valid = check_self_signature(signature, &primary_key, result)?;
+            if !valid {
+                continue;
+            }
+            if typ == SignatureType::SubkeyBinding {
+                has_binding = true;
+                if signature.key_flags().sign() {
+                    let backsig = signature
+                        .embedded_signature()
+                        .ok_or(SignError::CorruptKey)?;
+                    backsig
+                        .verify_primary_key_binding(&subkey_key, &primary_key)
+                        .map_err(|_| SignError::CorruptKey)?;
+                    can_sign = true;
+                }
+            }
+        }
+        if !has_binding {
+            return Err(SignError::CorruptKey);
+        }
+        packet.can_sign = can_sign;
+        validated_subkeys.push(packet);
+    }
+
+    Ok(RawKeyBlock {
+        primary,
+        subkeys: validated_subkeys,
+    })
+}
+
+/// Parse and cryptographically validate key blocks from raw packets.
 ///
 /// The packet framing and key IDs come from our own parser, so malformed key
-/// blocks are rejected instead of being silently repaired by rPGP. Key flags
-/// are read from direct key signatures and user certifications for the primary
-/// key, and from subkey binding signatures for subkeys.
+/// blocks are rejected instead of being silently repaired by rPGP. The
+/// self-signatures, user certifications, subkey bindings and signing-subkey
+/// back-signatures are verified here; key flags are taken only from verified
+/// signatures. Unsigned or invalid components make the block corrupt.
 fn parse_key_blocks(data: &[u8]) -> Result<Vec<RawKeyBlock>, SignError> {
     let packets = parse_packets(data).map_err(|_| SignError::CorruptKey)?;
-    let mut blocks: Vec<RawKeyBlock> = Vec::new();
-    let mut current: Option<RawKeyBlock> = None;
-    let mut subkey_context: Option<usize> = None;
+    let mut blocks: Vec<ParsedKeyBlock> = Vec::new();
+    let mut current: Option<ParsedKeyBlock> = None;
+    let mut target = SignatureTarget::Primary;
 
     for packet in packets {
         match packet.tag {
@@ -230,52 +467,50 @@ fn parse_key_blocks(data: &[u8]) -> Result<Vec<RawKeyBlock>, SignError> {
                     blocks.push(block);
                 }
                 let primary = parse_key_packet(packet.tag, packet.body)?;
-                current = Some(RawKeyBlock {
+                current = Some(ParsedKeyBlock {
                     primary,
+                    primary_signatures: Vec::new(),
+                    users: Vec::new(),
                     subkeys: Vec::new(),
                 });
-                subkey_context = None;
+                target = SignatureTarget::Primary;
             }
             TAG_SECRET_SUBKEY | TAG_PUBLIC_SUBKEY => {
                 let block = current.as_mut().ok_or(SignError::CorruptKey)?;
                 let subkey = parse_key_packet(packet.tag, packet.body)?;
-                block.subkeys.push(subkey);
-                subkey_context = Some(block.subkeys.len() - 1);
+                block.subkeys.push(ParsedSubkey {
+                    packet: subkey,
+                    signatures: Vec::new(),
+                });
+                target = SignatureTarget::Subkey(block.subkeys.len() - 1);
             }
             TAG_SIGNATURE => {
                 let block = current.as_mut().ok_or(SignError::CorruptKey)?;
                 let signature = parse_signature(&packet.body)?;
-                let Some(typ) = signature.typ() else {
-                    // Unknown signature versions cannot carry usable key flags.
-                    continue;
-                };
-                let signs = signature.key_flags().sign();
-                if let Some(index) = subkey_context {
-                    if typ == SignatureType::SubkeyBinding
-                        && signs
-                        && let Some(subkey) = block.subkeys.get_mut(index)
-                    {
-                        subkey.can_sign = true;
-                    }
-                } else if signs {
-                    match typ {
-                        SignatureType::Key
-                        | SignatureType::CertGeneric
-                        | SignatureType::CertPersona
-                        | SignatureType::CertCasual
-                        | SignatureType::CertPositive => {
-                            block.primary.can_sign = true;
-                        }
-                        _ => {}
-                    }
+                match target {
+                    SignatureTarget::Primary => block.primary_signatures.push(signature),
+                    SignatureTarget::User(index) => block
+                        .users
+                        .get_mut(index)
+                        .ok_or(SignError::CorruptKey)?
+                        .signatures
+                        .push(signature),
+                    SignatureTarget::Subkey(index) => block
+                        .subkeys
+                        .get_mut(index)
+                        .ok_or(SignError::CorruptKey)?
+                        .signatures
+                        .push(signature),
                 }
             }
             TAG_USER_ID | TAG_USER_ATTR => {
-                if current.is_none() {
-                    return Err(SignError::CorruptKey);
-                }
-                // User certifications apply to the primary key.
-                subkey_context = None;
+                let block = current.as_mut().ok_or(SignError::CorruptKey)?;
+                block.users.push(ParsedUser {
+                    tag: packet.tag,
+                    body: packet.body,
+                    signatures: Vec::new(),
+                });
+                target = SignatureTarget::User(block.users.len() - 1);
             }
             TAG_TRUST | TAG_MARKER => {}
             _ => return Err(SignError::CorruptKey),
@@ -288,7 +523,7 @@ fn parse_key_blocks(data: &[u8]) -> Result<Vec<RawKeyBlock>, SignError> {
     if blocks.is_empty() {
         return Err(SignError::CorruptKey);
     }
-    Ok(blocks)
+    blocks.into_iter().map(validate_key_block).collect()
 }
 
 fn signing_algorithm(public: &PublicKey) -> Result<SigningAlgorithm, SignError> {
@@ -813,6 +1048,15 @@ mod tests {
     const ECDSA_P521_SEC: &[u8] = include_bytes!("../../tests/keys/ecdsa-p521.sec.gpg");
     const ECDSA_P521_PUB: &[u8] = include_bytes!("../../tests/keys/ecdsa-p521.sec.pub.gpg");
     const ENCRYPT_ONLY_SEC: &[u8] = include_bytes!("../../tests/keys/encrypt-only.sec.gpg");
+    const ROGUE_SUBKEY_PUB: &[u8] = include_bytes!("../../tests/keys/rogue-subkey.pub.gpg");
+    const ROGUE_SUBKEY_SEC: &[u8] = include_bytes!("../../tests/keys/rogue-subkey.sec.gpg");
+    const FORGED_BINDING_PUB: &[u8] = include_bytes!("../../tests/keys/forged-binding.pub.gpg");
+    const UNSIGNED_SUBKEY_PUB: &[u8] = include_bytes!("../../tests/keys/unsigned-subkey.pub.gpg");
+    const MISSING_BACKSIG_PUB: &[u8] = include_bytes!("../../tests/keys/missing-backsig.pub.gpg");
+    const UNSIGNED_USERID_PUB: &[u8] = include_bytes!("../../tests/keys/unsigned-userid.pub.gpg");
+    const INVALID_USERSIG_PUB: &[u8] = include_bytes!("../../tests/keys/invalid-usersig.pub.gpg");
+    const THIRDPARTY_CERT_PUB: &[u8] = include_bytes!("../../tests/keys/thirdparty-cert.pub.gpg");
+    const THIRDPARTY_CERT_SEC: &[u8] = include_bytes!("../../tests/keys/thirdparty-cert.sec.gpg");
     const ED25519_MULTISUB_SEC: &[u8] = include_bytes!("../../tests/keys/ed25519-multisub.sec.gpg");
     const ED25519_PRIMARY_SUB_SEC: &[u8] =
         include_bytes!("../../tests/keys/ed25519-primary-sub.sec.gpg");
@@ -1680,6 +1924,61 @@ mod tests {
                 ED25519_PRIMARY_PUB
             ),
             Ok(false)
+        );
+    }
+
+    #[test]
+    fn key_bindings_are_verified_and_flags_come_from_valid_signatures() {
+        let signed = sign_message(b"rogue payload", ED25519_SUB_SEC, None, None)
+            .expect("sign with attacker subkey");
+        let detached = sign_detached(b"rogue payload", ED25519_SUB_SEC, None, None)
+            .expect("detached sign with attacker subkey");
+
+        // A victim primary key with an attacker-controlled subkey and binding
+        // signature (or a forged issuer claim) must be rejected. Verification
+        // must not accept the attacker's subkey as belonging to the victim.
+        for corrupt in [ROGUE_SUBKEY_PUB, FORGED_BINDING_PUB] {
+            assert_eq!(verify_message(&signed, corrupt), Err(SignError::CorruptKey));
+            assert_eq!(
+                verify_detached(b"rogue payload", &detached, corrupt),
+                Err(SignError::CorruptKey)
+            );
+        }
+        assert_eq!(
+            sign_message(b"data", ROGUE_SUBKEY_SEC, None, None),
+            Err(SignError::CorruptKey)
+        );
+
+        // Unsigned subkeys, unsigned user IDs and tampered self-signatures are
+        // corrupt key blocks rather than valid keys with ignored components.
+        for corrupt in [
+            UNSIGNED_SUBKEY_PUB,
+            MISSING_BACKSIG_PUB,
+            UNSIGNED_USERID_PUB,
+            INVALID_USERSIG_PUB,
+        ] {
+            assert_eq!(verify_message(&signed, corrupt), Err(SignError::CorruptKey));
+            assert_eq!(
+                verify_detached(b"rogue payload", &detached, corrupt),
+                Err(SignError::CorruptKey)
+            );
+        }
+
+        // A third-party certification carrying a signing key flag must be
+        // ignored: it neither invalidates the block nor grants signing
+        // capability to the encryption-only primary key.
+        let valid = parse_key_blocks(THIRDPARTY_CERT_PUB).expect("valid block");
+        assert!(!valid[0].primary.can_sign);
+        assert!(!valid[0].subkeys[0].can_sign);
+        assert_eq!(
+            sign_message(b"data", THIRDPARTY_CERT_SEC, None, None),
+            Err(SignError::NoSigningKey)
+        );
+
+        // The legitimate signing-subkey block still validates and verifies.
+        assert_eq!(
+            verify_message(&signed, ED25519_SUB_PUB),
+            Ok(b"rogue payload".to_vec())
         );
     }
 

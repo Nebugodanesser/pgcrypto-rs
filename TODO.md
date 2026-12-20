@@ -649,9 +649,11 @@ post-quantum algorithms and PostgreSQL 20 remain out of scope for 1.x.
 - [x] Clean reinstall with `scripts/install.sh`, then `scripts/test-upgrade.sh`,
       SQL 2.3 smoke checks, `scripts/interop-pgp-sign.sh`, package contents and
       smoke checks where feasible
-- [ ] Commit, push, wait for green CI across PostgreSQL 15–19, tag `v1.3.0`,
+- [x] Commit, push, wait for green CI across PostgreSQL 15–19, tag `v1.3.0`,
       push the tag and verify the release workflow publishes ten packages plus
-      `SHA256SUMS`
+      `SHA256SUMS` (CI green on `af320e7`, run `50629427556`; release workflow
+      run `50630377812` succeeded; ten `.deb`/`.rpm` assets plus `SHA256SUMS`
+      published and checksums verified; expanded release notes published)
 
 ## Cross-version verification
 

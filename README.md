@@ -630,8 +630,8 @@ at `2.3` (including signing/verification, the lifecycle/trust API and
 `2.0 -> 2.1 -> 2.2 -> 2.3` upgrade with lifecycle verification and key-status
 checks, writes `dist/SHA256SUMS`, and uploads all ten packages and the checksum
 file to the GitHub release (creating it with generated notes if the tag has
-none yet). The `v1.0.1`, `v1.1.0`, `v1.1.1` and `v1.2.0` assets were built and
-published by this workflow. The
+none yet). The `v1.0.1`, `v1.1.0`, `v1.1.1`, `v1.2.0` and `v1.3.0` assets were
+built and published by this workflow. The
 earlier `v1.0.0` assets were produced with `scripts/package.sh` before it
 existed; the workflow itself was first verified end-to-end with a manual
 dispatch (ten packages and checksums).

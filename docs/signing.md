@@ -554,6 +554,273 @@ use SQLSTATE `22023`; key, password, parsing and verification failures use
   parser/verifier and key-block parser; `deny.toml` plus `cargo deny check`
   enforce the dependency policy.
 
+## Practical examples
+
+The examples below run against a database with `CREATE EXTENSION pgcrypto;`
+(SQL 2.3 is the default). They use the committed test keys in `tests/keys/`,
+so the keys, signed messages and timestamps are real OpenPGP data that can be
+reproduced offline. Replace `/path/to/pgcrypto-rs` with the absolute path of
+the repository checkout on the **server** (or load the same bytes into your
+own `bytea` columns from the application; `pg_read_binary_file` reads on the
+server, not the client). The `*.sec.gpg` files in the repository are test
+keys: never use them for production data.
+
+Outputs assume `SET TIME ZONE 'UTC';`; `timestamptz` display depends on the
+session time zone.
+
+### Load demonstration keys
+
+```sql
+SET TIME ZONE 'UTC';
+
+CREATE TEMP TABLE demo_keys (
+    name text PRIMARY KEY,
+    pub bytea NOT NULL,
+    sec bytea
+);
+
+INSERT INTO demo_keys (name, pub, sec) VALUES
+  ('rsa2048',
+   pg_read_binary_file('/path/to/pgcrypto-rs/tests/keys/rsa2048.pub.gpg'),
+   pg_read_binary_file('/path/to/pgcrypto-rs/tests/keys/rsa2048.sec.gpg')),
+  ('rsa2048-protected',
+   pg_read_binary_file('/path/to/pgcrypto-rs/tests/keys/rsa2048-protected.pub.gpg'),
+   pg_read_binary_file('/path/to/pgcrypto-rs/tests/keys/rsa2048-protected.sec.gpg')),
+  ('lifecycle-control',
+   pg_read_binary_file('/path/to/pgcrypto-rs/tests/keys/lifecycle-control.pub.gpg'),
+   pg_read_binary_file('/path/to/pgcrypto-rs/tests/keys/lifecycle-control.sec.gpg'));
+```
+
+In an application, keep secret keys in a restricted table, environment secret
+or KMS and pass the `bytea` value to the function; remember that SQL arguments
+can appear in query logs and `pg_stat_activity` (see Security notes).
+
+### Sign and verify stored text (2.1)
+
+`pgp_sign` returns a binary `PGP MESSAGE` packet; `pgp_sign_detached` returns a
+standalone signature packet. Use `armor()` for ASCII armor, and store either
+form as `bytea`.
+
+```sql
+CREATE TEMP TABLE demo_documents (
+    id integer PRIMARY KEY,
+    body text NOT NULL,
+    signed_message bytea,
+    detached_signature bytea
+);
+
+INSERT INTO demo_documents (id, body)
+VALUES (1, 'contract signed at 2026-12-20');
+
+UPDATE demo_documents
+SET signed_message = pgp_sign(body,
+        (SELECT sec FROM demo_keys WHERE name = 'rsa2048')),
+    detached_signature = pgp_sign_detached(body,
+        (SELECT sec FROM demo_keys WHERE name = 'rsa2048'))
+WHERE id = 1;
+
+SELECT id,
+       pgp_verify(signed_message,
+                  (SELECT pub FROM demo_keys WHERE name = 'rsa2048')) = body AS message_ok,
+       pgp_verify_detached(body, detached_signature,
+                           (SELECT pub FROM demo_keys WHERE name = 'rsa2048')) AS detached_ok,
+       pgp_verify_detached(body || ' (edited)', detached_signature,
+                           (SELECT pub FROM demo_keys WHERE name = 'rsa2048')) AS edited_ok,
+       armor(signed_message) LIKE '-----BEGIN PGP MESSAGE-----%' AS armor_ok
+FROM demo_documents;
+```
+
+```text
+ id | message_ok | detached_ok | edited_ok | armor_ok
+----+------------+-------------+-----------+----------
+  1 | t          | t           | f         | t
+(1 row)
+```
+
+`pgp_verify` returns the verified original text (or raises an error and never
+returns unverified data); `pgp_verify_detached` returns `true`/`false`.
+
+### Binary payloads and protected keys (2.1)
+
+Use the `_bytea` variants for arbitrary binary data. `digest-algo=sha512` can
+be passed as the fourth argument; a protected key takes its passphrase as the
+third argument (`secret` for the repository's protected fixtures):
+
+```sql
+SELECT pgp_verify_bytea(
+           pgp_sign_bytea(decode('000102ff', 'hex'),
+                          (SELECT sec FROM demo_keys WHERE name = 'rsa2048'),
+                          '', 'digest-algo=sha512'),
+           (SELECT pub FROM demo_keys WHERE name = 'rsa2048')
+       ) = decode('000102ff', 'hex') AS binary_ok;
+
+SELECT pgp_verify(
+           pgp_sign('protected payload',
+                    (SELECT sec FROM demo_keys WHERE name = 'rsa2048-protected'),
+                    'secret', 'digest-algo=sha512'),
+           (SELECT pub FROM demo_keys WHERE name = 'rsa2048-protected')
+       ) AS verified_payload;
+```
+
+```text
+ binary_ok
+-----------
+ t
+(1 row)
+
+ verified_payload
+-------------------
+ protected payload
+(1 row)
+```
+
+### Lifecycle-aware verification and signing (2.2)
+
+Verify a committed GnuPG signature at an explicit time with a caller-supplied
+trust anchor:
+
+```sql
+SELECT pgp_verify_bytea(
+           pg_read_binary_file('/path/to/pgcrypto-rs/tests/keys/lifecycle-control.bin'),
+           pg_read_binary_file('/path/to/pgcrypto-rs/tests/keys/lifecycle-control.pub.gpg'),
+           timestamptz '2025-01-01 01:00:00+00',
+           ARRAY['295F44C997A36054D83CEF79F0834C7C7C189CF7']
+       ) = convert_to(E'lifecycle payload lifecycle-control\n', 'UTF8') AS verified;
+```
+
+```text
+ verified
+----------
+ t
+(1 row)
+```
+
+The same call with `ARRAY[]::text[]` fails closed with
+`ERROR: Key is not trusted` (SQLSTATE `39000`); using a fingerprint that is
+not the primary key also fails. A call with an `at_time` before the key's
+creation time or after its expiry raises `Key is not yet valid` or
+`Key has expired` (`39000`).
+
+For signing, 2.2 validates and selects the key at `at_time`, but the produced
+signature is stamped with the current wall-clock time. Verify it at a time at
+or after signing (here `now() + interval '1 minute'` for the non-expiring
+lifecycle control key):
+
+```sql
+WITH signed AS (
+    SELECT pgp_sign_bytea('signed now'::bytea,
+                          (SELECT sec FROM demo_keys WHERE name = 'lifecycle-control'),
+                          '', '', now()) AS message
+)
+SELECT pgp_verify_bytea(
+           message,
+           (SELECT pub FROM demo_keys WHERE name = 'lifecycle-control'),
+           now() + interval '1 minute',
+           ARRAY['295F44C997A36054D83CEF79F0834C7C7C189CF7']
+       ) = 'signed now'::bytea AS verified_now
+FROM signed;
+```
+
+```text
+ verified_now
+--------------
+ t
+(1 row)
+```
+
+### Key status (2.3)
+
+Inspect the primary key shown above:
+
+```sql
+SELECT fingerprint, key_id, is_subkey,
+       can_certify, can_sign, can_encrypt, can_authenticate,
+       created_at, expires_at, revoked_at,
+       trusted, valid, status, reason
+FROM pgp_key_status(
+    (SELECT pub FROM demo_keys WHERE name = 'lifecycle-control'),
+    timestamptz '2025-01-01 01:00:00+00',
+    ARRAY['295F44C997A36054D83CEF79F0834C7C7C189CF7']);
+```
+
+```text
+               fingerprint                |      key_id      | is_subkey | can_certify | can_sign | can_encrypt | can_authenticate |       created_at       | expires_at | revoked_at | trusted | valid | status | reason
+------------------------------------------+------------------+-----------+-------------+----------+-------------+------------------+------------------------+------------+------------+---------+-------+--------+--------
+ 295F44C997A36054D83CEF79F0834C7C7C189CF7 | F0834C7C7C189CF7 | f         | t           | t        | f           | f                | 2025-01-01 00:00:00+00 |            |            | t       | t     | valid  |
+(1 row)
+```
+
+A primary revocation propagates to its subkey row. Both rows report the same
+primary revocation boundary and retain their own capabilities; trust anchors
+apply to the whole block:
+
+```sql
+SELECT is_subkey, fingerprint, can_certify, can_sign,
+       trusted, valid, status, reason
+FROM pgp_key_status(
+    pg_read_binary_file('/path/to/pgcrypto-rs/tests/keys/lifecycle-revoked-primary-subkey.pub.gpg'),
+    timestamptz '2025-01-01 03:00:00+00',
+    ARRAY['0B74A29F0F462574FA3E99A321AAEB6748300DFF']);
+```
+
+```text
+ is_subkey |               fingerprint                | can_certify | can_sign | trusted | valid | status  |        reason
+-----------+------------------------------------------+-------------+----------+---------+-------+---------+----------------------
+ f         | 0B74A29F0F462574FA3E99A321AAEB6748300DFF | t           | f        | t       | f     | revoked | Key has been revoked
+ t         | 14DF3365FAE61BFEC9C9C585CDAF288CE2D0D1D6 | f           | t        | t       | f     | revoked | Key has been revoked
+(2 rows)
+```
+
+Finally, a keyring-style report across several blocks, using
+`CROSS JOIN LATERAL` to call the helper for each fixture. Only the control
+fingerprint is trusted, so trust is false for the other blocks:
+
+```sql
+WITH keys(name, blob) AS (
+    VALUES
+      ('control',
+       pg_read_binary_file('/path/to/pgcrypto-rs/tests/keys/lifecycle-control.pub.gpg')),
+      ('expired',
+       pg_read_binary_file('/path/to/pgcrypto-rs/tests/keys/lifecycle-expired-key.pub.gpg')),
+      ('revoked-primary-subkey',
+       pg_read_binary_file('/path/to/pgcrypto-rs/tests/keys/lifecycle-revoked-primary-subkey.pub.gpg')),
+      ('designated-revoker',
+       pg_read_binary_file('/path/to/pgcrypto-rs/tests/keys/lifecycle-designated-revoker.pub.gpg'))
+)
+SELECT k.name, s.is_subkey, s.status, s.valid, s.trusted, s.reason
+FROM keys k
+CROSS JOIN LATERAL pgp_key_status(
+    k.blob,
+    timestamptz '2025-01-02 00:00:00+00',
+    ARRAY['295F44C997A36054D83CEF79F0834C7C7C189CF7']
+) AS s
+ORDER BY k.name, s.is_subkey DESC;
+```
+
+```text
+          name          | is_subkey |         status         | valid | trusted |              reason
+------------------------+-----------+------------------------+-------+---------+----------------------------------
+ control                | f         | valid                  | t     | t       |
+ designated-revoker     | f         | unsupported_revocation | f     | f       | Unsupported revocation mechanism
+ expired                | f         | expired                | f     | f       | Key has expired
+ revoked-primary-subkey | t         | revoked                | f     | f       | Key has been revoked
+ revoked-primary-subkey | f         | revoked                | f     | f       | Key has been revoked
+(5 rows)
+```
+
+For an authorization check, remember that `valid` is lifecycle-only: require
+`trusted`, `valid` and the needed capability, and verify the data signature
+(for example with `pgp_verify*`, which enforces the same policy):
+
+```sql
+SELECT fingerprint
+FROM pgp_key_status(
+    (SELECT pub FROM demo_keys WHERE name = 'lifecycle-control'),
+    now(),
+    ARRAY['295F44C997A36054D83CEF79F0834C7C7C189CF7'])
+WHERE NOT is_subkey AND trusted AND valid AND can_sign;
+```
+
 ## GnuPG interoperability and fixtures
 
 The following committed fixtures are GnuPG-signed Ed25519 messages in

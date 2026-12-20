@@ -426,6 +426,71 @@ there; the remaining ones are not part of contrib's working set.
 The OpenPGP stack (symmetric and public-key, including the ECDH curves) is
 implemented on top of these primitives; see the milestone list above.
 
+### Usage examples
+
+The committed test keys make the signing APIs reproducible. Replace
+`/path/to/pgcrypto-rs` with the absolute checkout path visible to the
+PostgreSQL server (or load the same bytes into your own `bytea` columns); the
+repository's `*.sec.gpg` files are test keys, never use them for production
+data. Complete examples and outputs are in
+[docs/signing.md](docs/signing.md#practical-examples).
+
+```sql
+CREATE TEMP TABLE demo_keys (
+    name text PRIMARY KEY,
+    pub bytea NOT NULL,
+    sec bytea
+);
+INSERT INTO demo_keys (name, pub, sec) VALUES
+  ('rsa2048',
+   pg_read_binary_file('/path/to/pgcrypto-rs/tests/keys/rsa2048.pub.gpg'),
+   pg_read_binary_file('/path/to/pgcrypto-rs/tests/keys/rsa2048.sec.gpg')),
+  ('lifecycle-control',
+   pg_read_binary_file('/path/to/pgcrypto-rs/tests/keys/lifecycle-control.pub.gpg'),
+   pg_read_binary_file('/path/to/pgcrypto-rs/tests/keys/lifecycle-control.sec.gpg'));
+```
+
+Sign a text payload and verify both the signed message and the detached
+signature (SQL 2.1):
+
+```sql
+WITH msg AS (
+    SELECT 'contract signed at 2026-12-20'::text AS body,
+           (SELECT sec FROM demo_keys WHERE name = 'rsa2048') AS sec,
+           (SELECT pub FROM demo_keys WHERE name = 'rsa2048') AS pub
+), signed AS (
+    SELECT body, pub,
+           pgp_sign(body, sec) AS message,
+           pgp_sign_detached(body, sec) AS signature
+    FROM msg
+)
+SELECT pgp_verify(message, pub) = body AS verified,
+       pgp_verify_detached(body, signature, pub) AS detached_verified
+FROM signed;
+-- verified = t, detached_verified = t
+```
+
+Verify a committed GnuPG signature with an explicit time and caller trust
+anchor (SQL 2.2), and inspect a key with `pgp_key_status` (SQL 2.3):
+
+```sql
+SELECT pgp_verify_bytea(
+           pg_read_binary_file('/path/to/pgcrypto-rs/tests/keys/lifecycle-control.bin'),
+           pg_read_binary_file('/path/to/pgcrypto-rs/tests/keys/lifecycle-control.pub.gpg'),
+           timestamptz '2025-01-01 01:00:00+00',
+           ARRAY['295F44C997A36054D83CEF79F0834C7C7C189CF7']
+       ) = convert_to(E'lifecycle payload lifecycle-control\n', 'UTF8') AS verified;
+-- verified = t
+
+SELECT is_subkey, fingerprint, can_certify, can_sign,
+       trusted, valid, status, reason
+FROM pgp_key_status(
+    (SELECT pub FROM demo_keys WHERE name = 'lifecycle-control'),
+    timestamptz '2025-01-01 01:00:00+00',
+    ARRAY['295F44C997A36054D83CEF79F0834C7C7C189CF7']);
+-- is_subkey=f, can_certify=t, can_sign=t, trusted=t, valid=t, status=valid, reason=NULL
+```
+
 ### Compatibility with contrib
 
 The implemented surface has been verified against contrib `pgcrypto` 1.4

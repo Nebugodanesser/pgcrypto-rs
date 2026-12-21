@@ -747,9 +747,16 @@ post-quantum algorithms and PostgreSQL 20 remain out of scope for 1.x.
       `pgp_key_status()` columns/status codes/keyrings/trust/future revocations,
       error quick reference and safe authorization guidance; link from
       `README.md` and `docs/signing.md` and update `CONTRIBUTING.md`.
-- [ ] Run local validation (`cargo fmt --check`, clippy, tests, package test for
+- [x] Run local validation (`cargo fmt --check`, clippy, tests, package test for
       `.deb`/`.rpm` with `--remove`, benchmark, cookbook SQL) and verify the
       release workflow package tests on GitHub with a manual dispatch.
+      Local PG19 `.deb` and `.rpm` tests passed against fresh distro contrib
+      scripts, including all legacy C entry points before `ALTER EXTENSION
+      UPDATE`. Release workflow run `50754666163` succeeded for PostgreSQL
+      15–19 `.rpm` and `.deb` takeover/upgrade/removal and package-content
+      checks; CI run `50754647397` succeeded for dependency policy and
+      PostgreSQL 15–19. This leaves RFC 9580 v6 keys and PostgreSQL 20 support
+      as the remaining roadmap items.
 
 ## Cross-version verification
 

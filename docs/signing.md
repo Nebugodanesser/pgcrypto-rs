@@ -572,6 +572,11 @@ keys: never use them for production data.
 Outputs assume `SET TIME ZONE 'UTC';`; `timestamptz` display depends on the
 session time zone.
 
+For a focused, runnable walkthrough of SQL 2.2 expiration/revocation boundaries,
+trust anchors, explicit-time signing, SQL 2.3 `pgp_key_status()` interpretation
+and safe authorization checks, see the
+[lifecycle and trust cookbook](lifecycle-cookbook.md).
+
 ### Load demonstration keys
 
 ```sql

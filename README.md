@@ -23,7 +23,10 @@ including modern hash names and elliptic curves.
 > uses them cannot be downgraded or restored against contrib. The existing
 > `2.0` surface stays frozen and contrib-compatible (37 functions); see
 > [docs/signing.md](docs/signing.md) for the API contract and links to the
-> official PostgreSQL `pgcrypto` documentation.
+> official PostgreSQL `pgcrypto` documentation. The
+> [lifecycle and trust cookbook](docs/lifecycle-cookbook.md) has runnable SQL
+> 2.2/2.3 examples for expiration, revocation, trust anchors and safe
+> authorization checks.
 
 ## Status
 
@@ -340,7 +343,9 @@ is used and secret material is not returned.
   (`micros.div_euclid(1_000_000)`), including pre-1970 fractional timestamps.
 
 The complete column, status and error contract is in
-[docs/signing.md](docs/signing.md).
+[docs/signing.md](docs/signing.md); the
+[lifecycle and trust cookbook](docs/lifecycle-cookbook.md) works through the
+status codes and a safe authorization pattern with the committed fixtures.
 
 Milestone M7 is complete — install and upgrade scripts:
 
@@ -687,19 +692,41 @@ architecture or distribution, rebuild with `scripts/package.sh` on the target
 older glibc versions.
 
 `.github/workflows/release.yml` automates that matrix: on a `v*` tag (or by
-manual dispatch) it builds the `.deb` and `.rpm` for PostgreSQL 15–19, checks
-that both package formats contain every base and upgrade SQL script, installs
-the `.deb` on a throwaway cluster and smoke-tests a fresh `CREATE EXTENSION`
-at `2.3` (including signing/verification, the lifecycle/trust API and
-`pgp_key_status`), a direct `2.2` install upgraded to `2.3`, and a
-`2.0 -> 2.1 -> 2.2 -> 2.3` upgrade with lifecycle verification and key-status
-checks, writes `dist/SHA256SUMS`, and uploads all ten packages and the checksum
-file to the GitHub release (creating it with generated notes if the tag has
-none yet). The `v1.0.1`, `v1.1.0`, `v1.1.1`, `v1.2.0` and `v1.3.0` assets were
-built and published by this workflow. The
+manual dispatch) it builds the `.deb` and `.rpm` for PostgreSQL 15–19, stages
+the distro contrib files, and runs `scripts/test-package-upgrade.sh --remove`
+for both formats. That test installs the real package over contrib, verifies
+file ownership and packaged APIs, upgrades an existing SQL `1.3` database to
+`2.3` while preserving old ciphertext/digest, exercises fresh `2.3` and direct
+`1.4`/`2.0`/`2.1`/`2.2 -> 2.3` upgrades, and checks clean removal. The
+workflow then checks that both package formats contain every base and upgrade
+SQL script, reinstalls the `.deb` on a throwaway cluster and smoke-tests a
+fresh `CREATE EXTENSION` at `2.3` (including signing/verification, the
+lifecycle/trust API and `pgp_key_status`), a direct `2.2` install upgraded to
+`2.3`, and a `2.0 -> 2.1 -> 2.2 -> 2.3` upgrade with lifecycle verification
+and key-status checks, writes `dist/SHA256SUMS`, and uploads all ten packages
+and the checksum file to the GitHub release (creating it with generated notes
+if the tag has none yet). The `v1.0.1`, `v1.1.0`, `v1.1.1`, `v1.2.0` and
+`v1.3.0` assets were built and published by this workflow. The
 earlier `v1.0.0` assets were produced with `scripts/package.sh` before it
 existed; the workflow itself was first verified end-to-end with a manual
 dispatch (ten packages and checksums).
+
+The package-level test can also be run locally against any package built by
+`scripts/package.sh` (it needs root or passwordless sudo for package
+installation and a throwaway PostgreSQL cluster):
+
+```sh
+PGCRYPTO_CONTRIB_ROOT=/path/to/distro-contrib \
+  scripts/test-package-upgrade.sh \
+    --package dist/postgresql-19-pgcrypto_1.3.0_amd64.deb \
+    --pg-config /usr/lib/postgresql/19/bin/pg_config --remove
+```
+
+`PGCRYPTO_CONTRIB_ROOT` points at staged distro contrib `pgcrypto.control`,
+`pgcrypto--1.3.sql` and `pgcrypto.so`; it is optional when the server already
+has contrib installed. The script accepts `.deb` or `.rpm`, tests a SQL `1.3`
+cluster created before installation, and restores any temporarily bridged
+system files on exit.
 
 The metadata lives in `[package.metadata.deb]` and `[package.metadata.rpm]`
 in `Cargo.toml`:
@@ -823,7 +850,9 @@ locally on PostgreSQL 17 (contrib 1.3) and PostgreSQL 19 (contrib 1.4).
 
 `scripts/benchmark.sh` measures digest and HMAC throughput of the Rust
 implementation against the contrib alias on the same server, using a 1 MiB
-payload for throughput and 32 bytes to include per-call overhead:
+payload for throughput and 32 bytes to include per-call overhead. It also
+measures `pgp_key_status()` scaling over keyrings made from 1, 16, 64, 256 and
+1024 concatenated lifecycle-control key blocks:
 
 ```sh
 scripts/install.sh --release
@@ -947,7 +976,11 @@ every catalogue with a fresh 2.3 install (62 functions). The
 and upgrade scripts in sync with the Rust definitions and checks that the
 frozen 2.0 script contains exactly the 37 contrib functions, the 2.1 script
 stays lifecycle-blind, the 2.2 script is clean/frozen without the helper, and
-the 2.3 upgrade adds exactly one function.
+the 2.3 upgrade adds exactly one function. At the package level,
+`scripts/test-package-upgrade.sh` runs in the release workflow against the real
+`.deb` and `.rpm`; the runnable lifecycle/trust examples in
+[docs/lifecycle-cookbook.md](docs/lifecycle-cookbook.md) are kept aligned with
+the committed fixtures and error contract.
 
 See `TODO.md` for the detailed checklist.
 

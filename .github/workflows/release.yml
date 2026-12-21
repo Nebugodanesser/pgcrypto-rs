@@ -1,8 +1,9 @@
 name: Release packages
 
-# Build .deb/.rpm packages for every supported PostgreSQL major, smoke-test
-# the .deb on a throwaway cluster, and attach the results (plus SHA256SUMS)
-# to the GitHub release when a `v*` tag is pushed.
+# Build .deb/.rpm packages for every supported PostgreSQL major, test real
+# package takeover/upgrade/removal for both formats, smoke-test the .deb on a
+# throwaway cluster, and attach the results (plus SHA256SUMS) to the GitHub
+# release when a `v*` tag is pushed.
 on:
   push:
     tags: ["v*"]
@@ -66,6 +67,35 @@ jobs:
 
       - name: Build the packages
         run: ./scripts/package.sh --pg-config /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
+
+      - name: Stage distro contrib pgcrypto for the package takeover tests
+        run: |
+          pg_config=/usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
+          sharedir=$("$pg_config" --sharedir)
+          pkglibdir=$("$pg_config" --pkglibdir)
+          contrib="$RUNNER_TEMP/contrib-root"
+          mkdir -p "$contrib$sharedir/extension" "$contrib$pkglibdir"
+          cp "$pkglibdir/pgcrypto.so" "$contrib$pkglibdir/pgcrypto.so"
+          cp "$sharedir/extension/pgcrypto.control" \
+             "$sharedir/extension/pgcrypto--1.3.sql" \
+             "$contrib$sharedir/extension/"
+          echo "PGCRYPTO_CONTRIB_ROOT=$contrib" >> "$GITHUB_ENV"
+
+      - name: Test .rpm takeover, direct upgrades and removal
+        run: |
+          rpm_pkg=$(ls dist/pgcrypto_${{ matrix.pg }}-*.rpm)
+          ./scripts/test-package-upgrade.sh \
+            --package "$rpm_pkg" \
+            --pg-config /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config \
+            --remove
+
+      - name: Test .deb takeover, direct upgrades and removal
+        run: |
+          deb=$(ls dist/postgresql-${{ matrix.pg }}-pgcrypto_*.deb)
+          ./scripts/test-package-upgrade.sh \
+            --package "$deb" \
+            --pg-config /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config \
+            --remove
 
       - name: Verify package contents
         run: |

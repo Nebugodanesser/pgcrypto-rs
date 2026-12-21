@@ -711,6 +711,38 @@ post-quantum algorithms and PostgreSQL 20 remain out of scope for 1.x.
       (`Cache restored from key: fuzz-corpus-<target>-50638405907-1`) before
       seeding and saved the newly evolved corpora.
 
+## Post-1.3 hardening — package upgrade CI, key-status benchmarks and cookbook
+
+- [x] Add `scripts/test-package-upgrade.sh` for real `.deb`/`.rpm` package tests:
+      stage/verify contrib takeover and package file ownership, create a SQL
+      `1.3` cluster with stored ciphertext/digest before installation, upgrade
+      to `2.3` and preserve old data, exercise fresh `2.3` plus direct
+      `1.4`/`2.0`/`2.1`/`2.2 -> 2.3` upgrades with packaged signing,
+      lifecycle/trust and `pgp_key_status` APIs and SQLSTATE errors, and verify
+      clean removal with `--remove`. Bridge `/usr/pgsql-<major>` RPM paths to
+      `pg_config` directories temporarily when needed and restore originals.
+- [x] Wire `.github/workflows/release.yml` to stage distro contrib files and
+      run the package test with `--remove` for both `.rpm` and `.deb` on every
+      supported PostgreSQL major (tag or manual dispatch), preserving the
+      package-content checks and throwaway-cluster `.deb` smoke test.
+- [x] Extend `scripts/benchmark.sh` with `pgp_key_status()` scaling over
+      keyrings of 1, 16, 64, 256 and 1,024 concatenated lifecycle-control key
+      blocks (up to 245,760 bytes), validating row counts and accumulating
+      results; record three-run medians and methodology in `BENCHMARKS.md`
+      (≈86 µs/row for 1 block and ≈65 µs/row for 16–1,024 blocks, linear
+      scaling with no super-linear blow-up).
+- [x] Add `docs/lifecycle-cookbook.md` with runnable SQL 2.2/2.3 examples using
+      `tests/keys/` fixtures: fixture/timestamp setup, explicit-time and
+      trust-anchor verification, expiration/signature-expiration boundaries,
+      primary/subkey/UID revocation, updated-key-block requirement, designated
+      revoker fail-closed behavior, explicit-time signing/no-backdating,
+      `pgp_key_status()` columns/status codes/keyrings/trust/future revocations,
+      error quick reference and safe authorization guidance; link from
+      `README.md` and `docs/signing.md` and update `CONTRIBUTING.md`.
+- [ ] Run local validation (`cargo fmt --check`, clippy, tests, package test for
+      `.deb`/`.rpm` with `--remove`, benchmark, cookbook SQL) and verify the
+      release workflow package tests on GitHub with a manual dispatch.
+
 ## Cross-version verification
 
 - [x] Local `cargo pgrx test` on PG 17 and PG 19

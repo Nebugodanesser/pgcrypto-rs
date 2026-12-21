@@ -1,5 +1,26 @@
 # Changelog
 
+## [Unreleased]
+
+### Testing, packages and documentation
+
+- Added `scripts/test-package-upgrade.sh`, which installs a real `.deb` or
+  `.rpm` over distro contrib `pgcrypto`, verifies package ownership, upgrades
+  SQL `1.3` to `2.3` while preserving old ciphertext/digests, exercises fresh
+  `2.3` and direct `1.4`/`2.0`/`2.1`/`2.2 -> 2.3` upgrades through the packaged
+  scripts and APIs, and verifies clean removal with `--remove`.
+- Release workflow now stages distro contrib files and runs the package
+  takeover/upgrade/removal test for both `.deb` and `.rpm` on PostgreSQL 15–19
+  (on tags and manual dispatch), alongside the existing package-content checks
+  and `.deb` throwaway-cluster smoke test.
+- Extended `scripts/benchmark.sh` and `BENCHMARKS.md` with `pgp_key_status()`
+  keyring scaling over 1, 16, 64, 256 and 1,024 concatenated
+  `lifecycle-control` blocks.
+- Added `docs/lifecycle-cookbook.md` with runnable SQL 2.2/2.3 examples for
+  expiration, revocation, trust anchors, explicit-time signing,
+  `pgp_key_status()` interpretation and safe authorization checks; linked it
+  from `README.md`, `docs/signing.md` and `CONTRIBUTING.md`.
+
 ## [1.3.0] - 2026-12-20
 
 Key-status introspection and lifecycle hardening release for the extension-only

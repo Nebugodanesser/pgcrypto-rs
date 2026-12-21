@@ -1,0 +1,751 @@
+#!/usr/bin/env bash
+# Install a built pgcrypto package over contrib, verify that it owns the
+# packaged files, upgrade an existing SQL 1.3 database plus direct 1.4/2.0/2.1/
+# 2.2 upgrades and fresh 2.3 installations to 2.3, and optionally test clean
+# removal.
+#
+# Usage:
+#   scripts/test-package-upgrade.sh --package PATH [--pg-config PATH] [--remove]
+#
+# The package type is detected from the suffix (.deb or .rpm).  A throwaway
+# cluster on a local socket is created at SQL 1.3 before the package is
+# installed; it stores symmetric ciphertext and a digest, stops, then restarts
+# after the package takes over contrib's pgcrypto files.  The old data must
+# still decrypt and match, and the new signing and key-status APIs must work.
+# Additional databases exercise fresh 2.3 and direct 1.4, 2.0, 2.1 and 2.2
+# upgrades to 2.3.  Every payload file in the package is checked for ownership
+# and, with --remove, for clean removal.
+#
+# Environment:
+#   PG_CONFIG=...                 pg_config path (or --pg-config)
+#   PGCRYPTO_CONTRIB_ROOT=...     optional root containing the distro contrib
+#                                 pgcrypto.control, pgcrypto--1.3.sql and lib
+#                                 (if unset, existing installed files are used)
+#   PGCRYPTO_TEST_PORT=...        throwaway cluster port (default 55434)
+#
+# The script needs root or passwordless sudo for package installation and for
+# writing the PostgreSQL extension directories.  When invoked as root it runs
+# initdb/pg_ctl through the postgres OS user.
+#
+# .rpm packages use the PGDG /usr/pgsql-<major> layout.  When that differs from
+# pg_config's directories (for example when testing an .rpm on Ubuntu), the
+# script temporarily bridges the server's extension directory and pgcrypto.so
+# to the RPM-installed files and restores the original files on exit.
+set -euo pipefail
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+root=$(dirname "$here")
+pg_config=${PG_CONFIG:-pg_config}
+package=
+remove=0
+
+usage() {
+    cat <<'EOF'
+usage: scripts/test-package-upgrade.sh --package PATH [--pg-config PATH] [--remove]
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+    --package)
+        package=${2:?--package needs a path}
+        shift 2
+        ;;
+    --pg-config)
+        pg_config=${2:?--pg-config needs a path}
+        shift 2
+        ;;
+    --remove)
+        remove=1
+        shift
+        ;;
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+    esac
+done
+
+if [[ -z $package ]]; then
+    usage >&2
+    exit 2
+fi
+if [[ ! -f $package ]]; then
+    echo "error: package not found: $package" >&2
+    exit 1
+fi
+package=$(cd -- "$(dirname -- "$package")" && pwd)/$(basename -- "$package")
+case $package in
+*.deb) manager=deb ;;
+*.rpm) manager=rpm ;;
+*)
+    echo "error: expected a .deb or .rpm package: $package" >&2
+    exit 1
+    ;;
+esac
+
+if [[ $pg_config == */* ]]; then
+    pg_config=$(cd -- "$(dirname -- "$pg_config")" && pwd)/$(basename -- "$pg_config")
+else
+    pg_config=$(command -v "$pg_config" || true)
+fi
+if [[ -z $pg_config || ! -x $pg_config ]]; then
+    echo "error: pg_config not found or not executable" >&2
+    exit 1
+fi
+major=$("$pg_config" --version | awk '{print $2}' | cut -d. -f1)
+bindir=$("$pg_config" --bindir)
+sharedir=$("$pg_config" --sharedir)
+pkglibdir=$("$pg_config" --pkglibdir)
+if [[ ! $major =~ ^[0-9]+$ ]]; then
+    echo "error: could not determine the PostgreSQL major version" >&2
+    exit 1
+fi
+
+if [[ $EUID -eq 0 ]]; then
+    sudo=()
+    if ! id postgres >/dev/null 2>&1; then
+        echo "error: running as root but there is no postgres OS user for initdb/pg_ctl" >&2
+        exit 1
+    fi
+    pg_run=(runuser -u postgres --)
+else
+    if ! command -v sudo >/dev/null 2>&1; then
+        echo "error: sudo is required to install packages" >&2
+        exit 1
+    fi
+    sudo=(sudo)
+    pg_run=()
+fi
+
+fail() {
+    echo "FAIL: $*" >&2
+    exit 1
+}
+
+package_name=
+package_version=
+package_files=()
+case $manager in
+deb)
+    command -v dpkg >/dev/null || {
+        echo "error: dpkg is required for .deb packages" >&2
+        exit 1
+    }
+    command -v dpkg-deb >/dev/null || {
+        echo "error: dpkg-deb is required for .deb packages" >&2
+        exit 1
+    }
+    package_name=$(dpkg-deb -f "$package" Package)
+    package_version=$(dpkg-deb -f "$package" Version)
+    while IFS= read -r file; do
+        [[ -n $file ]] && package_files+=("/${file#./}")
+    done < <(dpkg-deb -c "$package" | awk '$1 ~ /^-/ {print $6}')
+    ;;
+rpm)
+    command -v rpm >/dev/null || {
+        echo "error: rpm is required for .rpm packages" >&2
+        exit 1
+    }
+    package_name=$(rpm -qp --qf '%{NAME}' "$package")
+    package_version=$(rpm -qp --qf '%{VERSION}-%{RELEASE}' "$package")
+    while IFS= read -r file; do
+        [[ -n $file ]] && package_files+=("$file")
+    done < <(rpm -qp --qf '[%{FILEMODES:perms}|%{FILENAMES}\n]' "$package" |
+        awk -F'|' '$1 ~ /^-/ {print $2}')
+    ;;
+esac
+if [[ -z $package_name || -z $package_version || ${#package_files[@]} -eq 0 ]]; then
+    echo "error: could not read the package metadata or payload from $package" >&2
+    exit 1
+fi
+
+# Package layout.  Debian packages install directly into pg_config's
+# directories; PGDG .rpm packages install under /usr/pgsql-<major>.
+pkg_lib=
+pkg_ext=
+pkg_control=
+for file in "${package_files[@]}"; do
+    case $file in
+    */lib/pgcrypto.so) pkg_lib=${file%/pgcrypto.so} ;;
+    */share/extension/pgcrypto.control) pkg_control=$file ;;
+    esac
+done
+if [[ $manager == deb ]]; then
+    pkg_lib=$pkglibdir
+    pkg_control=$sharedir/extension/pgcrypto.control
+fi
+if [[ -z $pkg_lib || -z $pkg_control ]]; then
+    fail "could not determine the package's pgcrypto library/control paths"
+fi
+pkg_ext=${pkg_control%/pgcrypto.control}
+
+required_files=(
+    "$pkg_lib/pgcrypto.so"
+    "$pkg_ext/pgcrypto.control"
+    "$pkg_ext/pgcrypto--1.3.sql"
+    "$pkg_ext/pgcrypto--1.4.sql"
+    "$pkg_ext/pgcrypto--2.0.sql"
+    "$pkg_ext/pgcrypto--2.1.sql"
+    "$pkg_ext/pgcrypto--2.2.sql"
+    "$pkg_ext/pgcrypto--2.3.sql"
+    "$pkg_ext/pgcrypto--1.3--1.4.sql"
+    "$pkg_ext/pgcrypto--1.4--2.0.sql"
+    "$pkg_ext/pgcrypto--2.0--2.1.sql"
+    "$pkg_ext/pgcrypto--2.1--2.2.sql"
+    "$pkg_ext/pgcrypto--2.2--2.3.sql"
+)
+for required in "${required_files[@]}"; do
+    found=0
+    for file in "${package_files[@]}"; do
+        if [[ $file == "$required" ]]; then
+            found=1
+            break
+        fi
+    done
+    [[ $found -eq 1 ]] || fail "package is missing $required"
+done
+
+system_lib=$pkglibdir/pgcrypto.so
+system_ext=$sharedir/extension
+# On an RPM-based server these are usually equal; on Ubuntu with a PGDG-layout
+# .rpm they differ and a temporary bridge is needed.
+bridge=0
+if [[ $pkg_lib != "$pkglibdir" || $pkg_ext != "$sharedir/extension" ]]; then
+    bridge=1
+fi
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/pgcrypto-package-upgrade.XXXXXX")
+data=$tmp/data
+socket=$tmp/socket
+log=$tmp/postgres.log
+fixtures=$tmp/fixtures
+db=pgcrypto_package_upgrade
+paths_db=pgcrypto_package_paths
+port=${PGCRYPTO_TEST_PORT:-55434}
+cluster_running=0
+bridge_active=0
+bridge_had_backup=0
+bridge_backup=$tmp/system-pgcrypto.tar
+bridge_links=()
+
+mkdir -p "$socket" "$fixtures"
+for fixture in \
+    lifecycle-control.bin \
+    lifecycle-control.pub.gpg \
+    lifecycle-control.sec.gpg \
+    rsa2048.pub.gpg \
+    rsa2048.sec.gpg; do
+    [[ -f $root/tests/keys/$fixture ]] ||
+        fail "missing test fixture $root/tests/keys/$fixture"
+    cp "$root/tests/keys/$fixture" "$fixtures/$fixture"
+done
+if [[ $EUID -eq 0 ]]; then
+    chown -R postgres:postgres "$tmp"
+fi
+
+stop_cluster() {
+    if [[ $cluster_running -eq 1 ]]; then
+        "${pg_run[@]}" "$bindir/pg_ctl" -D "$data" -m fast -w stop >/dev/null 2>&1 || true
+        cluster_running=0
+    fi
+}
+
+cleanup_bridge() {
+    if [[ $bridge_active -eq 1 ]]; then
+        local link
+        for link in "${bridge_links[@]}"; do
+            "${sudo[@]}" rm -f "$link" || true
+        done
+        bridge_links=()
+        if [[ $bridge_had_backup -eq 1 ]]; then
+            "${sudo[@]}" tar -C / -xf "$bridge_backup" || true
+        fi
+        bridge_active=0
+    fi
+}
+
+cleanup() {
+    stop_cluster
+    cleanup_bridge
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+start_cluster() {
+    "${pg_run[@]}" "$bindir/pg_ctl" -D "$data" \
+        -o "-k $socket -p $port -c listen_addresses=''" \
+        -l "$log" -w start >/dev/null
+    cluster_running=1
+}
+
+psql_run() {
+    PGHOST="$socket" PGPORT="$port" PGUSER=postgres \
+        "$bindir/psql" -X -q -v ON_ERROR_STOP=1 "$@"
+}
+
+owner_of() {
+    local file=$1
+    if [[ $manager == deb ]]; then
+        dpkg-query -S "$file" 2>/dev/null | awk -F: '{print $1}' || true
+    else
+        "${sudo[@]}" rpm -qf --qf '%{NAME}\n' "$file" 2>/dev/null || true
+    fi
+}
+
+check_owner() {
+    local file=$1
+    if [[ ! -e $file ]]; then
+        fail "installed file is missing: $file"
+    fi
+    if ! owner_of "$file" | grep -Fqx "$package_name"; then
+        fail "$file is not owned by $package_name"
+    fi
+}
+
+check_removed() {
+    local file=$1
+    if [[ -e $file || -L $file ]]; then
+        fail "uninstall left $file behind"
+    fi
+}
+
+sync_bridge() {
+    local link file
+    for link in "${bridge_links[@]}"; do
+        "${sudo[@]}" rm -f "$link"
+    done
+    bridge_links=()
+    "${sudo[@]}" mkdir -p "$system_ext" "$pkglibdir"
+    shopt -s nullglob
+    for file in "$pkg_ext"/pgcrypto*; do
+        [[ -f $file ]] || continue
+        link="$system_ext/$(basename -- "$file")"
+        "${sudo[@]}" ln -sfn "$file" "$link"
+        bridge_links+=("$link")
+    done
+    shopt -u nullglob
+    "${sudo[@]}" ln -sfn "$pkg_lib/pgcrypto.so" "$system_lib"
+    bridge_links+=("$system_lib")
+}
+
+# Back up and remove existing system-wide pgcrypto files before bridging an
+# RPM package whose install paths differ from pg_config's directories.
+if [[ $bridge -eq 1 ]]; then
+    existing=()
+    if [[ -e $system_lib || -L $system_lib ]]; then
+        existing+=("${system_lib#/}")
+    fi
+    shopt -s nullglob
+    for file in "$system_ext"/pgcrypto*; do
+        existing+=("${file#/}")
+    done
+    shopt -u nullglob
+    if [[ ${#existing[@]} -gt 0 ]]; then
+        "${sudo[@]}" tar -C / -cf "$bridge_backup" "${existing[@]}"
+        bridge_had_backup=1
+        for path in "${existing[@]}"; do
+            "${sudo[@]}" rm -f "/$path"
+        done
+    fi
+    bridge_active=1
+fi
+
+# Optional: stage the distro/contrib pgcrypto files at the package's install
+# paths before installing, so the package overrides contrib-owned files and
+# the extension at 1.3 is created by contrib rather than by a Rust package.
+if [[ -n ${PGCRYPTO_CONTRIB_ROOT:-} ]]; then
+    contrib=${PGCRYPTO_CONTRIB_ROOT%/}
+    contrib_lib="$contrib$pkglibdir/pgcrypto.so"
+    contrib_control="$contrib$sharedir/extension/pgcrypto.control"
+    contrib_13="$contrib$sharedir/extension/pgcrypto--1.3.sql"
+    for file in "$contrib_lib" "$contrib_control" "$contrib_13"; do
+        [[ -f $file ]] || {
+            echo "error: missing contrib file: $file" >&2
+            exit 1
+        }
+    done
+    "${sudo[@]}" install -d -m 0755 "$pkg_lib" "$pkg_ext"
+    "${sudo[@]}" install -m 0755 "$contrib_lib" "$pkg_lib/pgcrypto.so"
+    "${sudo[@]}" install -m 0644 "$contrib_control" "$pkg_ext/pgcrypto.control"
+    "${sudo[@]}" install -m 0644 "$contrib_13" "$pkg_ext/pgcrypto--1.3.sql"
+elif [[ $bridge -eq 1 ]]; then
+    for file in "$system_lib" "$system_ext/pgcrypto.control" "$system_ext/pgcrypto--1.3.sql"; do
+        [[ -f $file ]] || fail "missing $file; install PostgreSQL contrib pgcrypto or set PGCRYPTO_CONTRIB_ROOT"
+    done
+    "${sudo[@]}" install -d -m 0755 "$pkg_lib" "$pkg_ext"
+    "${sudo[@]}" install -m 0755 "$system_lib" "$pkg_lib/pgcrypto.so"
+    "${sudo[@]}" install -m 0644 "$system_ext/pgcrypto.control" "$pkg_ext/pgcrypto.control"
+    "${sudo[@]}" install -m 0644 "$system_ext/pgcrypto--1.3.sql" "$pkg_ext/pgcrypto--1.3.sql"
+fi
+
+if [[ $bridge -eq 1 ]]; then
+    sync_bridge
+fi
+
+[[ -f "$system_ext/pgcrypto.control" ]] ||
+    fail "missing $system_ext/pgcrypto.control; install PostgreSQL contrib pgcrypto or set PGCRYPTO_CONTRIB_ROOT"
+[[ -f "$system_ext/pgcrypto--1.3.sql" ]] ||
+    fail "missing $system_ext/pgcrypto--1.3.sql; install PostgreSQL contrib pgcrypto or set PGCRYPTO_CONTRIB_ROOT"
+
+echo "creating a SQL 1.3 cluster with $($pg_config --version)"
+"${pg_run[@]}" "$bindir/initdb" -D "$data" -A trust -U postgres --no-locale --encoding=UTF8 >/dev/null
+start_cluster
+psql_run -d postgres -c "CREATE DATABASE $db" >/dev/null
+psql_run -d "$db" <<'SQL'
+CREATE EXTENSION pgcrypto VERSION '1.3';
+
+DO $check$
+DECLARE
+    version text;
+BEGIN
+    SELECT extversion INTO version FROM pg_extension WHERE extname = 'pgcrypto';
+    IF version <> '1.3' THEN
+        RAISE EXCEPTION 'expected SQL 1.3 before packaging, got %', version;
+    END IF;
+END
+$check$;
+
+CREATE TABLE package_state AS
+SELECT pgp_sym_encrypt_bytea(convert_to('package upgrade payload', 'UTF8'), 'package-pw') AS ciphertext,
+       digest(convert_to('package upgrade payload', 'UTF8'), 'sha256') AS digest;
+SQL
+
+stop_cluster
+echo "installing $package_name $package_version"
+case $manager in
+deb)
+    "${sudo[@]}" env DEBIAN_FRONTEND=noninteractive dpkg -i "$package" >/dev/null
+    installed_version=$(dpkg-query -W -f='${Version}' "$package_name")
+    installed_status=$(dpkg-query -W -f='${Status}' "$package_name")
+    [[ $installed_version == "$package_version" ]] ||
+        fail "installed version is $installed_version, expected $package_version"
+    [[ $installed_status == "install ok installed" ]] ||
+        fail "package state is '$installed_status'"
+    ;;
+rpm)
+    "${sudo[@]}" rpm -Uvh --replacefiles --replacepkgs --nodeps "$package" >/dev/null
+    installed_version=$("${sudo[@]}" rpm -q --qf '%{VERSION}-%{RELEASE}' "$package_name" 2>/dev/null || true)
+    [[ $installed_version == "$package_version" ]] ||
+        fail "installed version is '${installed_version:-missing}', expected $package_version"
+    ;;
+esac
+
+if [[ $bridge -eq 1 ]]; then
+    sync_bridge
+fi
+
+for file in "${package_files[@]}"; do
+    check_owner "$file"
+done
+
+start_cluster
+echo "upgrading SQL 1.3 -> 2.3 with the packaged extension"
+psql_run -d "$db" -v fixture_root="$fixtures" <<'SQL'
+ALTER EXTENSION pgcrypto UPDATE TO '2.3';
+
+SELECT set_config('app.fixture_root', :'fixture_root', false);
+
+DO $check$
+DECLARE
+    version text;
+    functions integer;
+    old_state record;
+    payload bytea := convert_to('package upgrade payload', 'UTF8');
+    verified bytea;
+    is_trusted boolean;
+    is_valid boolean;
+    status text;
+    can_sign boolean;
+    signed bytea;
+BEGIN
+    SELECT extversion INTO version FROM pg_extension WHERE extname = 'pgcrypto';
+    IF version <> '2.3' THEN
+        RAISE EXCEPTION 'expected SQL 2.3 after upgrade, got %', version;
+    END IF;
+
+    SELECT count(*) INTO functions
+    FROM pg_proc p
+    JOIN pg_depend d ON d.objid = p.oid AND d.classid = 'pg_proc'::regclass
+    WHERE d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pgcrypto')
+      AND d.refclassid = 'pg_extension'::regclass
+      AND d.deptype = 'e'
+      AND p.pronamespace = (SELECT extnamespace FROM pg_extension WHERE extname = 'pgcrypto');
+    IF functions <> 62 THEN
+        RAISE EXCEPTION 'expected 62 functions after upgrade, got %', functions;
+    END IF;
+
+    SELECT * INTO old_state FROM package_state;
+    IF pgp_sym_decrypt_bytea(old_state.ciphertext, 'package-pw') <> payload THEN
+        RAISE EXCEPTION 'old symmetric ciphertext did not decrypt after package upgrade';
+    END IF;
+    IF old_state.digest <> digest(payload, 'sha256') THEN
+        RAISE EXCEPTION 'digest stored before the package upgrade changed';
+    END IF;
+
+    verified := pgp_verify_bytea(
+        pg_read_binary_file(current_setting('app.fixture_root') || '/lifecycle-control.bin'),
+        pg_read_binary_file(current_setting('app.fixture_root') || '/lifecycle-control.pub.gpg'),
+        timestamptz '2025-01-01 01:00:00+00',
+        ARRAY['295F44C997A36054D83CEF79F0834C7C7C189CF7']);
+    IF verified <> convert_to(E'lifecycle payload lifecycle-control\n', 'UTF8') THEN
+        RAISE EXCEPTION 'packaged verify API returned the wrong payload';
+    END IF;
+
+    SELECT s.trusted, s.valid, s.status, s.can_sign
+      INTO is_trusted, is_valid, status, can_sign
+      FROM pgp_key_status(
+          pg_read_binary_file(current_setting('app.fixture_root') || '/lifecycle-control.pub.gpg'),
+          timestamptz '2025-01-01 01:00:00+00',
+          ARRAY['295F44C997A36054D83CEF79F0834C7C7C189CF7']) s
+     WHERE NOT s.is_subkey;
+    IF NOT is_trusted OR NOT is_valid OR status <> 'valid' OR NOT can_sign THEN
+        RAISE EXCEPTION 'packaged pgp_key_status returned an unexpected row';
+    END IF;
+
+    signed := pgp_sign_bytea(
+        'package smoke'::bytea,
+        pg_read_binary_file(current_setting('app.fixture_root') || '/rsa2048.sec.gpg'),
+        '', '', now());
+    IF pgp_verify_bytea(
+        signed,
+        pg_read_binary_file(current_setting('app.fixture_root') || '/rsa2048.pub.gpg'),
+        now() + interval '1 minute',
+        ARRAY['24D2D21FBCA29D6043DAB8E59D7B090BFF9D67F9']) <> 'package smoke'::bytea THEN
+        RAISE EXCEPTION 'packaged sign/verify round-trip failed';
+    END IF;
+END
+$check$;
+
+DO $check$
+DECLARE
+    msg text;
+    state text;
+BEGIN
+    BEGIN
+        PERFORM pgp_verify_bytea(
+            pg_read_binary_file(current_setting('app.fixture_root') || '/lifecycle-control.bin'),
+            pg_read_binary_file(current_setting('app.fixture_root') || '/lifecycle-control.pub.gpg'),
+            timestamptz '2025-01-01 01:00:00+00',
+            ARRAY['not-a-fingerprint']);
+        RAISE EXCEPTION 'expected malformed-anchor error';
+    EXCEPTION WHEN OTHERS THEN
+        GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT, state = RETURNED_SQLSTATE;
+        IF state <> '22023' OR msg <> 'Malformed trust anchor "not-a-fingerprint"' THEN
+            RAISE EXCEPTION 'unexpected malformed-anchor error %: %', state, msg;
+        END IF;
+    END;
+    BEGIN
+        PERFORM pgp_verify_bytea(
+            pg_read_binary_file(current_setting('app.fixture_root') || '/lifecycle-control.bin'),
+            pg_read_binary_file(current_setting('app.fixture_root') || '/lifecycle-control.pub.gpg'),
+            timestamptz '2025-01-01 01:00:00+00',
+            ARRAY[]::text[]);
+        RAISE EXCEPTION 'expected untrusted-key error';
+    EXCEPTION WHEN OTHERS THEN
+        GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT, state = RETURNED_SQLSTATE;
+        IF state <> '39000' OR msg <> 'Key is not trusted' THEN
+            RAISE EXCEPTION 'unexpected untrusted-key error %: %', state, msg;
+        END IF;
+    END;
+END
+$check$;
+SQL
+
+# Exercise fresh 2.3 and direct frozen-version upgrades to 2.3 using the
+# package-installed scripts.
+psql_run -d postgres -c "CREATE DATABASE $paths_db" >/dev/null
+echo "checking fresh 2.3 and direct 1.4/2.0/2.1/2.2 -> 2.3 upgrades with the packaged extension"
+psql_run -d "$paths_db" -v fixture_root="$fixtures" <<'SQL'
+CREATE FUNCTION pg_temp.assert_extension(
+    expected_version text, expected_functions integer, expect_key_status boolean
+) RETURNS void LANGUAGE plpgsql AS $fn$
+DECLARE
+    version text;
+    functions integer;
+    expected_key_status integer := CASE WHEN expect_key_status THEN 1 ELSE 0 END;
+    key_status integer;
+BEGIN
+    SELECT extversion INTO version FROM pg_extension WHERE extname = 'pgcrypto';
+    IF version IS DISTINCT FROM expected_version THEN
+        RAISE EXCEPTION 'expected SQL %, got %', expected_version, version;
+    END IF;
+
+    SELECT count(*) INTO functions
+    FROM pg_proc p
+    JOIN pg_depend d ON d.objid = p.oid AND d.classid = 'pg_proc'::regclass
+    WHERE d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pgcrypto')
+      AND d.refclassid = 'pg_extension'::regclass
+      AND d.deptype = 'e'
+      AND p.pronamespace = (SELECT extnamespace FROM pg_extension WHERE extname = 'pgcrypto');
+    IF functions <> expected_functions THEN
+        RAISE EXCEPTION 'SQL % has % functions, expected %', expected_version, functions, expected_functions;
+    END IF;
+
+    SELECT count(*) INTO key_status
+    FROM pg_proc p
+    JOIN pg_depend d ON d.objid = p.oid AND d.classid = 'pg_proc'::regclass
+    WHERE d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pgcrypto')
+      AND d.refclassid = 'pg_extension'::regclass
+      AND d.deptype = 'e'
+      AND p.pronamespace = (SELECT extnamespace FROM pg_extension WHERE extname = 'pgcrypto')
+      AND p.proname = 'pgp_key_status';
+    IF key_status <> expected_key_status THEN
+        RAISE EXCEPTION 'SQL % pgp_key_status count is %, expected %',
+            expected_version, key_status, expected_key_status;
+    END IF;
+END
+$fn$;
+
+CREATE FUNCTION pg_temp.assert_signing_21() RETURNS void LANGUAGE plpgsql AS $fn$
+DECLARE
+    verified bytea;
+BEGIN
+    verified := pgp_verify_bytea(
+        pgp_sign_bytea(
+            'package sign'::bytea,
+            pg_read_binary_file(current_setting('app.fixture_root') || '/rsa2048.sec.gpg')),
+        pg_read_binary_file(current_setting('app.fixture_root') || '/rsa2048.pub.gpg'));
+    IF verified <> 'package sign'::bytea THEN
+        RAISE EXCEPTION '2.1 signing round-trip failed';
+    END IF;
+END
+$fn$;
+
+CREATE FUNCTION pg_temp.assert_lifecycle_22() RETURNS void LANGUAGE plpgsql AS $fn$
+DECLARE
+    verified bytea;
+BEGIN
+    verified := pgp_verify_bytea(
+        pg_read_binary_file(current_setting('app.fixture_root') || '/lifecycle-control.bin'),
+        pg_read_binary_file(current_setting('app.fixture_root') || '/lifecycle-control.pub.gpg'),
+        timestamptz '2025-01-01 01:00:00+00',
+        ARRAY['295F44C997A36054D83CEF79F0834C7C7C189CF7']);
+    IF verified <> convert_to(E'lifecycle payload lifecycle-control\n', 'UTF8') THEN
+        RAISE EXCEPTION '2.2 lifecycle verification failed';
+    END IF;
+END
+$fn$;
+
+CREATE FUNCTION pg_temp.assert_key_status_23() RETURNS void LANGUAGE plpgsql AS $fn$
+DECLARE
+    is_trusted boolean;
+    is_valid boolean;
+    status text;
+    can_sign boolean;
+BEGIN
+    SELECT s.trusted, s.valid, s.status, s.can_sign
+      INTO is_trusted, is_valid, status, can_sign
+      FROM pgp_key_status(
+          pg_read_binary_file(current_setting('app.fixture_root') || '/lifecycle-control.pub.gpg'),
+          timestamptz '2025-01-01 01:00:00+00',
+          ARRAY['295F44C997A36054D83CEF79F0834C7C7C189CF7']) s
+     WHERE NOT s.is_subkey;
+    IF NOT is_trusted OR NOT is_valid OR status <> 'valid' OR NOT can_sign THEN
+        RAISE EXCEPTION '2.3 key-status introspection returned an unexpected row';
+    END IF;
+END
+$fn$;
+
+SELECT set_config('app.fixture_root', :'fixture_root', false);
+
+-- Fresh default install (2.3).
+CREATE EXTENSION pgcrypto;
+SELECT pg_temp.assert_extension('2.3', 62, true);
+SELECT pg_temp.assert_signing_21();
+SELECT pg_temp.assert_lifecycle_22();
+SELECT pg_temp.assert_key_status_23();
+DROP EXTENSION pgcrypto;
+
+-- Direct 2.2 -> 2.3 upgrade.
+CREATE EXTENSION pgcrypto VERSION '2.2';
+SELECT pg_temp.assert_extension('2.2', 61, false);
+SELECT pg_temp.assert_lifecycle_22();
+ALTER EXTENSION pgcrypto UPDATE TO '2.3';
+SELECT pg_temp.assert_extension('2.3', 62, true);
+SELECT pg_temp.assert_key_status_23();
+DROP EXTENSION pgcrypto;
+
+-- Direct 1.4 -> 2.3 upgrade (runs 1.4 -> 2.0 -> 2.1 -> 2.2 -> 2.3).
+CREATE EXTENSION pgcrypto VERSION '1.4';
+SELECT pg_temp.assert_extension('1.4', 37, false);
+DO $check$
+BEGIN
+    IF fips_mode() THEN
+        RAISE EXCEPTION 'fips_mode() unexpectedly true without OpenSSL';
+    END IF;
+END
+$check$;
+ALTER EXTENSION pgcrypto UPDATE TO '2.3';
+SELECT pg_temp.assert_extension('2.3', 62, true);
+SELECT pg_temp.assert_signing_21();
+SELECT pg_temp.assert_lifecycle_22();
+SELECT pg_temp.assert_key_status_23();
+DROP EXTENSION pgcrypto;
+
+-- Direct 2.1 -> 2.3 upgrade (runs 2.1 -> 2.2 -> 2.3).
+CREATE EXTENSION pgcrypto VERSION '2.1';
+SELECT pg_temp.assert_extension('2.1', 53, false);
+SELECT pg_temp.assert_signing_21();
+ALTER EXTENSION pgcrypto UPDATE TO '2.3';
+SELECT pg_temp.assert_extension('2.3', 62, true);
+SELECT pg_temp.assert_key_status_23();
+DROP EXTENSION pgcrypto;
+
+-- Direct 2.0 -> 2.3 upgrade (runs 2.0 -> 2.1 -> 2.2 -> 2.3).
+CREATE EXTENSION pgcrypto VERSION '2.0';
+SELECT pg_temp.assert_extension('2.0', 37, false);
+DO $check$
+DECLARE
+    expected text := 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
+BEGIN
+    IF encode(digest('abc', 'sha256'), 'hex') <> expected THEN
+        RAISE EXCEPTION 'digest() failed at SQL 2.0';
+    END IF;
+END
+$check$;
+ALTER EXTENSION pgcrypto UPDATE TO '2.3';
+SELECT pg_temp.assert_extension('2.3', 62, true);
+SELECT pg_temp.assert_signing_21();
+SELECT pg_temp.assert_lifecycle_22();
+SELECT pg_temp.assert_key_status_23();
+DROP EXTENSION pgcrypto;
+SQL
+
+if [[ $remove -eq 1 ]]; then
+    stop_cluster
+    echo "removing $package_name"
+    case $manager in
+    deb)
+        "${sudo[@]}" env DEBIAN_FRONTEND=noninteractive dpkg --purge "$package_name" >/dev/null
+        ;;
+    rpm)
+        "${sudo[@]}" rpm -e "$package_name" >/dev/null
+        ;;
+    esac
+    for file in "${package_files[@]}"; do
+        check_removed "$file"
+    done
+    case $manager in
+    deb)
+        if dpkg-query -W -f='${Status}' "$package_name" 2>/dev/null |
+            grep -q 'install ok installed'; then
+            fail "$package_name is still installed after purge"
+        fi
+        ;;
+    rpm)
+        if rpm -q "$package_name" >/dev/null 2>&1; then
+            fail "$package_name is still installed after rpm -e"
+        fi
+        ;;
+    esac
+    if [[ $bridge -eq 1 ]]; then
+        cleanup_bridge
+    fi
+fi
+
+echo "package upgrade verified: $package_name $package_version (contrib takeover, SQL 1.3 -> 2.3 and direct 1.4/2.0/2.1/2.2/fresh 2.3, 62 functions, old ciphertext and digest preserved$([[ $remove -eq 1 ]] && printf ', clean removal'))"

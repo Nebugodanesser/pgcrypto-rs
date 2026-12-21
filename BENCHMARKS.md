@@ -2,7 +2,10 @@
 
 `scripts/benchmark.sh` measures `digest()` and `hmac()` on the Rust
 implementation (`public.*`) and on contrib (`ref.*`) in the same server
-process, so both sides pay the same SQL and PL/pgSQL loop overhead.
+process, so both sides pay the same SQL and PL/pgSQL loop overhead. It also
+measures `pgp_key_status()` (SQL 2.3, extension-only, so no contrib column)
+on keyrings made of 1, 16, 64, 256 and 1024 concatenated copies of the
+committed `lifecycle-control` public key block.
 
 Methodology:
 
@@ -13,7 +16,14 @@ Methodology:
 - three runs per server, median reported; numbers are from one host and are
   illustrative rather than a guarantee;
 - both implementations are loaded in the same session (`LOAD
-  'pgcrypto_contrib'; LOAD 'pgcrypto';`), as in the differential harness.
+  'pgcrypto_contrib'; LOAD 'pgcrypto';`), as in the differential harness;
+- for `pgp_key_status()`, each keyring block is 240 bytes (actual keyring up
+  to 245,760 bytes), `at_time` is `2025-01-01 01:00:00+00`, the trust anchor
+  is the control primary fingerprint `295F44C9...7C7C189CF7`, and all rows
+  are counted and accumulated to keep the work live. Iterations are
+  `1000 / blocks` (minimum 10) after one untimed validation call, so every
+  keyring size runs for a comparable wall time; the same three-run median is
+  reported in microseconds per returned row.
 
 Environment: Ubuntu 22.04 (jammy), Linux 6.8, Intel Core i5-4590 (4th
 generation Core, 4 vCPU VM, 3.30 GHz, no SHA-NI), 7.8 GiB RAM, Rust 1.100.1,
@@ -52,6 +62,21 @@ PostgreSQL 19.0 and 17.12 from PGDG, OpenSSL 3.0.2 for contrib.
 | hmac      | sha512     | 1 MiB   |        100 |       474.3 |         590.8 |    0.80 |     474.3 |         590.8 |
 | hmac      | sha256     | 32 B    |    100,000 |     645,648.7 |     468,307.3 |    1.38 |      19.7 |          14.3 |
 
+### `pgp_key_status()` keyring scaling (PostgreSQL 19.0, SQL 2.3)
+
+| keyring blocks | rows per call | iterations | median seconds | median µs/row |
+| -------------: | ------------: | ---------: | -------------: | ------------: |
+|              1 |             1 |      1,000 |          0.086 |          86.1 |
+|             16 |            16 |         62 |          0.066 |          66.2 |
+|             64 |            64 |         15 |          0.063 |          65.1 |
+|            256 |           256 |         10 |          0.166 |          64.9 |
+|          1,024 |         1,024 |         10 |          0.667 |          65.1 |
+
+The single-block row includes the fixed per-call parsing and SQL overhead;
+by 16 blocks the cost is dominated by per-block validation and converges at
+about 65 µs/row, scaling linearly from 16 to 1,024 blocks with no
+super-linear blow-up.
+
 ## Summary
 
 - For small inputs (32 bytes) the Rust extension is 1.4–1.8× faster: the
@@ -61,5 +86,8 @@ PostgreSQL 19.0 and 17.12 from PGDG, OpenSSL 3.0.2 for contrib.
   SHA-1, SHA-2 and HMAC (0.47–0.81×) because OpenSSL uses hand-written
   assembly on this CPU; BLAKE2b and SHA-3 are at parity (0.96–0.97×). The
   pure-Rust build has no C or OpenSSL dependency, which is the trade-off.
+- `pgp_key_status()` costs roughly 65 µs per keyring block/row at large
+  keyring sizes (≈15k rows/s on this host), with a ~20 µs fixed per-call
+  overhead visible only for single-block keyrings.
 - These are single-threaded measurements; PostgreSQL parallel query and
   multiple backends scale both implementations equally.

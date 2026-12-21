@@ -264,7 +264,9 @@ where contrib supports the same feature.
 - [!] Brainpool P256r1/P384r1/P512r1: rPGP reports them as unsupported, so
       they stay rejected until upstream support lands
 - [ ] RFC 9580 v6 keys (X25519, X448, Ed25519, Ed448): rPGP supports the
-      primitives, but contrib has no v6 keys to be compatible with
+      primitives, but contrib has no v6 keys to be compatible with; planned
+      as additive extension-only work in `docs/rfc9580-v6.md` (not part of
+      frozen SQL 2.0–2.3)
 
 ### SQL versions (M7) — done
 
@@ -758,6 +760,37 @@ post-quantum algorithms and PostgreSQL 20 remain out of scope for 1.x.
       PostgreSQL 15–19. This leaves RFC 9580 v6 keys and PostgreSQL 20 support
       as the remaining roadmap items.
 
+## Future plan — RFC 9580 v6 (planned, not started)
+
+Detailed staged plan: `docs/rfc9580-v6.md`. Out of scope for frozen 1.x SQL
+`2.0`–`2.3`; any future work is additive and extension-only. rPGP 0.22.1
+already supports v6 keys/signatures, PKESK/SKESK v6, SEIPDv2/AEAD, Argon2 and
+SHA-3, but the local V4 parser, trust anchors (`[u8; 20]` / 40-hex), lifecycle
+logic and PKESK v3/CFB encryption must be extended. GnuPG follows LibrePGP v5
+rather than RFC 9580 v6, so v6 interop is limited to Sequoia/rPGP/OpenPGP.js.
+
+- [ ] Stage 0: decide additive SQL contract/trust-anchor rules, generate
+      Sequoia/rPGP v6 fixtures and RFC 9580 vectors, document in
+      `tests/keys/README.md`; leave frozen SQL scripts untouched.
+- [ ] Stage 1: read-only v6 parsing, 64-hex fingerprints/key IDs,
+      `pgp_key_id()`/`pgp_key_status()`, 64-hex trust anchors in a new
+      additive API, v6 fuzz target (lowest-risk first step).
+- [ ] Stage 2: v6 signature verification (salted signatures, version/issuer
+      matching, lifecycle rules), Sequoia/rPGP interop; preserve v4 GnuPG
+      tests.
+- [ ] Stage 3: v6 signing with protected/unprotected keys, direct-key-only
+      keys and signing subkeys; non-deterministic signature tests.
+- [ ] Stage 4: PKESK v6, SKESK v6, SEIPDv2 with AEAD/HKDF; preserve V4 and
+      contrib-compatible encryption byte-for-byte; dedicated fuzz/soak tests.
+- [ ] Stage 5: protected v6 secret keys (Argon2/AEAD) and zeroization.
+- [ ] Stage 6: full v4 differential regression on PG 15–19, v6 vectors/interop,
+      docs, package upgrade tests and release of the additive SQL version(s).
+- Priority: deferred until after PostgreSQL 20 support unless there is
+  concrete demand for v6 interop; ship read-only parsing/status before
+  verification/signing, and treat v6 encryption as a separate high-risk stage.
+  RFC 9980 post-quantum algorithms are a separate effort, not part of this
+  plan.
+
 ## Cross-version verification
 
 - [x] Local `cargo pgrx test` on PG 17 and PG 19
@@ -784,6 +817,8 @@ post-quantum algorithms and PostgreSQL 20 remain out of scope for 1.x.
 - [x] M7: SQL install/upgrade scripts (`pgcrypto--1.3`, `--1.4`, `--1.4--2.0`), docs
 - [x] M8: contrib regression parity — GUC, `debug=1` notices, RSA session-key error
 - [ ] PG20 support after pgrx adds it (expected 2027)
+- [ ] RFC 9580 v6 support: staged additive plan in `docs/rfc9580-v6.md`
+      (deferred until after PG20 unless concrete v6 interop demand appears)
 
 ## Upstream / blockers
 

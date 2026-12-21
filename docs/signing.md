@@ -412,7 +412,9 @@ public, with `Unsupported signing algorithm`. DSA key generation/signing is
 obsolete in modern OpenPGP and is not implemented.
 
 Out of scope for 2.1: RFC 9580 v6 keys (X25519/X448/Ed25519/Ed448 v6),
-Brainpool curves, post-quantum algorithms, and any encryption changes. SHA-1
+Brainpool curves, post-quantum algorithms, and any encryption changes. RFC 9580
+v6 is planned as additive extension-only work; see
+[rfc9580-v6.md](rfc9580-v6.md). SHA-1
 signatures are accepted **on verification only** for old messages; signing
 with SHA-1 is rejected as an unsupported digest (`22023`).
 

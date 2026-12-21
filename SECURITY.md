@@ -236,4 +236,5 @@ suite and in `scripts/differential-pgp.sh`.
   defect-finding aid, not a proof of safety.
 - Brainpool curves stay unsupported until rPGP accepts them, rather than
   pulling in a second cryptography stack. RFC 9580 v6 keys and post-quantum
-  algorithms are out of scope for 1.x.
+  algorithms are out of scope for 1.x; v6 is tracked as a staged additive plan
+  in [docs/rfc9580-v6.md](docs/rfc9580-v6.md).

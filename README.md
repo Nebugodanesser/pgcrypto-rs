@@ -636,8 +636,11 @@ supported target.
   not needed for M1.
 - **RFC 9580 v6 keys** (X25519, X448, Ed25519, Ed448), Brainpool curves and
   post-quantum algorithms: deliberately out of scope for the 1.x signing API
-  (2.1/2.2/2.3), which operates on V4 keys and NIST/Ed25519 curves. The primitives
-  for some v6 schemes exist in rPGP if v6 becomes a compatibility requirement.
+  (2.1/2.2/2.3), which operates on V4 keys and NIST/Ed25519 curves. The
+  primitives for some v6 schemes exist in rPGP; v6 is planned as additive,
+  extension-only work in [docs/rfc9580-v6.md](docs/rfc9580-v6.md) and will not
+  change the frozen SQL contracts. GnuPG follows LibrePGP v5 rather than
+  RFC 9580 v6, so v6 interop is limited to Sequoia/rPGP/OpenPGP.js.
 - **FIPS mode**: impossible by design without OpenSSL. `fips_mode()` returns
   `false` and the `fips` GUC setting behaves like `on`; this is documented
   behaviour rather than a bug.

@@ -4,11 +4,20 @@
 
 ### Testing, packages and documentation
 
+- Exported contrib's legacy C entry-point names (`pg_digest`, `pg_hmac`,
+  `pgp_sym_encrypt_bytea`, `pgp_sym_decrypt_bytea`, the public-key PGP
+  functions, `pg_armor`, `pg_crypt`, `pg_gen_salt*`, `pg_random_*` and their
+  `pg_finfo_*` records) as aliases to the pgrx-generated wrappers in
+  `src/compat.rs`. Existing `pg_proc` rows created by distro contrib's SQL
+  `1.3`/`1.4` scripts bind those bare names, so databases keep working after a
+  package takeover and before `ALTER EXTENSION pgcrypto UPDATE` (and for frozen
+  rows left untouched by an upgrade). The frozen SQL contracts are unchanged.
 - Added `scripts/test-package-upgrade.sh`, which installs a real `.deb` or
-  `.rpm` over distro contrib `pgcrypto`, verifies package ownership, upgrades
-  SQL `1.3` to `2.3` while preserving old ciphertext/digests, exercises fresh
-  `2.3` and direct `1.4`/`2.0`/`2.1`/`2.2 -> 2.3` upgrades through the packaged
-  scripts and APIs, and verifies clean removal with `--remove`.
+  `.rpm` over distro contrib `pgcrypto`, verifies package ownership, exercises
+  the legacy contrib C symbols on SQL `1.3` before upgrading to `2.3` while
+  preserving old ciphertext/digests, exercises fresh `2.3` and direct
+  `1.4`/`2.0`/`2.1`/`2.2 -> 2.3` upgrades through the packaged scripts and
+  APIs, and verifies clean removal with `--remove`.
 - Release workflow now stages distro contrib files and runs the package
   takeover/upgrade/removal test for both `.deb` and `.rpm` on PostgreSQL 15–19
   (on tags and manual dispatch), alongside the existing package-content checks

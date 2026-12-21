@@ -10,8 +10,10 @@
 # The package type is detected from the suffix (.deb or .rpm).  A throwaway
 # cluster on a local socket is created at SQL 1.3 before the package is
 # installed; it stores symmetric ciphertext and a digest, stops, then restarts
-# after the package takes over contrib's pgcrypto files.  The old data must
-# still decrypt and match, and the new signing and key-status APIs must work.
+# after the package takes over contrib's pgcrypto files.  The legacy contrib C
+# entry points must remain callable on the unchanged 1.3 catalogue, the old
+# data must still decrypt and match, and the new signing and key-status APIs
+# must work after the upgrade.
 # Additional databases exercise fresh 2.3 and direct 1.4, 2.0, 2.1 and 2.2
 # upgrades to 2.3.  Every payload file in the package is checked for ownership
 # and, with --remove, for clean removal.
@@ -225,6 +227,7 @@ socket=$tmp/socket
 log=$tmp/postgres.log
 fixtures=$tmp/fixtures
 db=pgcrypto_package_upgrade
+default_db=pgcrypto_package_contrib_default
 paths_db=pgcrypto_package_paths
 port=${PGCRYPTO_TEST_PORT:-55434}
 cluster_running=0
@@ -369,18 +372,36 @@ if [[ -n ${PGCRYPTO_CONTRIB_ROOT:-} ]]; then
             exit 1
         }
     done
+    if ! grep -q "'pg_digest'" "$contrib_13"; then
+        echo "error: $contrib_13 is not contrib's script" >&2
+        echo "       extract the distro postgresql package and point PGCRYPTO_CONTRIB_ROOT at it" >&2
+        exit 1
+    fi
     "${sudo[@]}" install -d -m 0755 "$pkg_lib" "$pkg_ext"
+    "${sudo[@]}" rm -f "$pkg_ext"/pgcrypto.control "$pkg_ext"/pgcrypto--*.sql
     "${sudo[@]}" install -m 0755 "$contrib_lib" "$pkg_lib/pgcrypto.so"
     "${sudo[@]}" install -m 0644 "$contrib_control" "$pkg_ext/pgcrypto.control"
-    "${sudo[@]}" install -m 0644 "$contrib_13" "$pkg_ext/pgcrypto--1.3.sql"
+    shopt -s nullglob
+    for script in "$contrib$sharedir/extension"/pgcrypto--*.sql; do
+        "${sudo[@]}" install -m 0644 "$script" "$pkg_ext/$(basename -- "$script")"
+    done
+    shopt -u nullglob
 elif [[ $bridge -eq 1 ]]; then
     for file in "$system_lib" "$system_ext/pgcrypto.control" "$system_ext/pgcrypto--1.3.sql"; do
         [[ -f $file ]] || fail "missing $file; install PostgreSQL contrib pgcrypto or set PGCRYPTO_CONTRIB_ROOT"
     done
+    if ! grep -q "'pg_digest'" "$system_ext/pgcrypto--1.3.sql"; then
+        fail "$system_ext/pgcrypto--1.3.sql is not contrib's script; install distro contrib pgcrypto or set PGCRYPTO_CONTRIB_ROOT"
+    fi
     "${sudo[@]}" install -d -m 0755 "$pkg_lib" "$pkg_ext"
+    "${sudo[@]}" rm -f "$pkg_ext"/pgcrypto.control "$pkg_ext"/pgcrypto--*.sql
     "${sudo[@]}" install -m 0755 "$system_lib" "$pkg_lib/pgcrypto.so"
     "${sudo[@]}" install -m 0644 "$system_ext/pgcrypto.control" "$pkg_ext/pgcrypto.control"
-    "${sudo[@]}" install -m 0644 "$system_ext/pgcrypto--1.3.sql" "$pkg_ext/pgcrypto--1.3.sql"
+    shopt -s nullglob
+    for script in "$system_ext"/pgcrypto--*.sql; do
+        "${sudo[@]}" install -m 0644 "$script" "$pkg_ext/$(basename -- "$script")"
+    done
+    shopt -u nullglob
 fi
 
 if [[ $bridge -eq 1 ]]; then
@@ -391,11 +412,22 @@ fi
     fail "missing $system_ext/pgcrypto.control; install PostgreSQL contrib pgcrypto or set PGCRYPTO_CONTRIB_ROOT"
 [[ -f "$system_ext/pgcrypto--1.3.sql" ]] ||
     fail "missing $system_ext/pgcrypto--1.3.sql; install PostgreSQL contrib pgcrypto or set PGCRYPTO_CONTRIB_ROOT"
+if ! grep -q "'pg_digest'" "$system_ext/pgcrypto--1.3.sql"; then
+    fail "$system_ext/pgcrypto--1.3.sql is not contrib's script; install distro contrib pgcrypto or set PGCRYPTO_CONTRIB_ROOT"
+fi
+contrib_default_version=$(sed -n \
+    "s/^default_version[[:space:]]*=[[:space:]]*'\([^']*\)'.*/\1/p" \
+    "$pkg_control")
+[[ -n $contrib_default_version ]] ||
+    fail "could not read contrib's default_version from $pkg_control"
 
 echo "creating a SQL 1.3 cluster with $($pg_config --version)"
 "${pg_run[@]}" "$bindir/initdb" -D "$data" -A trust -U postgres --no-locale --encoding=UTF8 >/dev/null
 start_cluster
 psql_run -d postgres -c "CREATE DATABASE $db" >/dev/null
+if [[ $contrib_default_version != 1.3 ]]; then
+    psql_run -d postgres -c "CREATE DATABASE $default_db" >/dev/null
+fi
 psql_run -d "$db" <<'SQL'
 CREATE EXTENSION pgcrypto VERSION '1.3';
 
@@ -414,6 +446,31 @@ CREATE TABLE package_state AS
 SELECT pgp_sym_encrypt_bytea(convert_to('package upgrade payload', 'UTF8'), 'package-pw') AS ciphertext,
        digest(convert_to('package upgrade payload', 'UTF8'), 'sha256') AS digest;
 SQL
+if [[ $contrib_default_version != 1.3 ]]; then
+    psql_run -d "$default_db" -v expected_version="$contrib_default_version" <<'SQL'
+SELECT set_config('app.expected_version', :'expected_version', false);
+CREATE EXTENSION pgcrypto;
+
+DO $check$
+DECLARE
+    version text;
+BEGIN
+    SELECT extversion INTO version FROM pg_extension WHERE extname = 'pgcrypto';
+    IF version <> current_setting('app.expected_version', true) THEN
+        RAISE EXCEPTION 'expected contrib default SQL %, got %',
+            current_setting('app.expected_version', true), version;
+    END IF;
+    IF fips_mode() THEN
+        RAISE EXCEPTION 'fips_mode() unexpectedly true without OpenSSL';
+    END IF;
+END
+$check$;
+
+CREATE TABLE package_state AS
+SELECT pgp_sym_encrypt_bytea(convert_to('package default payload', 'UTF8'), 'package-pw') AS ciphertext,
+       digest(convert_to('package default payload', 'UTF8'), 'sha256') AS digest;
+SQL
+fi
 
 stop_cluster
 echo "installing $package_name $package_version"
@@ -444,6 +501,132 @@ for file in "${package_files[@]}"; do
 done
 
 start_cluster
+echo "checking contrib function compatibility after package takeover"
+psql_run -d "$db" -v fixture_root="$fixtures" <<'SQL'
+SELECT set_config('app.fixture_root', :'fixture_root', false);
+
+DO $check$
+DECLARE
+    payload bytea := convert_to('package compat payload', 'UTF8');
+    text_payload text := 'package compat text';
+    digest_expected bytea := decode('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad', 'hex');
+    key bytea := convert_to('0123456789abcdef', 'UTF8');
+    iv bytea := decode('00112233445566778899aabbccddeeff', 'hex');
+    pub bytea := pg_read_binary_file(current_setting('app.fixture_root') || '/rsa2048.pub.gpg');
+    sec bytea := pg_read_binary_file(current_setting('app.fixture_root') || '/rsa2048.sec.gpg');
+    old_state record;
+    ct bytea;
+    key_id text;
+    header_key text;
+    header_value text;
+    version text;
+BEGIN
+    SELECT extversion INTO version FROM pg_extension WHERE extname = 'pgcrypto';
+    IF version <> '1.3' THEN
+        RAISE EXCEPTION 'expected SQL 1.3 during takeover check, got %', version;
+    END IF;
+
+    SELECT * INTO old_state FROM package_state;
+    IF pgp_sym_decrypt_bytea(old_state.ciphertext, 'package-pw') <>
+        convert_to('package upgrade payload', 'UTF8') THEN
+        RAISE EXCEPTION 'old symmetric ciphertext did not decrypt after package takeover';
+    END IF;
+    IF old_state.digest <> digest(convert_to('package upgrade payload', 'UTF8'), 'sha256') THEN
+        RAISE EXCEPTION 'digest stored before package takeover changed';
+    END IF;
+    IF digest('abc', 'sha256') <> digest_expected OR
+        digest(convert_to('abc', 'UTF8'), 'sha256') <> digest_expected THEN
+        RAISE EXCEPTION 'contrib digest compatibility symbol failed';
+    END IF;
+    IF hmac(text_payload, 'key', 'sha256') <>
+        hmac(convert_to(text_payload, 'UTF8'), convert_to('key', 'UTF8'), 'sha256') THEN
+        RAISE EXCEPTION 'contrib hmac compatibility symbol failed';
+    END IF;
+    IF crypt('package-pw', gen_salt('bf', 4)) NOT LIKE '$2%' OR
+        crypt('package-pw', gen_salt('md5')) NOT LIKE '$1$%' THEN
+        RAISE EXCEPTION 'contrib crypt/gen_salt compatibility symbols failed';
+    END IF;
+    IF encrypt(payload, key, 'aes-cbc') IS NULL OR
+        decrypt(encrypt(payload, key, 'aes-cbc'), key, 'aes-cbc') <> payload OR
+        decrypt_iv(encrypt_iv(payload, key, iv, 'aes-cbc'), key, iv, 'aes-cbc') <> payload THEN
+        RAISE EXCEPTION 'contrib cipher compatibility symbols failed';
+    END IF;
+    IF dearmor(armor(payload)) <> payload THEN
+        RAISE EXCEPTION 'contrib armor/dearmor compatibility symbols failed';
+    END IF;
+    SELECT h.key, h.value INTO header_key, header_value
+      FROM pgp_armor_headers(armor(payload, ARRAY['Comment'], ARRAY['compat'])) AS h
+     WHERE h.key = 'Comment';
+    IF header_value IS DISTINCT FROM 'compat' THEN
+        RAISE EXCEPTION 'contrib armor headers compatibility symbols failed';
+    END IF;
+    key_id := pgp_key_id(pub);
+    IF key_id <> '80D0F0E1A2F8AC9D' THEN
+        RAISE EXCEPTION 'contrib pgp_key_id compatibility symbol returned %', key_id;
+    END IF;
+    IF octet_length(gen_random_bytes(16)) <> 16 OR gen_random_uuid() IS NULL THEN
+        RAISE EXCEPTION 'contrib random compatibility symbols failed';
+    END IF;
+
+    ct := pgp_sym_encrypt(text_payload, 'package-pw');
+    IF pgp_sym_decrypt(ct, 'package-pw') <> text_payload THEN
+        RAISE EXCEPTION 'contrib pgp_sym_encrypt/decrypt text symbols failed';
+    END IF;
+    ct := pgp_sym_encrypt(text_payload, 'package-pw', 'cipher-algo=aes256');
+    IF pgp_sym_decrypt(ct, 'package-pw', '') <> text_payload THEN
+        RAISE EXCEPTION 'contrib symmetric text options symbols failed';
+    END IF;
+    ct := pgp_sym_encrypt_bytea(payload, 'package-pw');
+    IF pgp_sym_decrypt_bytea(ct, 'package-pw') <> payload THEN
+        RAISE EXCEPTION 'contrib pgp_sym_encrypt/decrypt bytea symbols failed';
+    END IF;
+    ct := pgp_sym_encrypt_bytea(payload, 'package-pw', 'cipher-algo=aes256');
+    IF pgp_sym_decrypt_bytea(ct, 'package-pw', '') <> payload THEN
+        RAISE EXCEPTION 'contrib symmetric bytea options symbols failed';
+    END IF;
+
+    ct := pgp_pub_encrypt(text_payload, pub);
+    IF pgp_pub_decrypt(ct, sec) <> text_payload OR
+        pgp_pub_decrypt(ct, sec, '') <> text_payload OR
+        pgp_pub_decrypt(ct, sec, '', '') <> text_payload THEN
+        RAISE EXCEPTION 'contrib pgp_pub_encrypt/decrypt text symbols failed';
+    END IF;
+    ct := pgp_pub_encrypt_bytea(payload, pub);
+    IF pgp_pub_decrypt_bytea(ct, sec) <> payload OR
+        pgp_pub_decrypt_bytea(ct, sec, '') <> payload OR
+        pgp_pub_decrypt_bytea(ct, sec, '', '') <> payload THEN
+        RAISE EXCEPTION 'contrib pgp_pub_encrypt/decrypt bytea symbols failed';
+    END IF;
+    ct := pgp_pub_encrypt(text_payload, pub, 'cipher-algo=aes256');
+    IF pgp_pub_decrypt(ct, sec, '', '') <> text_payload THEN
+        RAISE EXCEPTION 'contrib pgp_pub_encrypt text options symbols failed';
+    END IF;
+    ct := pgp_pub_encrypt_bytea(payload, pub, 'cipher-algo=aes256');
+    IF pgp_pub_decrypt_bytea(ct, sec, '', '') <> payload THEN
+        RAISE EXCEPTION 'contrib pgp_pub_encrypt bytea options symbols failed';
+    END IF;
+END
+$check$;
+SQL
+if [[ $contrib_default_version != 1.3 ]]; then
+    psql_run -d "$default_db" <<'SQL'
+DO $check$
+DECLARE
+    old_state record;
+BEGIN
+    SELECT * INTO old_state FROM package_state;
+    IF fips_mode() THEN
+        RAISE EXCEPTION 'fips_mode() unexpectedly true after package takeover';
+    END IF;
+    IF pgp_sym_decrypt_bytea(old_state.ciphertext, 'package-pw') <>
+        convert_to('package default payload', 'UTF8') THEN
+        RAISE EXCEPTION 'default contrib database ciphertext did not decrypt after package takeover';
+    END IF;
+END
+$check$;
+SQL
+fi
+
 echo "upgrading SQL 1.3 -> 2.3 with the packaged extension"
 psql_run -d "$db" -v fixture_root="$fixtures" <<'SQL'
 ALTER EXTENSION pgcrypto UPDATE TO '2.3';
@@ -555,6 +738,33 @@ BEGIN
 END
 $check$;
 SQL
+if [[ $contrib_default_version != 1.3 ]]; then
+    psql_run -d "$default_db" <<'SQL'
+ALTER EXTENSION pgcrypto UPDATE TO '2.3';
+DO $check$
+DECLARE
+    version text;
+    old_state record;
+BEGIN
+    SELECT extversion INTO version FROM pg_extension WHERE extname = 'pgcrypto';
+    IF version <> '2.3' THEN
+        RAISE EXCEPTION 'expected SQL 2.3 after contrib default upgrade, got %', version;
+    END IF;
+    IF fips_mode() THEN
+        RAISE EXCEPTION 'fips_mode() unexpectedly true after upgrade';
+    END IF;
+    SELECT * INTO old_state FROM package_state;
+    IF pgp_sym_decrypt_bytea(old_state.ciphertext, 'package-pw') <>
+        convert_to('package default payload', 'UTF8') THEN
+        RAISE EXCEPTION 'default contrib database ciphertext did not decrypt after upgrade';
+    END IF;
+    IF old_state.digest <> digest(convert_to('package default payload', 'UTF8'), 'sha256') THEN
+        RAISE EXCEPTION 'default contrib database digest changed after upgrade';
+    END IF;
+END
+$check$;
+SQL
+fi
 
 # Exercise fresh 2.3 and direct frozen-version upgrades to 2.3 using the
 # package-installed scripts.

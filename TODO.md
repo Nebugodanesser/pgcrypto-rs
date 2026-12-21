@@ -725,6 +725,14 @@ post-quantum algorithms and PostgreSQL 20 remain out of scope for 1.x.
       run the package test with `--remove` for both `.rpm` and `.deb` on every
       supported PostgreSQL major (tag or manual dispatch), preserving the
       package-content checks and throwaway-cluster `.deb` smoke test.
+- [x] Add `src/compat.rs` legacy contrib C entry-point aliases (`pg_digest`,
+      `pgp_sym_encrypt_bytea`, `pgp_key_id_w`, `pg_armor`, `pg_crypt`,
+      `pg_random_*`, `pg_finfo_*`, ...) dispatching to pgrx wrappers, so
+      databases created by distro contrib SQL `1.3`/`1.4` work after package
+      takeover and before `ALTER EXTENSION UPDATE`; validate all 24 symbols in
+      the package takeover test and reject a non-contrib
+      `PGCRYPTO_CONTRIB_ROOT`. Confirmed local `.deb` and `.rpm` tests with
+      `--remove` against fresh distro contrib PG19 scripts.
 - [x] Extend `scripts/benchmark.sh` with `pgp_key_status()` scaling over
       keyrings of 1, 16, 64, 256 and 1,024 concatenated lifecycle-control key
       blocks (up to 245,760 bytes), validating row counts and accumulating

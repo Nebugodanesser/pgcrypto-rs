@@ -580,6 +580,16 @@ without contrib `pgcrypto`. The distribution packages take over those file
 names for the selected PostgreSQL major; see
 [Distribution packages](#distribution-packages) below.
 
+When a package takes over an existing contrib installation, databases created
+with contrib's SQL `1.3` or `1.4` scripts still have `pg_proc` rows referring to
+contrib's bare C entry points (`pg_digest`, `pgp_sym_encrypt_bytea`,
+`pgp_key_id_w`, ...). The shared library exports those legacy names and their
+`pg_finfo_*` records as aliases to the Rust implementations, so applications
+continue to work immediately after package replacement, before
+`ALTER EXTENSION pgcrypto UPDATE`, and for frozen rows that an upgrade leaves
+unchanged. The frozen SQL signatures are not modified; the package upgrade test
+exercises these symbols against real distro contrib scripts.
+
 ### CVE-2026-14663 and `ignore-cipher-failure`
 
 CVE-2026-14663 affects OpenSSL-backed contrib: when OpenSSL is configured
@@ -723,10 +733,13 @@ PGCRYPTO_CONTRIB_ROOT=/path/to/distro-contrib \
 ```
 
 `PGCRYPTO_CONTRIB_ROOT` points at staged distro contrib `pgcrypto.control`,
-`pgcrypto--1.3.sql` and `pgcrypto.so`; it is optional when the server already
-has contrib installed. The script accepts `.deb` or `.rpm`, tests a SQL `1.3`
-cluster created before installation, and restores any temporarily bridged
-system files on exit.
+`pgcrypto--1.3.sql`, the other contrib SQL scripts and `pgcrypto.so`; it is
+optional when the server already has contrib installed. The script rejects a
+staged root whose `pgcrypto--1.3.sql` does not call contrib's `pg_digest`
+symbol, so an accidental staging of the Rust package scripts cannot mask a
+takeover failure. It accepts `.deb` or `.rpm`, tests a SQL `1.3` and, when
+contrib's default is `1.4`, a default-version cluster created before
+installation, and restores any temporarily bridged system files on exit.
 
 The metadata lives in `[package.metadata.deb]` and `[package.metadata.rpm]`
 in `Cargo.toml`:

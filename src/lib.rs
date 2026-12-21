@@ -11,6 +11,7 @@ pub extern "C-unwind" fn _PG_init() {
 }
 
 mod armor;
+mod compat;
 mod crypt;
 mod digest;
 mod error;

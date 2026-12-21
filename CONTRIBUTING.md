@@ -42,10 +42,13 @@ Package and upgrade changes also need package-level coverage. Build packages
 with `scripts/package.sh` and run `scripts/test-package-upgrade.sh --remove`
 (root or passwordless sudo required) against each format; `.github/workflows/
 release.yml` runs it for both `.deb` and `.rpm` across PostgreSQL 15–19. It
-tests contrib takeover/ownership, SQL `1.3 -> 2.3`, direct `1.4`/`2.0`/`2.1`/
+tests contrib takeover/ownership, legacy contrib C symbols before
+`ALTER EXTENSION UPDATE`, SQL `1.3 -> 2.3`, direct `1.4`/`2.0`/`2.1`/
 `2.2 -> 2.3`, fresh `2.3`, packaged signing/key-status behavior and clean
-removal. When changing lifecycle/trust behavior or fixtures, keep
-`docs/signing.md`, `tests/keys/README.md` and the runnable examples in
+removal. `src/compat.rs` holds the legacy contrib C symbol aliases required by
+pre-existing `pg_proc` rows; keep them in sync with any new SQL bindings when
+touching frozen scripts. When changing lifecycle/trust behavior or fixtures,
+keep `docs/signing.md`, `tests/keys/README.md` and the runnable examples in
 `docs/lifecycle-cookbook.md` aligned.
 
 Pure Rust unit tests live in `#[test]` functions; keep them free of PostgreSQL

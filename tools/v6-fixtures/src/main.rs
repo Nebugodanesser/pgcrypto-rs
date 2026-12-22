@@ -12,6 +12,7 @@
 
 use std::{
     fs,
+    num::NonZeroU32,
     path::{Path, PathBuf},
 };
 
@@ -28,8 +29,8 @@ use pgp::{
     },
     ser::Serialize,
     types::{
-        CompressionAlgorithm, KeyDetails, KeyVersion, PacketHeaderVersion, Password, S2kParams,
-        SigningKey, Tag, Timestamp,
+        CompressionAlgorithm, ExpirationDuration, KeyDetails, KeyVersion, PacketHeaderVersion,
+        Password, RevocationKey, RevocationKeyClass, S2kParams, SigningKey, Tag, Timestamp,
     },
 };
 use rand::SeedableRng;
@@ -52,6 +53,13 @@ struct FixtureSpec {
     encryption_subkey: Option<EncryptionKind>,
     uid: Option<&'static str>,
     protected: bool,
+    self_sig_created_offset: u32,
+    primary_expires_in: Option<u32>,
+    subkey_expires_in: Option<u32>,
+    primary_revoked_offset: Option<u32>,
+    subkey_revoked_offset: Option<u32>,
+    designated_revoker: bool,
+    foreign_revocation: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -110,6 +118,13 @@ fn main() {
             encryption_subkey: Some(EncryptionKind::X25519),
             uid: Some("PGCRYPTO V6 Ed25519+X25519 <v6-ed25519@example.invalid>"),
             protected: false,
+            self_sig_created_offset: 0,
+            primary_expires_in: None,
+            subkey_expires_in: None,
+            primary_revoked_offset: None,
+            subkey_revoked_offset: None,
+            designated_revoker: false,
+            foreign_revocation: false,
         },
         FixtureSpec {
             stem: "ed25519-x25519-v6-protected",
@@ -121,6 +136,13 @@ fn main() {
             encryption_subkey: Some(EncryptionKind::X25519),
             uid: Some("PGCRYPTO V6 Protected <v6-protected@example.invalid>"),
             protected: true,
+            self_sig_created_offset: 0,
+            primary_expires_in: None,
+            subkey_expires_in: None,
+            primary_revoked_offset: None,
+            subkey_revoked_offset: None,
+            designated_revoker: false,
+            foreign_revocation: false,
         },
         FixtureSpec {
             stem: "ed25519-x25519-v6-direct",
@@ -132,6 +154,13 @@ fn main() {
             encryption_subkey: Some(EncryptionKind::X25519),
             uid: None,
             protected: false,
+            self_sig_created_offset: 0,
+            primary_expires_in: None,
+            subkey_expires_in: None,
+            primary_revoked_offset: None,
+            subkey_revoked_offset: None,
+            designated_revoker: false,
+            foreign_revocation: false,
         },
         FixtureSpec {
             stem: "ed25519-x25519-v6-signsub",
@@ -143,6 +172,13 @@ fn main() {
             encryption_subkey: Some(EncryptionKind::X25519),
             uid: Some("PGCRYPTO V6 Signing Subkey <v6-signsub@example.invalid>"),
             protected: false,
+            self_sig_created_offset: 0,
+            primary_expires_in: None,
+            subkey_expires_in: None,
+            primary_revoked_offset: None,
+            subkey_revoked_offset: None,
+            designated_revoker: false,
+            foreign_revocation: false,
         },
         FixtureSpec {
             stem: "ed448-x448-v6",
@@ -154,6 +190,157 @@ fn main() {
             encryption_subkey: Some(EncryptionKind::X448),
             uid: Some("PGCRYPTO V6 Ed448+X448 <v6-ed448@example.invalid>"),
             protected: false,
+            self_sig_created_offset: 0,
+            primary_expires_in: None,
+            subkey_expires_in: None,
+            primary_revoked_offset: None,
+            subkey_revoked_offset: None,
+            designated_revoker: false,
+            foreign_revocation: false,
+        },
+        FixtureSpec {
+            stem: "ed25519-x25519-v6-sha384",
+            seed: 0x5636_0006,
+            primary: PrimaryKind::Ed25519,
+            hash: HashAlgorithm::Sha384,
+            primary_can_sign: true,
+            signing_subkey: false,
+            encryption_subkey: Some(EncryptionKind::X25519),
+            uid: Some("PGCRYPTO V6 SHA-384 <v6-sha384@example.invalid>"),
+            protected: false,
+            self_sig_created_offset: 0,
+            primary_expires_in: None,
+            subkey_expires_in: None,
+            primary_revoked_offset: None,
+            subkey_revoked_offset: None,
+            designated_revoker: false,
+            foreign_revocation: false,
+        },
+        FixtureSpec {
+            stem: "ed25519-x25519-v6-no-active-selfsig",
+            seed: 0x5636_0007,
+            primary: PrimaryKind::Ed25519,
+            hash: HashAlgorithm::Sha256,
+            primary_can_sign: true,
+            signing_subkey: false,
+            encryption_subkey: Some(EncryptionKind::X25519),
+            uid: None,
+            protected: false,
+            self_sig_created_offset: 3_600,
+            primary_expires_in: None,
+            subkey_expires_in: None,
+            primary_revoked_offset: None,
+            subkey_revoked_offset: None,
+            designated_revoker: false,
+            foreign_revocation: false,
+        },
+        FixtureSpec {
+            stem: "ed25519-x25519-v6-expired-key",
+            seed: 0x5636_0008,
+            primary: PrimaryKind::Ed25519,
+            hash: HashAlgorithm::Sha256,
+            primary_can_sign: true,
+            signing_subkey: false,
+            encryption_subkey: Some(EncryptionKind::X25519),
+            uid: Some("PGCRYPTO V6 Expired Key <v6-expired-key@example.invalid>"),
+            protected: false,
+            self_sig_created_offset: 0,
+            primary_expires_in: Some(86_400),
+            subkey_expires_in: None,
+            primary_revoked_offset: None,
+            subkey_revoked_offset: None,
+            designated_revoker: false,
+            foreign_revocation: false,
+        },
+        FixtureSpec {
+            stem: "ed25519-x25519-v6-expired-subkey",
+            seed: 0x5636_0009,
+            primary: PrimaryKind::Ed25519,
+            hash: HashAlgorithm::Sha256,
+            primary_can_sign: true,
+            signing_subkey: false,
+            encryption_subkey: Some(EncryptionKind::X25519),
+            uid: None,
+            protected: false,
+            self_sig_created_offset: 0,
+            primary_expires_in: None,
+            subkey_expires_in: Some(86_400),
+            primary_revoked_offset: None,
+            subkey_revoked_offset: None,
+            designated_revoker: false,
+            foreign_revocation: false,
+        },
+        FixtureSpec {
+            stem: "ed25519-x25519-v6-revoked-key",
+            seed: 0x5636_000a,
+            primary: PrimaryKind::Ed25519,
+            hash: HashAlgorithm::Sha256,
+            primary_can_sign: true,
+            signing_subkey: false,
+            encryption_subkey: Some(EncryptionKind::X25519),
+            uid: None,
+            protected: false,
+            self_sig_created_offset: 0,
+            primary_expires_in: None,
+            subkey_expires_in: None,
+            primary_revoked_offset: Some(7_200),
+            subkey_revoked_offset: None,
+            designated_revoker: false,
+            foreign_revocation: false,
+        },
+        FixtureSpec {
+            stem: "ed25519-x25519-v6-revoked-subkey",
+            seed: 0x5636_000b,
+            primary: PrimaryKind::Ed25519,
+            hash: HashAlgorithm::Sha256,
+            primary_can_sign: true,
+            signing_subkey: false,
+            encryption_subkey: Some(EncryptionKind::X25519),
+            uid: None,
+            protected: false,
+            self_sig_created_offset: 0,
+            primary_expires_in: None,
+            subkey_expires_in: None,
+            primary_revoked_offset: None,
+            subkey_revoked_offset: Some(7_200),
+            designated_revoker: false,
+            foreign_revocation: false,
+        },
+        FixtureSpec {
+            stem: "ed25519-x25519-v6-designated-revoker",
+            seed: 0x5636_000c,
+            primary: PrimaryKind::Ed25519,
+            hash: HashAlgorithm::Sha256,
+            primary_can_sign: true,
+            signing_subkey: false,
+            encryption_subkey: Some(EncryptionKind::X25519),
+            uid: None,
+            protected: false,
+            self_sig_created_offset: 0,
+            primary_expires_in: None,
+            subkey_expires_in: None,
+            primary_revoked_offset: None,
+            subkey_revoked_offset: None,
+            designated_revoker: true,
+            foreign_revocation: false,
+        },
+        FixtureSpec {
+            stem: "ed25519-x25519-v6-foreign-revocation",
+            seed: 0x5636_000d,
+            primary: PrimaryKind::Ed25519,
+            hash: HashAlgorithm::Sha256,
+            primary_can_sign: true,
+            signing_subkey: false,
+            encryption_subkey: Some(EncryptionKind::X25519),
+            uid: None,
+            protected: false,
+            self_sig_created_offset: 0,
+            primary_expires_in: None,
+            subkey_expires_in: None,
+            primary_revoked_offset: None,
+            subkey_revoked_offset: None,
+            designated_revoker: false,
+            foreign_revocation: true,
         },
     ];
 
@@ -240,9 +427,11 @@ fn generate_fixture(spec: FixtureSpec) -> Result<Generated> {
     primary_flags.set_certify(true);
     primary_flags.set_sign(spec.primary_can_sign);
 
+    let direct_created =
+        Timestamp::from_secs(CREATED_AT + spec.self_sig_created_offset);
     let mut config = SignatureConfig::v6(&mut rng, SignatureType::Key, primary_alg, spec.hash)?;
     config.hashed_subpackets = vec![
-        Subpacket::regular(SubpacketData::SignatureCreationTime(created))?,
+        Subpacket::regular(SubpacketData::SignatureCreationTime(direct_created))?,
         Subpacket::regular(SubpacketData::PreferredSymmetricAlgorithms(smallvec![
             SymmetricKeyAlgorithm::AES256,
             SymmetricKeyAlgorithm::AES192,
@@ -264,8 +453,78 @@ fn generate_fixture(spec: FixtureSpec) -> Result<Generated> {
             (SymmetricKeyAlgorithm::AES128, AeadAlgorithm::Ocb),
         ]))?,
     ];
+    if let Some(seconds) = spec.primary_expires_in {
+        config.hashed_subpackets.push(Subpacket::regular(
+            SubpacketData::KeyExpirationTime(ExpirationDuration::from_secs(
+                NonZeroU32::new(seconds).expect("non-zero expiration"),
+            )),
+        )?);
+    }
+    if spec.designated_revoker {
+        config.hashed_subpackets.push(Subpacket::regular(
+            SubpacketData::RevocationKey(RevocationKey::new(
+                RevocationKeyClass::Default,
+                primary_alg,
+                &[0x42; 20],
+            )),
+        )?);
+    }
     let direct_signature =
         config.sign_key(&primary_sec, &Password::empty(), primary_sec.public_key())?;
+
+    let mut revocation_signatures = Vec::new();
+    if spec.foreign_revocation {
+        // A revocation issued by a different key. rPGP's verify_bindings()
+        // deliberately rejects non-self revocations, so this fixture skips
+        // that self-check: the point is to exercise fail-closed handling when
+        // the revocation target cannot be verified.
+        let mut other_rng = ChaCha8Rng::seed_from_u64(0x5636_0FFF);
+        let other_alg = KeyType::Ed25519.to_alg();
+        let (other_pub_params, other_secret_params) =
+            KeyType::Ed25519.generate(&mut other_rng)?;
+        let other_inner = packet::PubKeyInner::new(
+            KeyVersion::V6,
+            other_alg,
+            created,
+            None,
+            other_pub_params,
+        )?;
+        let other_pub = packet::PublicKey::from_inner(other_inner)?;
+        let other_sec = packet::SecretKey::new(other_pub, other_secret_params)?;
+        let mut config = SignatureConfig::v6(
+            &mut rng,
+            SignatureType::KeyRevocation,
+            other_alg,
+            spec.hash,
+        )?;
+        config.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(created))?,
+            Subpacket::regular(SubpacketData::IssuerFingerprint(other_sec.fingerprint()))?,
+        ];
+        revocation_signatures.push(config.sign_key(
+            &other_sec,
+            &Password::empty(),
+            primary_sec.public_key(),
+        )?);
+    }
+    if let Some(offset) = spec.primary_revoked_offset {
+        let rev_created = Timestamp::from_secs(CREATED_AT + offset);
+        let mut config = SignatureConfig::v6(
+            &mut rng,
+            SignatureType::KeyRevocation,
+            primary_alg,
+            spec.hash,
+        )?;
+        config.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(rev_created))?,
+            Subpacket::regular(SubpacketData::IssuerFingerprint(primary_sec.fingerprint()))?,
+        ];
+        revocation_signatures.push(config.sign_key(
+            &primary_sec,
+            &Password::empty(),
+            primary_sec.public_key(),
+        )?);
+    }
 
     let users = match spec.uid {
         Some(uid_text) => {
@@ -277,10 +536,17 @@ fn generate_fixture(spec: FixtureSpec) -> Result<Generated> {
                 spec.hash,
             )?;
             config.hashed_subpackets = vec![
-                Subpacket::regular(SubpacketData::SignatureCreationTime(created))?,
+                Subpacket::regular(SubpacketData::SignatureCreationTime(direct_created))?,
                 Subpacket::regular(SubpacketData::IssuerFingerprint(primary_sec.fingerprint()))?,
                 Subpacket::regular(SubpacketData::IsPrimary(true))?,
             ];
+            if let Some(seconds) = spec.primary_expires_in {
+                config.hashed_subpackets.push(Subpacket::regular(
+                    SubpacketData::KeyExpirationTime(ExpirationDuration::from_secs(
+                        NonZeroU32::new(seconds).expect("non-zero expiration"),
+                    )),
+                )?);
+            }
             let sig = config.sign_certification(
                 &primary_sec,
                 primary_sec.public_key(),
@@ -303,6 +569,7 @@ fn generate_fixture(spec: FixtureSpec) -> Result<Generated> {
             spec.hash,
             true,
             false,
+            spec.subkey_expires_in,
         )?);
     }
     if let Some(encryption) = spec.encryption_subkey {
@@ -314,16 +581,37 @@ fn generate_fixture(spec: FixtureSpec) -> Result<Generated> {
             spec.hash,
             false,
             true,
+            spec.subkey_expires_in,
         )?);
     }
 
     let mut signed_subkeys = Vec::new();
     for (mut subkey, signature) in subkeys {
+        let mut signatures = vec![signature];
+        if let Some(offset) = spec.subkey_revoked_offset {
+            let rev_created = Timestamp::from_secs(CREATED_AT + offset);
+            let mut config = SignatureConfig::v6(
+                &mut rng,
+                SignatureType::SubkeyRevocation,
+                primary_alg,
+                spec.hash,
+            )?;
+            config.hashed_subpackets = vec![
+                Subpacket::regular(SubpacketData::SignatureCreationTime(rev_created))?,
+                Subpacket::regular(SubpacketData::IssuerFingerprint(primary_sec.fingerprint()))?,
+            ];
+            signatures.push(config.sign_subkey_binding(
+                &primary_sec,
+                primary_sec.public_key(),
+                &Password::empty(),
+                subkey.public_key(),
+            )?);
+        }
         if spec.protected {
             let s2k = S2kParams::new_default(&mut rng, KeyVersion::V6);
             subkey.set_password_with_s2k(&Password::from(PASSPHRASE), s2k)?;
         }
-        signed_subkeys.push(SignedSecretSubKey::new(subkey, vec![signature]));
+        signed_subkeys.push(SignedSecretSubKey::new(subkey, signatures));
     }
     if spec.protected {
         let s2k = S2kParams::new_default(&mut rng, KeyVersion::V6);
@@ -332,15 +620,24 @@ fn generate_fixture(spec: FixtureSpec) -> Result<Generated> {
 
     let secret = SignedSecretKey::new(
         primary_sec,
-        SignedKeyDetails::new(vec![], vec![direct_signature], users, vec![]),
+        SignedKeyDetails::new(
+            revocation_signatures,
+            vec![direct_signature],
+            users,
+            vec![],
+        ),
         vec![],
         signed_subkeys,
     );
 
     // Verify our own output using rPGP before writing anything.
-    secret.verify_bindings()?;
+    if !spec.foreign_revocation {
+        secret.verify_bindings()?;
+    }
     let public = secret.to_public_key();
-    public.verify_bindings()?;
+    if !spec.foreign_revocation {
+        public.verify_bindings()?;
+    }
 
     let primary_fpr = secret.primary_key.fingerprint();
     let primary_key_id = secret.primary_key.legacy_key_id();
@@ -382,6 +679,7 @@ fn build_subkey(
     hash: HashAlgorithm,
     can_sign: bool,
     can_encrypt: bool,
+    expires_in: Option<u32>,
 ) -> Result<(packet::SecretSubkey, packet::Signature)> {
     let alg = key_type.to_alg();
     let (pub_params, secret_params) = key_type.generate(&mut *rng)?;
@@ -423,6 +721,13 @@ fn build_subkey(
         Subpacket::regular(SubpacketData::KeyFlags(flags))?,
         Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint()))?,
     ];
+    if let Some(seconds) = expires_in {
+        binding.hashed_subpackets.push(Subpacket::regular(
+            SubpacketData::KeyExpirationTime(ExpirationDuration::from_secs(
+                NonZeroU32::new(seconds).expect("non-zero expiration"),
+            )),
+        )?);
+    }
     if let Some(embedded) = embedded {
         binding
             .hashed_subpackets

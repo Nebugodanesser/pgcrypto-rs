@@ -148,6 +148,7 @@ pub(crate) fn pgp(err: crate::pgp::Error) -> ! {
         Error::Argument => "Illegal argument to function",
         Error::KeyTooBig => "Key was too big",
         Error::NotV4Key => "Only V4 key packets are supported",
+        Error::NotV6Key => "Only V6 key packets are supported",
         Error::UnknownPubAlgo => "Unknown public-key encryption algorithm",
         Error::MultipleKeys => "Several keys given - pgcrypto does not handle keyring",
         Error::NoUsableKey => "No encryption key found",

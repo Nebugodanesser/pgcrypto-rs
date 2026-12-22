@@ -18,6 +18,7 @@ mkdir -p \
     "$corpus/detached_signature" \
     "$corpus/parse_key_block" \
     "$corpus/key_status" \
+    "$corpus/key_status_v6" \
     "$corpus/sym_decrypt" \
     "$corpus/pub_decrypt" \
     "$corpus/armor"
@@ -89,6 +90,40 @@ timestamps = [
 ]
 for pattern in ("lifecycle-*.pub.gpg", "lifecycle-*.sec.gpg"):
     for key in sorted((root / "tests" / "keys").glob(pattern)):
+        data = key.read_bytes()
+        for timestamp in timestamps:
+            seed = timestamp.to_bytes(8, "little", signed=True) + data
+            (out / f"{key.stem}-{timestamp}.seed").write_bytes(seed)
+PY
+
+# key_status_v6 uses the same 8-byte little-endian Unix time prefix followed by
+# a v6 key block. Seed every generated fixture around the v6 creation, future
+# self-signature, revocation and expiration boundaries.
+python3 - "$root" "$corpus/key_status_v6" <<'PY'
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+out = Path(sys.argv[2])
+base = 1_767_225_600
+timestamps = [
+    -1,
+    0,
+    base - 1,
+    base,
+    base + 3_600 - 1,
+    base + 3_600,
+    base + 7_200 - 1,
+    base + 7_200,
+    base + 8_640 - 1,
+    base + 8_640,
+    base + 86_400 - 1,
+    base + 86_400,
+    base + 86_400 + 1,
+    2**63 - 1,
+]
+for pattern in ("*.pub.gpg", "*.sec.gpg"):
+    for key in sorted((root / "tests" / "v6" / "generated").glob(pattern)):
         data = key.read_bytes()
         for timestamp in timestamps:
             seed = timestamp.to_bytes(8, "little", signed=True) + data

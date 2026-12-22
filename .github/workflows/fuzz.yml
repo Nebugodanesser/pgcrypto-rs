@@ -1,7 +1,7 @@
 name: Fuzz
 
-# Nightly libFuzzer run over the signing, key-status, decryption and armor
-# parsers. The stable CI workflow only compile-checks the targets; this
+# Nightly libFuzzer run over the signing, v4/v6 key-status, decryption and
+# armor parsers. The stable CI workflow only compile-checks the targets; this
 # workflow seeds the corpus from the committed fixtures, restores the previous
 # nightly corpus for each target and persists newly evolved inputs. Crashes
 # leave artifacts that are uploaded for triage.
@@ -38,6 +38,7 @@ jobs:
           - detached_signature
           - parse_key_block
           - key_status
+          - key_status_v6
           - sym_decrypt
           - pub_decrypt
           - armor

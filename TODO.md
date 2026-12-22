@@ -2,12 +2,16 @@
 
 Target: drop-in `pgcrypto` replacement, MIT, pure Rust where possible, pgrx 0.20.1,
 PostgreSQL 15–19, install/upgrade scripts `1.3`, `1.4`, `2.0`, `2.1`, `2.2`,
-`2.3`.
+`2.3`, `2.4`.
 Current release: `1.3.0` uses SQL version `2.3` (62 functions), adding the
 additive `pgp_key_status` key-status/introspection helper plus lifecycle
-hardening fixtures, tests and a `key_status` fuzz target. SQL `2.2` stays
-frozen at 61 functions, SQL `2.1` frozen at 53 lifecycle-blind functions and
-SQL `2.0` frozen at the 37-function contrib-compatible catalogue.
+hardening fixtures, tests and a `key_status` fuzz target. The working tree
+completes Stage 1 of the RFC 9580 v6 plan: SQL `2.4` (64 functions) adds
+read-only V6 key inspection (`pgp_key_id_v6`, `pgp_key_status_v6`) plus v6
+fixtures, tests and a `key_status_v6` fuzz target. SQL `2.3` stays frozen at
+62 functions, SQL `2.2` frozen at 61 functions, SQL `2.1` frozen at 53
+lifecycle-blind functions and SQL `2.0` frozen at the 37-function
+contrib-compatible catalogue.
 Released `1.1.0` uses SQL version `2.1` and adds the extension-only OpenPGP
 signing API. Released `1.1.1` is a security fix on SQL `2.1` that adds
 cryptographic key-binding validation; SQL `2.1` keeps the same 53 functions
@@ -760,7 +764,7 @@ post-quantum algorithms and PostgreSQL 20 remain out of scope for 1.x.
       PostgreSQL 15–19. This leaves RFC 9580 v6 keys and PostgreSQL 20 support
       as the remaining roadmap items.
 
-## Future plan — RFC 9580 v6 (Stage 0 complete; implementation deferred)
+## Future plan — RFC 9580 v6 (Stages 0–1 complete; Stages 2–6 deferred)
 
 Detailed staged plan: `docs/rfc9580-v6.md`. Out of scope for frozen 1.x SQL
 `2.0`–`2.3`; any future work is additive and extension-only. rPGP 0.22.1
@@ -780,9 +784,20 @@ rather than RFC 9580 v6, so v6 interop is limited to Sequoia/rPGP/OpenPGP.js.
       `tests/v6/README.md` (linked from `tests/keys/README.md`). `sq` was not
       installed locally, so RFC vectors provide the independent corpus and
       Sequoia cross-checks remain in Stages 2–3. Frozen SQL scripts untouched.
-- [ ] Stage 1: read-only v6 parsing, 64-hex fingerprints/key IDs,
-      `pgp_key_id()`/`pgp_key_status()`, 64-hex trust anchors in a new
-      additive API, v6 fuzz target (lowest-risk first step).
+- [x] Stage 1: read-only v6 parsing and lifecycle evaluation in
+      `src/pgp/key.rs`/`src/pgp/sign.rs` alongside untouched V4 paths; 32-byte
+      fingerprints, high-64-bit key IDs, Ed25519/X25519 + Ed448/X448,
+      SHA-256/SHA-384/SHA-512 (and SHA3-256/SHA3-512 where rPGP validates),
+      direct-key self-signatures, optional UID/subkey bindings, fail-closed
+      designated-revoker/foreign-revocation handling and strict 64-hex v6
+      anchors. Added frozen `sql/pgcrypto--2.3.sql` plus generated
+      `sql/pgcrypto--2.3--2.4.sql` with exactly `pgp_key_id_v6(bytea)` and
+      `pgp_key_status_v6(bytea, timestamptz, text[])` (62 -> 64 functions);
+      `pgcrypto.control` defaults to `2.4`. Added deterministic v6 lifecycle,
+      revocation, SHA-384 and foreign-revocation fixtures, unit and `pg_test`
+      coverage, `fuzz/fuzz_targets/key_status_v6.rs` plus seeds, upgraded
+      install/upgrade/package/release checks and docs. Frozen `2.0`–`2.3`
+      contracts remain unchanged and V4-only.
 - [ ] Stage 2: v6 signature verification (salted signatures, version/issuer
       matching, lifecycle rules), Sequoia/rPGP interop; preserve v4 GnuPG
       tests.
@@ -825,8 +840,9 @@ rather than RFC 9580 v6, so v6 interop is limited to Sequoia/rPGP/OpenPGP.js.
 - [x] M7: SQL install/upgrade scripts (`pgcrypto--1.3`, `--1.4`, `--1.4--2.0`), docs
 - [x] M8: contrib regression parity — GUC, `debug=1` notices, RSA session-key error
 - [ ] PG20 support after pgrx adds it (expected 2027)
-- [ ] RFC 9580 v6 support: staged additive plan in `docs/rfc9580-v6.md`
-      (deferred until after PG20 unless concrete v6 interop demand appears)
+- [ ] RFC 9580 v6 support: staged additive plan in `docs/rfc9580-v6.md`;
+      Stages 0–1 (SQL 2.4 read-only key inspection) are complete, Stages 2–6
+      are deferred until after PG20 unless concrete v6 interop demand appears
 
 ## Upstream / blockers
 

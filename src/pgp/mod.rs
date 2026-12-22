@@ -14,14 +14,17 @@ mod packet;
 mod pubkey;
 mod sign;
 
-pub(crate) use key::key_id;
+pub(crate) use key::{key_id, key_id_v6};
 pub(crate) use pubkey::{decrypt as pub_decrypt, encrypt as pub_encrypt};
 pub(crate) use sign::{
-    SignError, key_status, parse_trust_anchors, sign_detached, sign_detached_at, sign_message,
-    sign_message_at, verify_detached, verify_detached_at, verify_message, verify_message_at,
+    SignError, key_status, key_status_v6, parse_trust_anchors, parse_trust_anchors_v6,
+    sign_detached, sign_detached_at, sign_message, sign_message_at, verify_detached,
+    verify_detached_at, verify_message, verify_message_at,
 };
 #[cfg(feature = "fuzzing")]
-pub(crate) use sign::{fuzz_key_status, fuzz_parse_detached_signature, fuzz_parse_key_block};
+pub(crate) use sign::{
+    fuzz_key_status, fuzz_key_status_v6, fuzz_parse_detached_signature, fuzz_parse_key_block,
+};
 mod s2k;
 #[cfg(test)]
 mod vectors;
@@ -67,6 +70,8 @@ pub(crate) enum Error {
     KeyTooBig,
     /// `PXE_PGP_NOT_V4_KEYPKT`.
     NotV4Key,
+    /// The `_v6` API only accepts RFC 9580 v6 key packets.
+    NotV6Key,
     /// `PXE_PGP_UNKNOWN_PUBALGO`.
     UnknownPubAlgo,
     /// `PXE_PGP_MULTIPLE_KEYS`.

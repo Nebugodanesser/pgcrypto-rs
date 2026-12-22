@@ -8,7 +8,8 @@ as its server major is.
 
 | Extension | PostgreSQL | Supported |
 | --------- | ---------- | --------- |
-| 2.3       | 15 – 19    | yes (release 1.3.x) |
+| 2.4       | 15 – 19    | yes (current tree, read-only v6 key inspection) |
+| 2.3       | 15 – 19    | yes (release 1.3.x, frozen) |
 | 2.2       | 15 – 19    | yes (release 1.2.x, frozen) |
 | 2.1       | 15 – 19    | yes (release 1.1.x, frozen, lifecycle-blind) |
 | 2.0       | 15 – 19    | yes (release 1.0.x, frozen) |
@@ -21,9 +22,12 @@ can be upgraded in place. They do not select a different implementation.
 and adds the extension-only signing API while keeping the `2.0` objects
 intact; `2.2` is frozen at 61 functions, adding eight lifecycle-aware,
 explicit-time and explicit-trust overloads without changing the 2.0 or 2.1
-objects or attributes; `2.3` adds the single `pgp_key_status` introspection
-helper for 62 functions in total without changing any frozen 2.0, 2.1 or 2.2
-object.
+objects or attributes; `2.3` is frozen at 62 functions with the single
+`pgp_key_status` introspection helper; `2.4` adds exactly two read-only RFC
+9580 v6 key-inspection functions (`pgp_key_id_v6`, `pgp_key_status_v6`) for 64
+functions in total without changing any frozen 2.0, 2.1, 2.2 or 2.3 object.
+Frozen V4 functions stay strict V4 with 40-hex anchors; `_v6` functions are
+strict V6 with 64-hex anchors.
 
 ## Reporting a vulnerability
 
@@ -65,8 +69,9 @@ a superuser, read the server memory or the WAL can read keys and plaintext.
   argument of `pgp_sign*` / `pgp_sign_detached*`; signing arguments can also
   appear in query history and error reports.
 - **Signing expands the trusted code and key-handling surface.** The extension
-  SQL 2.1/2.2/2.3 API signs and verifies OpenPGP messages and detached signatures
-  with the supplied V4 keys. Before key selection or verification it validates
+  SQL 2.1/2.2/2.3 signing API signs and verifies OpenPGP messages and detached
+  signatures with the supplied V4 keys (SQL 2.4 adds only read-only v6 key
+  inspection). Before key selection or verification it validates
   the supplied key block cryptographically: primary self-signatures, user-ID
   and user-attribute certifications, subkey binding signatures and
   signing-subkey back-signatures must verify, unsigned or invalid components
@@ -126,6 +131,19 @@ a superuser, read the server memory or the WAL can read keys and plaintext.
   signature verification (or use the 2.2 verification functions). Secret key
   blocks are accepted without a password and secret material is never
   returned.
+- **V6 key inspection is read-only and explicitly separated in SQL 2.4.**
+  `pgp_key_id_v6(key)` and `pgp_key_status_v6(key, at_time, trust_anchors)`
+  accept V6 key blocks only; frozen V4 functions reject V6 input and V6
+  functions reject V4/V5 input. V6 trust anchors are strict 64-hex V6 primary
+  fingerprints, with the same trimming/case/NULL/empty-array/subkey-anchor
+  rules as V4, and `trusted` never changes lifecycle status. `pgp_key_status_v6`
+  validates direct-key self-signatures, optional User-ID certifications and
+  subkey bindings; keys without User IDs are valid when their direct-key
+  self-signature is active. Designated revokers, foreign revocations and
+  unverifiable revocation targets fail closed as `unsupported_revocation` with
+  all capabilities false and `expires_at`/`revoked_at` NULL. No v6 data
+  signature verification, signing, encryption or protected-secret-key
+  unlocking is exposed in SQL 2.4; those remain deferred Stages 2–6.
 - **SHA-1 is verification-only.** `pgp_sign*` and `pgp_sign_detached*` accept
   only `sha256`, `sha384` and `sha512`. Verification still accepts legacy
   SHA-1 signatures (and DSA keys in verify-only mode) for old OpenPGP data,
@@ -174,7 +192,8 @@ a superuser, read the server memory or the WAL can read keys and plaintext.
   upstream timing and implementation notes in its RustCrypto dependencies.
 - **Randomness** for the existing API comes from PostgreSQL's
   `pg_strong_random()`, the same source contrib uses; see the signing bullet
-  for how it is used by the 2.1/2.2/2.3 API.
+  for how it is used by the 2.1/2.2/2.3 API; SQL 2.4 v6 key inspection is
+  read-only and uses no randomness.
 
 ## CVE-2026-14663
 
@@ -222,7 +241,9 @@ suite and in `scripts/differential-pgp.sh`.
   verification (`detached_signature`), key-block parsing
   (`parse_key_block`), SQL 2.3 key-status evaluation (`key_status`, which
   sweeps all lifecycle fixtures around their timestamp boundaries and fuzzes
-  arbitrary key bytes plus `at_time`), symmetric and public-key decryption
+  arbitrary key bytes plus `at_time`), SQL 2.4 v6 key-status evaluation
+  (`key_status_v6` over generated v6 fixtures), symmetric and public-key
+  decryption
   (`sym_decrypt` and `pub_decrypt`, covering S2K, compression, MDC, RSA,
   ElGamal, ECDH and the option parser), and ASCII armor (`armor`), backed by
   feature-gated entry points in `pgcrypto::fuzz`. Stable CI compiles the

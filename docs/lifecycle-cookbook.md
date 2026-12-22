@@ -1,15 +1,22 @@
-# Lifecycle and trust cookbook (SQL 2.2 and 2.3)
+# Lifecycle and trust cookbook (SQL 2.2, 2.3 and 2.4)
 
 SQL 2.2 adds explicit-time, caller-supplied trust policy to signing and
-verification, and SQL 2.3 adds `pgp_key_status()` for read-only lifecycle
-introspection. This cookbook shows runnable examples for both versions using
-the deterministic GnuPG fixtures in `tests/keys/`:
+verification, SQL 2.3 adds `pgp_key_status()` for read-only lifecycle
+introspection, and SQL 2.4 adds the parallel `pgp_key_id_v6()` and
+`pgp_key_status_v6()` functions for RFC 9580 v6 keys. This cookbook shows
+runnable examples for the `pgp_key_status()` workflow using the deterministic
+GnuPG fixtures in `tests/keys/`, plus the parallel v6 inspection call using
+the fixtures in `tests/v6/`:
 
 - **SQL 2.2**: verify and sign with `at_time timestamptz` and
   `trust_anchors text[]`, enforce expiration and revocation boundaries, and
   understand the updated-key-block requirement.
 - **SQL 2.3**: interpret `pgp_key_status()` rows, status codes, capabilities,
   trust and timestamps, and build a safe authorization check.
+- **SQL 2.4**: inspect v6 key blocks with `pgp_key_id_v6()` and
+  `pgp_key_status_v6()`, using strict 64-hex v6 primary-fingerprint anchors;
+  the same status/reason semantics apply (v6 verification/signing remains
+  deferred).
 
 The complete API contract and error table are in
 [docs/signing.md](signing.md); the fixture generation commands and fingerprints
@@ -20,8 +27,9 @@ enforcement mechanism.
 ## Prerequisites and fixture setup
 
 The cookbook assumes PostgreSQL with the Rust `pgcrypto` extension installed at
-SQL version **2.3** (which includes all SQL 2.2 overloads and
-`pgp_key_status()`). Start `psql` in the repository checkout and run:
+SQL version **2.4** (which includes all SQL 2.2 overloads, `pgp_key_status()`
+and the additive SQL 2.4 v6 inspection functions). Start `psql` in the
+repository checkout and run:
 
 ```sh
 psql -d postgres
@@ -31,8 +39,8 @@ psql -d postgres
 \set fixture_root '/path/to/pgcrypto-rs/tests/keys'
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
--- Expected: 2.3. If an older extension is already installed, run:
--- ALTER EXTENSION pgcrypto UPDATE TO '2.3';
+-- Expected: 2.4. If an older extension is already installed, run:
+-- ALTER EXTENSION pgcrypto UPDATE TO '2.4';
 SELECT extversion FROM pg_extension WHERE extname = 'pgcrypto';
 
 CREATE TEMP TABLE cookbook_keys AS
@@ -480,6 +488,38 @@ Both rows report `trusted = false` and `status = 'valid'` because the anchor
 is a subkey fingerprint, not the primary fingerprint. Trusting the primary
 fingerprint makes both rows trusted without changing their lifecycle status.
 
+### V6 key inspection (SQL 2.4)
+
+The SQL 2.4 functions are V6-only and use the same status/reason codes and
+column layout, with 64-hex fingerprints and 16-hex key IDs. V4/V5 key blocks
+are rejected, and trust anchors must be strict 64-hex V6 primary fingerprints.
+The deterministic v6 fixtures in `tests/v6/generated/` use fixed timestamps
+(`T0 = 2026-01-01 00:00:00+00`), so their lifecycle rows are reproducible:
+
+```sql
+SELECT pgp_key_id_v6(pg_read_binary_file(
+    '/path/to/pgcrypto-rs/tests/v6/generated/ed25519-x25519-v6.pub.gpg'));
+-- EF17768708971326
+
+SELECT fingerprint, key_id, is_subkey, can_certify, can_sign,
+       can_encrypt, trusted, valid, status, reason
+FROM pgp_key_status_v6(
+    pg_read_binary_file('/path/to/pgcrypto-rs/tests/v6/generated/ed25519-x25519-v6.pub.gpg'),
+    timestamptz '2026-01-01 00:00:00+00',
+    ARRAY['D5DE8F51FE9FFD829FFA436F008FE0A8C0B0528E670FECDCB5F1C9B67BE9324D']
+);
+```
+
+The fixture exercises the direct-key self-signature-only path (no User ID) and
+returns the primary (`can_certify`, `can_sign`, key ID `D5DE8F51FE9FFD82`)
+followed by its X25519 encryption subkey (key ID `EF17768708971326`), both
+`trusted`, `valid`, and `status = 'valid'`. The other generated fixtures cover
+the same boundary, expiry, revocation, `no_valid_self_signature` and
+fail-closed `unsupported_revocation` outcomes as SQL 2.3. See
+[docs/rfc9580-v6.md](rfc9580-v6.md) and
+[tests/v6/README.md](../tests/v6/README.md) for fingerprints, timestamps and
+deferred Stages 2–6.
+
 ## 6. Safe authorization checks
 
 `pgp_key_status()` is an introspection/preflight tool, not an authorization
@@ -568,7 +608,7 @@ single `trusted` or `valid` row as permission for another block's signature.
 | SQLSTATE | Message | Trigger |
 | --- | --- | --- |
 | `22023` | `Invalid lifecycle time` | `at_time` is `infinity`, `-infinity` or unrepresentable |
-| `22023` | `Malformed trust anchor "<value>"` | anchor entry is not 40 hex characters (a `NULL` element reports `""`) |
+| `22023` | `Malformed trust anchor "<value>"` | anchor entry is not 40 hex characters for V4 (`2.2`/`2.3`) or 64 hex characters for `_v6` (`2.4`) (a `NULL` element reports `""`) |
 | `39000` | `Key is not trusted` | SQL 2.2 primary fingerprint is not in `trust_anchors` |
 | `39000` | `Key is not yet valid` | `at_time` is before primary or subkey creation |
 | `39000` | `Key has no valid self-signature` | no active verified self-signature at `at_time` |
@@ -579,7 +619,8 @@ single `trusted` or `valid` row as permission for another block's signature.
 | `39000` | `Signature has no creation time` | data signature has no creation-time subpacket |
 | `39000` | `Signature is not yet valid` | signature creation time is after `at_time` |
 | `39000` | `Signature has expired` | signature is at/after creation + signature expiration |
-| `39000` | `Corrupt key packet` | malformed/truncated key block or failed key-binding validation |
+| `39000` | `Corrupt key packet` | malformed/truncated key block, V4/V5 key passed to `pgp_key_status_v6`, or failed key-binding validation |
+| `39000` | `Only V6 key packets are supported` | V4/V5 key block passed to `pgp_key_id_v6` (2.4) |
 
-See [docs/signing.md](signing.md#errors) for the complete 2.1/2.2/2.3 error
-table, NULL handling rules and API signatures.
+See [docs/signing.md](signing.md#errors) for the complete 2.1/2.2/2.3/2.4
+error table, NULL handling rules and API signatures.

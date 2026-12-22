@@ -47,6 +47,10 @@ pub mod fuzz {
         crate::pgp::fuzz_key_status(key, at_time)
     }
 
+    pub fn key_status_v6(key: &[u8], at_time: i64) -> bool {
+        crate::pgp::fuzz_key_status_v6(key, at_time)
+    }
+
     pub fn sym_decrypt(data: &[u8], passphrase: &[u8], options: Option<&[u8]>, text_mode: bool) {
         let mut notice = |_message: &str| {};
         let _ = crate::pgp::sym_decrypt(data, passphrase, options, text_mode, &mut notice);
@@ -297,6 +301,13 @@ fn pgp_key_id(data: &[u8]) -> String {
         .as_text()
 }
 
+#[pg_extern(immutable, strict, parallel_safe)]
+fn pgp_key_id_v6(data: &[u8]) -> String {
+    pgp::key_id_v6(data)
+        .unwrap_or_else(|err| error::pgp(err))
+        .as_text()
+}
+
 fn pgp_pub_encrypt_inner(data: &[u8], key: &[u8], options: Option<&[u8]>, text: bool) -> Vec<u8> {
     let unicode = if text {
         pgp::unicode_mode(options).unwrap_or_else(|err| error::pgp(err))
@@ -533,6 +544,11 @@ fn trust_anchors_from_array<'a>(anchors: pgrx::datum::Array<'a, &'a str>) -> Vec
     pgp::parse_trust_anchors(values).unwrap_or_else(|err| error::signing(err))
 }
 
+fn trust_anchors_from_array_v6<'a>(anchors: pgrx::datum::Array<'a, &'a str>) -> Vec<[u8; 32]> {
+    let values: Vec<Option<&str>> = anchors.iter().collect();
+    pgp::parse_trust_anchors_v6(values).unwrap_or_else(|err| error::signing(err))
+}
+
 #[pg_extern(name = "pgp_verify", immutable, strict, parallel_safe)]
 fn pgp_verify_at<'a>(
     message: &[u8],
@@ -680,6 +696,59 @@ fn pgp_key_status<'a>(
     let at_time = timestamptz_to_unix_seconds(at_time);
     let anchors = trust_anchors_from_array(trust_anchors);
     let rows = pgp::key_status(key, at_time, &anchors)
+        .unwrap_or_else(|err| error::signing(err))
+        .into_iter()
+        .map(|row| {
+            (
+                row.fingerprint,
+                row.key_id,
+                row.primary_fingerprint,
+                row.is_subkey,
+                row.can_certify,
+                row.can_sign,
+                row.can_encrypt,
+                row.can_authenticate,
+                unix_seconds_to_timestamptz(row.created_at),
+                row.expires_at.map(unix_seconds_to_timestamptz),
+                row.revoked_at.map(unix_seconds_to_timestamptz),
+                row.trusted,
+                row.valid,
+                row.status.to_owned(),
+                row.reason.map(str::to_owned),
+            )
+        });
+    TableIterator::new(rows)
+}
+
+#[pg_extern(immutable, strict, parallel_safe)]
+#[allow(clippy::type_complexity)]
+fn pgp_key_status_v6<'a>(
+    key: &[u8],
+    at_time: pgrx::datum::TimestampWithTimeZone,
+    trust_anchors: pgrx::datum::Array<'a, &'a str>,
+) -> TableIterator<
+    'static,
+    (
+        name!(fingerprint, String),
+        name!(key_id, String),
+        name!(primary_fingerprint, String),
+        name!(is_subkey, bool),
+        name!(can_certify, bool),
+        name!(can_sign, bool),
+        name!(can_encrypt, bool),
+        name!(can_authenticate, bool),
+        name!(created_at, pgrx::datum::TimestampWithTimeZone),
+        name!(expires_at, Option<pgrx::datum::TimestampWithTimeZone>),
+        name!(revoked_at, Option<pgrx::datum::TimestampWithTimeZone>),
+        name!(trusted, bool),
+        name!(valid, bool),
+        name!(status, String),
+        name!(reason, Option<String>),
+    ),
+> {
+    let at_time = timestamptz_to_unix_seconds(at_time);
+    let anchors = trust_anchors_from_array_v6(trust_anchors);
+    let rows = pgp::key_status_v6(key, at_time, &anchors)
         .unwrap_or_else(|err| error::signing(err))
         .into_iter()
         .map(|row| {
@@ -1185,6 +1254,44 @@ LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
     requires = [pgp_key_status]
 );
 
+// Extension-only SQL 2.4 read-only RFC 9580 v6 key inspection API.
+//
+// The two `_v6` functions are V6-only and additive: the frozen 2.0-2.3
+// catalogue above stays unchanged. pgrx emits named arguments; recreate the
+// public signatures with unnamed inputs and the exact 2.3 OUT columns.
+::pgrx::extension_sql!(
+    r#"
+DROP FUNCTION pgp_key_id_v6(bytea);
+CREATE FUNCTION pgp_key_id_v6(bytea) RETURNS text
+AS 'MODULE_PATHNAME', 'pgp_key_id_v6_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+
+DROP FUNCTION pgp_key_status_v6(bytea, timestamptz, text[]);
+CREATE FUNCTION pgp_key_status_v6(bytea, timestamptz, text[])
+RETURNS TABLE (
+    fingerprint text,
+    key_id text,
+    primary_fingerprint text,
+    is_subkey boolean,
+    can_certify boolean,
+    can_sign boolean,
+    can_encrypt boolean,
+    can_authenticate boolean,
+    created_at timestamptz,
+    expires_at timestamptz,
+    revoked_at timestamptz,
+    trusted boolean,
+    valid boolean,
+    status text,
+    reason text
+)
+AS 'MODULE_PATHNAME', 'pgp_key_status_v6_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+"#,
+    name = "v6_key_api",
+    requires = [pgp_key_id_v6, pgp_key_status_v6]
+);
+
 #[cfg(any(test, feature = "pg_test"))]
 #[pg_schema]
 mod tests {
@@ -1324,6 +1431,51 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
                 && !v22.contains("pgp_key_status")
                 && !v22.contains("FUNCTION tests."),
             "sql/pgcrypto--2.2.sql must be the clean frozen 2.2 script"
+        );
+        let v23 = std::fs::read_to_string(format!("{manifest}/sql/pgcrypto--2.3.sql"))
+            .expect("frozen 2.3 script");
+        assert!(
+            v23.contains("CREATE FUNCTION pgp_key_status(bytea, timestamptz, text[])")
+                && !v23.contains("_v6")
+                && !v23.contains("FUNCTION tests."),
+            "sql/pgcrypto--2.3.sql must be the clean frozen 2.3 script"
+        );
+        let v23_final_functions = v23
+            .lines()
+            .filter(|line| {
+                line.starts_with("CREATE FUNCTION ")
+                    || line.starts_with("CREATE OR REPLACE FUNCTION ")
+            })
+            .count();
+        assert_eq!(
+            v23_final_functions, 62,
+            "sql/pgcrypto--2.3.sql must contain exactly the 62-function 2.3 catalogue"
+        );
+        let v6_key_api = source_block("v6_key_api");
+        assert_eq!(
+            script("pgcrypto--2.3--2.4.sql"),
+            v6_key_api,
+            "sql/pgcrypto--2.3--2.4.sql is stale"
+        );
+        assert_eq!(
+            v6_key_api.len(),
+            2,
+            "SQL 2.4 adds exactly two v6 key inspection functions"
+        );
+        assert!(
+            v6_key_api[0].starts_with("CREATE FUNCTION pgp_key_id_v6(bytea)"),
+            "SQL 2.4 v6 key-ID helper has the expected signature"
+        );
+        assert!(
+            v6_key_api[1].starts_with(
+                "CREATE FUNCTION pgp_key_status_v6(bytea, timestamptz, text[]) RETURNS TABLE ("
+            ) && v6_key_api[1].contains("LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE"),
+            "SQL 2.4 v6 key-status helper has the expected signature and attributes"
+        );
+        assert_eq!(
+            v23_final_functions + v6_key_api.len(),
+            64,
+            "SQL 2.4 leaves the frozen 2.3 catalogue in place and totals 64 functions"
         );
         let v20 = std::fs::read_to_string(format!("{manifest}/sql/pgcrypto--2.0.sql"))
             .expect("frozen 2.0 script");
@@ -1673,9 +1825,9 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
         // contrib's scripts issue no GRANTs: the 37 contrib functions rely on
         // the default PUBLIC EXECUTE privilege (proacl IS NULL) and belong to
         // the extension.  The 16 extension-only 2.1 signing functions, the 8
-        // extension-only 2.2 lifecycle overloads and the 2.3 key-status
-        // helper keep the same default.  An explicit ACL would silently break
-        // callers that rely on the default.
+        // extension-only 2.2 lifecycle overloads, the 2.3 key-status helper
+        // and the two 2.4 read-only v6 key helpers keep the same default.  An
+        // explicit ACL would silently break callers that rely on the default.
         // Restrict to the extension's own schema: a
         // `cargo pgrx test` install also registers the `tests` schema
         // functions as extension members.
@@ -1689,7 +1841,7 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
                    AND p.pronamespace = \
                        (SELECT extnamespace FROM pg_extension WHERE extname = 'pgcrypto')"
             ),
-            "62"
+            "64"
         );
         assert_eq!(
             query_text(
@@ -3707,6 +3859,115 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
     const LIFECYCLE_DOUBLE_REVOKED_KEY_PUB: &[u8] =
         include_bytes!("../tests/keys/lifecycle-double-revoked-key.pub.gpg");
 
+    const V6_ED25519_PUB: &[u8] = include_bytes!("../tests/v6/generated/ed25519-x25519-v6.pub.gpg");
+    const V6_ED25519_SEC: &[u8] = include_bytes!("../tests/v6/generated/ed25519-x25519-v6.sec.gpg");
+    const V6_PROTECTED_PUB: &[u8] =
+        include_bytes!("../tests/v6/generated/ed25519-x25519-v6-protected.pub.gpg");
+    const V6_PROTECTED_SEC: &[u8] =
+        include_bytes!("../tests/v6/generated/ed25519-x25519-v6-protected.sec.gpg");
+    const V6_DIRECT_PUB: &[u8] =
+        include_bytes!("../tests/v6/generated/ed25519-x25519-v6-direct.pub.gpg");
+    const V6_DIRECT_SEC: &[u8] =
+        include_bytes!("../tests/v6/generated/ed25519-x25519-v6-direct.sec.gpg");
+    const V6_SIGNSUB_PUB: &[u8] =
+        include_bytes!("../tests/v6/generated/ed25519-x25519-v6-signsub.pub.gpg");
+    const V6_SIGNSUB_SEC: &[u8] =
+        include_bytes!("../tests/v6/generated/ed25519-x25519-v6-signsub.sec.gpg");
+    const V6_ED448_PUB: &[u8] = include_bytes!("../tests/v6/generated/ed448-x448-v6.pub.gpg");
+    const V6_ED448_SEC: &[u8] = include_bytes!("../tests/v6/generated/ed448-x448-v6.sec.gpg");
+    const V6_SHA384_PUB: &[u8] =
+        include_bytes!("../tests/v6/generated/ed25519-x25519-v6-sha384.pub.gpg");
+    const V6_SHA384_SEC: &[u8] =
+        include_bytes!("../tests/v6/generated/ed25519-x25519-v6-sha384.sec.gpg");
+    const V6_NO_SELF_PUB: &[u8] =
+        include_bytes!("../tests/v6/generated/ed25519-x25519-v6-no-active-selfsig.pub.gpg");
+    const V6_NO_SELF_SEC: &[u8] =
+        include_bytes!("../tests/v6/generated/ed25519-x25519-v6-no-active-selfsig.sec.gpg");
+    const V6_EXPIRED_KEY_PUB: &[u8] =
+        include_bytes!("../tests/v6/generated/ed25519-x25519-v6-expired-key.pub.gpg");
+    const V6_EXPIRED_KEY_SEC: &[u8] =
+        include_bytes!("../tests/v6/generated/ed25519-x25519-v6-expired-key.sec.gpg");
+    const V6_EXPIRED_SUB_PUB: &[u8] =
+        include_bytes!("../tests/v6/generated/ed25519-x25519-v6-expired-subkey.pub.gpg");
+    const V6_EXPIRED_SUB_SEC: &[u8] =
+        include_bytes!("../tests/v6/generated/ed25519-x25519-v6-expired-subkey.sec.gpg");
+    const V6_REVOKED_KEY_PUB: &[u8] =
+        include_bytes!("../tests/v6/generated/ed25519-x25519-v6-revoked-key.pub.gpg");
+    const V6_REVOKED_KEY_SEC: &[u8] =
+        include_bytes!("../tests/v6/generated/ed25519-x25519-v6-revoked-key.sec.gpg");
+    const V6_REVOKED_SUB_PUB: &[u8] =
+        include_bytes!("../tests/v6/generated/ed25519-x25519-v6-revoked-subkey.pub.gpg");
+    const V6_REVOKED_SUB_SEC: &[u8] =
+        include_bytes!("../tests/v6/generated/ed25519-x25519-v6-revoked-subkey.sec.gpg");
+    const V6_DESIGNATED_PUB: &[u8] =
+        include_bytes!("../tests/v6/generated/ed25519-x25519-v6-designated-revoker.pub.gpg");
+    const V6_DESIGNATED_SEC: &[u8] =
+        include_bytes!("../tests/v6/generated/ed25519-x25519-v6-designated-revoker.sec.gpg");
+    const V6_FOREIGN_PUB: &[u8] =
+        include_bytes!("../tests/v6/generated/ed25519-x25519-v6-foreign-revocation.pub.gpg");
+    const V6_FOREIGN_SEC: &[u8] =
+        include_bytes!("../tests/v6/generated/ed25519-x25519-v6-foreign-revocation.sec.gpg");
+
+    const V6_RFC_A3: &str = include_str!("../tests/v6/rfc9580/rfc9580-a3-v6-cert.asc");
+    const V6_RFC_A4: &str = include_str!("../tests/v6/rfc9580/rfc9580-a4-v6-secret.asc");
+    const V6_RFC_A5: &str = include_str!("../tests/v6/rfc9580/rfc9580-a5-v6-secret-locked.asc");
+
+    const V6_T0: &str = "timestamptz '2026-01-01 00:00:00+00'";
+    const V6_SIGNED_AT: &str = "timestamptz '2026-01-01 01:00:00+00'";
+    const V6_REVOKED_AT: &str = "timestamptz '2026-01-01 02:00:00+00'";
+    const V6_KEY_EXPIRES: &str = "timestamptz '2026-01-02 00:00:00+00'";
+
+    const V6_ED25519_FPR: &str = "D5DE8F51FE9FFD829FFA436F008FE0A8C0B0528E670FECDCB5F1C9B67BE9324D";
+    const V6_ED25519_SUB_FPR: &str =
+        "EF17768708971326E369ED407B4E152E3BE01FFC7B3887A3AD6AC45B19A04228";
+    const V6_PROTECTED_FPR: &str =
+        "0A9448FBC447D9FABDA3914792BDC7F2E51EFD3641ABD9630809F63BB0503EBA";
+    const V6_PROTECTED_SUB_FPR: &str =
+        "0B45E404BFD180F03C81262D6EEFB841273B9ED758F7504BDCBFF12E4548D18E";
+    const V6_DIRECT_FPR: &str = "6DF312145CD8E95BEACDABE00149446FDF2610386A8CB8EC804EDC8134ABCBC2";
+    const V6_DIRECT_SUB_FPR: &str =
+        "D5CD6C179D09AF6C801FAB37C8C36D8F89AED8235716E7117277EA657A5E95DC";
+    const V6_SIGNSUB_FPR: &str = "10ED9CF07AA2650D273E1D8FE2636AB02434FC3A348A593E72D98EBA0B58600F";
+    const V6_SIGNSUB_SIGN_FPR: &str =
+        "C83127AEEB89B8DCFF52A79CA45803BA8C0E446D9E0A980705AEF7E685E6E90A";
+    const V6_SIGNSUB_ENC_FPR: &str =
+        "46AE2BD6DD45F46E938F7C93619AA08B432061019F86415B1FE69F61996F64AC";
+    const V6_ED448_FPR: &str = "7E28DE22CCEABE90999CF636A93E9D2DE2E4E62ADDA7B58B1F4E670A2B2CC314";
+    const V6_ED448_SUB_FPR: &str =
+        "14679FF4B0E95EFCAC65B1110A042DD230B1410AAFC5FF9C288B814DD5D5059E";
+    const V6_RFC_A3_FPR: &str = "CB186C4F0609A697E4D52DFA6C722B0C1F1E27C18A56708F6525EC27BAD9ACC9";
+    const V6_RFC_A3_SUB_FPR: &str =
+        "12C83F1E706F6308FE151A417743A1F033790E93E9978488D1DB378DA9930885";
+    const V6_SHA384_FPR: &str = "3226530229192AD975F914AE6F615BEB53302960EA0CC3027FC05812D4EF9FBE";
+    const V6_SHA384_SUB_FPR: &str =
+        "FBCE3482A635EAFF1B19AEAD7D7101A7507D4972654F8825A3E124B328A8EF77";
+    const V6_NO_SELF_FPR: &str = "62996DEC1061DC67C95A0909E815B621B32BFA553468B53476F504BC2EF9DC78";
+    const V6_NO_SELF_SUB_FPR: &str =
+        "8E7929A0CC016429740BF8A8306F56B77AC65905692F11E968606085C2775898";
+    const V6_EXPIRED_KEY_FPR: &str =
+        "2DFFA7891D79B1F4D31B967EB6F8E0A9736375104ABB56D6EFB0FC0EBE7B7535";
+    const V6_EXPIRED_KEY_SUB_FPR: &str =
+        "B2E7B0C3AB92B06BB6C2B29F99E3CBD4C7CE9F6482BC26B576C5AA86E1CA820E";
+    const V6_EXPIRED_SUB_FPR: &str =
+        "D943283C8787786B10D1CDA9215ABDC01852B449E476218834E34D14E901121D";
+    const V6_EXPIRED_ENC_SUB_FPR: &str =
+        "840A56FAA0ECCA6DAAAF1026E602026DAA0C5E9E55F19565D7A7C00221FDEBC1";
+    const V6_REVOKED_KEY_FPR: &str =
+        "3B67B42645EAD141DD5A679A75A0730A5E3DF03026D0FD7D7BE511904FD6A1FA";
+    const V6_REVOKED_KEY_SUB_FPR: &str =
+        "66A0D17092F2E34E930124EDFD3E364AF0832ECA3BABD589302F06634A811209";
+    const V6_REVOKED_SUB_FPR: &str =
+        "B4AD3D7C11E02A89A444AA851D32A8D3E305C651D044DFA1A2E1209C5435D433";
+    const V6_REVOKED_ENC_SUB_FPR: &str =
+        "02BF6FCF5671BAC8CFBA11457C92984820B1E5FC03B58351025422846330F658";
+    const V6_DESIGNATED_FPR: &str =
+        "0486A7A04D93AB2F5F30DEB5EB79017CC6361C1F531FE11877FE80BD561B8496";
+    const V6_DESIGNATED_SUB_FPR: &str =
+        "D36D37F2A11E919ADFEACE09B61BB5BDB54E9E9E26333F264763E16495B935B5";
+    const V6_FOREIGN_FPR: &str = "F33AFC40A871BB617193F4E389367E9FCA83131218E86360C67F086758EB9F61";
+    const V6_FOREIGN_SUB_FPR: &str =
+        "FD88A33EF74C0308FCA942F6809AB36A65C9EECB3F6C8F96E3DE59FB1493F1D5";
+
     const LIFECYCLE_T0: &str = "timestamptz '2025-01-01 00:00:00+00'";
     const LIFECYCLE_SIGNED_AT: &str = "timestamptz '2025-01-01 01:00:00+00'";
     const LIFECYCLE_REVOKED_AT: &str = "timestamptz '2025-01-01 02:00:00+00'";
@@ -5621,6 +5882,649 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
             "39000",
             "Corrupt key packet",
         );
+    }
+
+    // -- pgp_key_id_v6() / pgp_key_status_v6() (SQL 2.4) ---------------------
+
+    fn key_id_v6_of(bytes: &[u8]) -> String {
+        query_text(&format!(
+            "SELECT pgp_key_id_v6(decode('{}', 'hex'))",
+            hex(bytes)
+        ))
+    }
+
+    fn v6_dearmor(text: &str) -> Vec<u8> {
+        let mut dearmor = ::pgp::armor::Dearmor::new(text.as_bytes());
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut dearmor, &mut bytes).expect("v6 armor");
+        bytes
+    }
+
+    fn minimal_v6_key(version: u8, algorithm: u8, material: &[u8]) -> Vec<u8> {
+        let mut body = vec![version];
+        body.extend_from_slice(&0u32.to_be_bytes());
+        body.push(algorithm);
+        body.extend_from_slice(&(material.len() as u32).to_be_bytes());
+        body.extend_from_slice(material);
+        let mut packet = vec![0xc0 | 6];
+        if body.len() < 192 {
+            packet.push(body.len() as u8);
+        } else {
+            packet.push(255);
+            packet.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        }
+        packet.extend_from_slice(&body);
+        packet
+    }
+
+    fn status_rows_v6_sql(key: &[u8], at_time: &str, anchors: &str) -> String {
+        format!(
+            "SELECT coalesce(string_agg(row_text, E'\\n' ORDER BY rn), '') FROM ( \
+                 SELECT row_number() OVER () AS rn, concat_ws('|', \
+                     fingerprint, key_id, primary_fingerprint, \
+                     is_subkey::text, can_certify::text, can_sign::text, \
+                     can_encrypt::text, can_authenticate::text, \
+                     extract(epoch FROM created_at)::bigint::text, \
+                     coalesce(extract(epoch FROM expires_at)::bigint::text, 'NULL'), \
+                     coalesce(extract(epoch FROM revoked_at)::bigint::text, 'NULL'), \
+                     trusted::text, valid::text, status, coalesce(reason, 'NULL')) AS row_text \
+                 FROM pgp_key_status_v6(decode('{}', 'hex'), {at_time}, {anchors}) \
+             ) rows",
+            hex(key),
+        )
+    }
+
+    fn status_rows_v6(key: &[u8], at_time: &str, anchors: &str) -> String {
+        query_text(&status_rows_v6_sql(key, at_time, anchors))
+    }
+
+    #[pg_test]
+    fn pgp_key_id_v6_catalog_and_fixtures() {
+        assert_eq!(
+            query_text(
+                "SELECT proname || '(' || pg_get_function_identity_arguments(oid) || '):' || \
+                 provolatile::text || ':' || proisstrict::text || ':' || proparallel::text \
+                 FROM pg_proc \
+                 WHERE pronamespace = 'public'::regnamespace AND proname = 'pgp_key_id_v6'"
+            ),
+            "pgp_key_id_v6(bytea):i:true:s"
+        );
+        assert!(query_bool(
+            "SELECT proargnames IS NULL FROM pg_proc \
+             WHERE pronamespace = 'public'::regnamespace AND proname = 'pgp_key_id_v6'"
+        ));
+
+        for (key, expected) in [
+            (V6_ED25519_PUB, "EF17768708971326"),
+            (V6_ED25519_SEC, "EF17768708971326"),
+            (V6_PROTECTED_PUB, "0B45E404BFD180F0"),
+            (V6_DIRECT_SEC, "D5CD6C179D09AF6C"),
+            (V6_SIGNSUB_PUB, "46AE2BD6DD45F46E"),
+            (V6_ED448_SEC, "14679FF4B0E95EFC"),
+            (V6_SHA384_PUB, "FBCE3482A635EAFF"),
+        ] {
+            assert_eq!(key_id_v6_of(key), expected);
+        }
+        for armored in [V6_RFC_A3, V6_RFC_A4, V6_RFC_A5] {
+            assert_eq!(key_id_v6_of(&v6_dearmor(armored)), "12C83F1E706F6308");
+        }
+
+        let expect_id_error = |key: &[u8], sqlstate: &str, message: &str| {
+            expect_sql_error(
+                &format!("SELECT pgp_key_id_v6(decode('{}', 'hex'))", hex(key)),
+                sqlstate,
+                message,
+            )
+        };
+        // Frozen V4 keys are rejected by the v6-only helper, including V5.
+        expect_id_error(
+            LIFECYCLE_CONTROL_PUB,
+            "39000",
+            "Only V6 key packets are supported",
+        );
+        let v5 = minimal_v6_key(5, 27, &[0u8; 32]);
+        expect_id_error(&v5, "39000", "Only V6 key packets are supported");
+        expect_id_error(
+            &minimal_v6_key(6, 27, &[0u8; 32]),
+            "39000",
+            "No encryption key found",
+        );
+        expect_id_error(
+            &minimal_v6_key(6, 99, &[0u8; 32]),
+            "39000",
+            "Unknown public-key encryption algorithm",
+        );
+        let mut keyring = V6_ED25519_PUB.to_vec();
+        keyring.extend_from_slice(V6_DIRECT_PUB);
+        expect_id_error(
+            &keyring,
+            "39000",
+            "Several keys given - pgcrypto does not handle keyring",
+        );
+        expect_id_error(&[0xc1, 2, 3, 0], "39000", "Unexpected packet in key data");
+        expect_id_error(&[0xfc, 1, 0], "39000", "Wrong key or corrupt data");
+        assert!(query_bool("SELECT pgp_key_id_v6(NULL) IS NULL"));
+    }
+
+    #[pg_test]
+    fn pgp_key_status_v6_catalog_matches_api() {
+        assert_eq!(
+            query_text(
+                "SELECT proname || '(' || pg_get_function_identity_arguments(oid) || \
+                 '):' || provolatile::text || ':' || proisstrict::text || ':' || \
+                 proparallel::text || ':' || pg_get_function_result(oid) \
+                 FROM pg_proc \
+                 WHERE pronamespace = 'public'::regnamespace AND proname = 'pgp_key_status_v6'"
+            ),
+            "pgp_key_status_v6(bytea, timestamp with time zone, text[]):i:true:s:\
+             TABLE(fingerprint text, key_id text, primary_fingerprint text, \
+             is_subkey boolean, can_certify boolean, can_sign boolean, \
+             can_encrypt boolean, can_authenticate boolean, \
+             created_at timestamp with time zone, expires_at timestamp with time zone, \
+             revoked_at timestamp with time zone, trusted boolean, valid boolean, \
+             status text, reason text)"
+        );
+        assert!(query_bool(
+            "SELECT proargnames IS NOT NULL AND proargmodes = \
+                    ARRAY['i','i','i','t','t','t','t','t','t','t','t','t','t','t','t','t','t','t']::\"char\"[] \
+                    AND proargnames[1:3] = ARRAY['','','']::text[] \
+                    AND proargnames[4:18] = ARRAY[ \
+                        'fingerprint','key_id','primary_fingerprint','is_subkey', \
+                        'can_certify','can_sign','can_encrypt','can_authenticate', \
+                        'created_at','expires_at','revoked_at','trusted','valid', \
+                        'status','reason']::text[] \
+             FROM pg_proc \
+             WHERE pronamespace = 'public'::regnamespace AND proname = 'pgp_key_status_v6'"
+        ));
+    }
+
+    #[pg_test]
+    fn pgp_key_status_v6_rows_capabilities_and_trust() {
+        for (pub_key, sec_key, primary, primary_id, sub, sub_id) in [
+            (
+                V6_ED25519_PUB,
+                V6_ED25519_SEC,
+                V6_ED25519_FPR,
+                "D5DE8F51FE9FFD82",
+                V6_ED25519_SUB_FPR,
+                "EF17768708971326",
+            ),
+            (
+                V6_PROTECTED_PUB,
+                V6_PROTECTED_SEC,
+                V6_PROTECTED_FPR,
+                "0A9448FBC447D9FA",
+                V6_PROTECTED_SUB_FPR,
+                "0B45E404BFD180F0",
+            ),
+            (
+                V6_DIRECT_PUB,
+                V6_DIRECT_SEC,
+                V6_DIRECT_FPR,
+                "6DF312145CD8E95B",
+                V6_DIRECT_SUB_FPR,
+                "D5CD6C179D09AF6C",
+            ),
+            (
+                V6_ED448_PUB,
+                V6_ED448_SEC,
+                V6_ED448_FPR,
+                "7E28DE22CCEABE90",
+                V6_ED448_SUB_FPR,
+                "14679FF4B0E95EFC",
+            ),
+            (
+                V6_SHA384_PUB,
+                V6_SHA384_SEC,
+                V6_SHA384_FPR,
+                "3226530229192AD9",
+                V6_SHA384_SUB_FPR,
+                "FBCE3482A635EAFF",
+            ),
+        ] {
+            let anchor = format!("ARRAY['{primary}']");
+            let expected = format!(
+                "{primary}|{primary_id}|{primary}|\
+                 false|true|true|false|false|1767225600|NULL|NULL|true|true|valid|NULL\n\
+                 {sub}|{sub_id}|{primary}|\
+                 true|false|false|true|false|1767225600|NULL|NULL|true|true|valid|NULL"
+            );
+            assert_eq!(status_rows_v6(pub_key, V6_T0, &anchor), expected);
+            assert_eq!(status_rows_v6(sec_key, V6_T0, &anchor), expected);
+        }
+
+        // Signing subkey first, then the encryption subkey, in packet order.
+        let signsub_anchor = format!("ARRAY['{V6_SIGNSUB_FPR}']");
+        let expected_signsub = format!(
+            "{V6_SIGNSUB_FPR}|10ED9CF07AA2650D|{V6_SIGNSUB_FPR}|\
+             false|true|false|false|false|1767225600|NULL|NULL|true|true|valid|NULL\n\
+             {V6_SIGNSUB_SIGN_FPR}|C83127AEEB89B8DC|{V6_SIGNSUB_FPR}|\
+             true|false|true|false|false|1767225600|NULL|NULL|true|true|valid|NULL\n\
+             {V6_SIGNSUB_ENC_FPR}|46AE2BD6DD45F46E|{V6_SIGNSUB_FPR}|\
+             true|false|false|true|false|1767225600|NULL|NULL|true|true|valid|NULL"
+        );
+        assert_eq!(
+            status_rows_v6(V6_SIGNSUB_PUB, V6_T0, &signsub_anchor),
+            expected_signsub
+        );
+        assert_eq!(
+            status_rows_v6(V6_SIGNSUB_SEC, V6_T0, &signsub_anchor),
+            expected_signsub
+        );
+
+        // RFC 9580 Appendix A.3 certificate, A.4 secret key and A.5 locked
+        // secret key all yield the same lifecycle rows.
+        let rfc_anchor = format!("ARRAY['{V6_RFC_A3_FPR}']");
+        let expected_rfc = format!(
+            "{V6_RFC_A3_FPR}|CB186C4F0609A697|{V6_RFC_A3_FPR}|\
+             false|true|true|false|false|1669824483|NULL|NULL|true|true|valid|NULL\n\
+             {V6_RFC_A3_SUB_FPR}|12C83F1E706F6308|{V6_RFC_A3_FPR}|\
+             true|false|false|true|false|1669824483|NULL|NULL|true|true|valid|NULL"
+        );
+        for armored in [V6_RFC_A3, V6_RFC_A4, V6_RFC_A5] {
+            let key = v6_dearmor(armored);
+            assert_eq!(status_rows_v6(&key, V6_T0, &rfc_anchor), expected_rfc);
+        }
+
+        // Anchors are whitespace-trimmed, case-insensitive and deduplicated;
+        // trust never changes lifecycle validity and subkeys never trust the
+        // primary key.
+        let anchor = format!("ARRAY['{V6_ED25519_FPR}']");
+        let direct = status_rows_v6(V6_ED25519_PUB, V6_T0, &anchor);
+        let padded = format!(
+            "ARRAY['  {}  ', '{}']",
+            V6_ED25519_FPR.to_ascii_lowercase(),
+            V6_ED25519_FPR
+        );
+        assert_eq!(status_rows_v6(V6_ED25519_PUB, V6_T0, &padded), direct);
+        let untrusted = status_rows_v6(V6_ED25519_PUB, V6_T0, "ARRAY[]::text[]");
+        assert!(untrusted.contains("|false|true|valid|NULL"));
+        assert!(!untrusted.contains("|true|true|valid|NULL"));
+        assert_eq!(
+            status_rows_v6(
+                V6_ED25519_PUB,
+                V6_T0,
+                &format!("ARRAY['{V6_ED25519_SUB_FPR}']")
+            ),
+            untrusted
+        );
+        assert!(
+            status_rows_v6(
+                V6_ED25519_PUB,
+                "timestamptz '2025-12-31 23:59:59.999999+00'",
+                &anchor
+            )
+            .contains("|false|not_yet_valid|Key is not yet valid")
+        );
+        assert_eq!(
+            status_rows_v6(
+                V6_ED25519_PUB,
+                "timestamptz '2026-01-01 00:00:00.000000+00'",
+                &anchor
+            ),
+            direct
+        );
+    }
+
+    #[pg_test]
+    fn pgp_key_status_v6_lifecycle_expiry_and_revocation() {
+        // A future direct-key self-signature does not count yet.
+        let no_self = status_rows_v6(V6_NO_SELF_PUB, V6_T0, "ARRAY[]::text[]");
+        assert_eq!(
+            no_self,
+            format!(
+                "{V6_NO_SELF_FPR}|62996DEC1061DC67|{V6_NO_SELF_FPR}|\
+                 false|false|false|false|false|1767225600|NULL|NULL|\
+                 false|false|no_valid_self_signature|Key has no valid self-signature\n\
+                 {V6_NO_SELF_SUB_FPR}|8E7929A0CC016429|{V6_NO_SELF_FPR}|\
+                 true|false|false|true|false|1767225600|NULL|NULL|\
+                 false|false|no_valid_self_signature|Key has no valid self-signature"
+            )
+        );
+        assert_eq!(
+            status_rows_v6(V6_NO_SELF_SEC, V6_T0, "ARRAY[]::text[]"),
+            no_self
+        );
+        let no_self_later = status_rows_v6(V6_NO_SELF_PUB, V6_SIGNED_AT, "ARRAY[]::text[]");
+        assert_eq!(no_self_later.lines().count(), 2);
+        assert!(
+            no_self_later
+                .lines()
+                .all(|line| line.contains("|false|true|valid|NULL"))
+        );
+
+        // Expired primary: both rows carry the primary expiry boundary and
+        // fail closed once it is reached.
+        let expired_before = status_rows_v6(V6_EXPIRED_KEY_PUB, V6_T0, "ARRAY[]::text[]");
+        assert_eq!(
+            expired_before,
+            format!(
+                "{V6_EXPIRED_KEY_FPR}|2DFFA7891D79B1F4|{V6_EXPIRED_KEY_FPR}|\
+                 false|true|true|false|false|1767225600|1767312000|NULL|\
+                 false|true|valid|NULL\n\
+                 {V6_EXPIRED_KEY_SUB_FPR}|B2E7B0C3AB92B06B|{V6_EXPIRED_KEY_FPR}|\
+                 true|false|false|true|false|1767225600|1767312000|NULL|\
+                 false|true|valid|NULL"
+            )
+        );
+        assert_eq!(
+            status_rows_v6(V6_EXPIRED_KEY_SEC, V6_T0, "ARRAY[]::text[]"),
+            expired_before
+        );
+        let expired = status_rows_v6(V6_EXPIRED_KEY_PUB, V6_KEY_EXPIRES, "ARRAY[]::text[]");
+        assert!(expired.contains(&format!(
+            "{V6_EXPIRED_KEY_FPR}|2DFFA7891D79B1F4|{V6_EXPIRED_KEY_FPR}|\
+             false|true|true|false|false|1767225600|1767312000|NULL|\
+             false|false|expired|Key has expired"
+        )));
+        assert!(expired.contains(&format!(
+            "{V6_EXPIRED_KEY_SUB_FPR}|B2E7B0C3AB92B06B|{V6_EXPIRED_KEY_FPR}|\
+             true|false|false|true|false|1767225600|1767312000|NULL|\
+             false|false|expired|Key has expired"
+        )));
+
+        // Expired subkey leaves the primary valid.
+        let sub_before = status_rows_v6(V6_EXPIRED_SUB_PUB, V6_T0, "ARRAY[]::text[]");
+        assert_eq!(
+            sub_before,
+            format!(
+                "{V6_EXPIRED_SUB_FPR}|D943283C8787786B|{V6_EXPIRED_SUB_FPR}|\
+                 false|true|true|false|false|1767225600|NULL|NULL|false|true|valid|NULL\n\
+                 {V6_EXPIRED_ENC_SUB_FPR}|840A56FAA0ECCA6D|{V6_EXPIRED_SUB_FPR}|\
+                 true|false|false|true|false|1767225600|1767312000|NULL|\
+                 false|true|valid|NULL"
+            )
+        );
+        assert_eq!(
+            status_rows_v6(V6_EXPIRED_SUB_SEC, V6_T0, "ARRAY[]::text[]"),
+            sub_before
+        );
+        let sub_expired = status_rows_v6(V6_EXPIRED_SUB_PUB, V6_KEY_EXPIRES, "ARRAY[]::text[]");
+        assert!(sub_expired.contains(&format!(
+            "{V6_EXPIRED_SUB_FPR}|D943283C8787786B|{V6_EXPIRED_SUB_FPR}|\
+             false|true|true|false|false|1767225600|NULL|NULL|false|true|valid|NULL"
+        )));
+        assert!(sub_expired.contains(&format!(
+            "{V6_EXPIRED_ENC_SUB_FPR}|840A56FAA0ECCA6D|{V6_EXPIRED_SUB_FPR}|\
+             true|false|false|true|false|1767225600|1767312000|NULL|\
+             false|false|expired|Key has expired"
+        )));
+
+        // Primary revocation is visible before it takes effect and cascades
+        // to all subkey rows at its timestamp.
+        let revoked_before = status_rows_v6(V6_REVOKED_KEY_PUB, V6_T0, "ARRAY[]::text[]");
+        assert_eq!(
+            revoked_before,
+            format!(
+                "{V6_REVOKED_KEY_FPR}|3B67B42645EAD141|{V6_REVOKED_KEY_FPR}|\
+                 false|true|true|false|false|1767225600|NULL|1767232800|\
+                 false|true|valid|NULL\n\
+                 {V6_REVOKED_KEY_SUB_FPR}|66A0D17092F2E34E|{V6_REVOKED_KEY_FPR}|\
+                 true|false|false|true|false|1767225600|NULL|1767232800|\
+                 false|true|valid|NULL"
+            )
+        );
+        assert_eq!(
+            status_rows_v6(V6_REVOKED_KEY_SEC, V6_T0, "ARRAY[]::text[]"),
+            revoked_before
+        );
+        let revoked = status_rows_v6(V6_REVOKED_KEY_PUB, V6_REVOKED_AT, "ARRAY[]::text[]");
+        assert!(revoked.contains(&format!(
+            "{V6_REVOKED_KEY_FPR}|3B67B42645EAD141|{V6_REVOKED_KEY_FPR}|\
+             false|true|true|false|false|1767225600|NULL|1767232800|\
+             false|false|revoked|Key has been revoked"
+        )));
+        assert!(revoked.contains(&format!(
+            "{V6_REVOKED_KEY_SUB_FPR}|66A0D17092F2E34E|{V6_REVOKED_KEY_FPR}|\
+             true|false|false|true|false|1767225600|NULL|1767232800|\
+             false|false|revoked|Key has been revoked"
+        )));
+
+        // Revoking a subkey leaves the primary valid.
+        let revoked_sub_before = status_rows_v6(V6_REVOKED_SUB_PUB, V6_T0, "ARRAY[]::text[]");
+        assert_eq!(
+            revoked_sub_before,
+            format!(
+                "{V6_REVOKED_SUB_FPR}|B4AD3D7C11E02A89|{V6_REVOKED_SUB_FPR}|\
+                 false|true|true|false|false|1767225600|NULL|NULL|false|true|valid|NULL\n\
+                 {V6_REVOKED_ENC_SUB_FPR}|02BF6FCF5671BAC8|{V6_REVOKED_SUB_FPR}|\
+                 true|false|false|true|false|1767225600|NULL|1767232800|\
+                 false|true|valid|NULL"
+            )
+        );
+        assert_eq!(
+            status_rows_v6(V6_REVOKED_SUB_SEC, V6_T0, "ARRAY[]::text[]"),
+            revoked_sub_before
+        );
+        let revoked_sub = status_rows_v6(V6_REVOKED_SUB_PUB, V6_REVOKED_AT, "ARRAY[]::text[]");
+        assert!(revoked_sub.contains(&format!(
+            "{V6_REVOKED_SUB_FPR}|B4AD3D7C11E02A89|{V6_REVOKED_SUB_FPR}|\
+             false|true|true|false|false|1767225600|NULL|NULL|false|true|valid|NULL"
+        )));
+        assert!(revoked_sub.contains(&format!(
+            "{V6_REVOKED_ENC_SUB_FPR}|02BF6FCF5671BAC8|{V6_REVOKED_SUB_FPR}|\
+             true|false|false|true|false|1767225600|NULL|1767232800|\
+             false|false|revoked|Key has been revoked"
+        )));
+    }
+
+    #[pg_test]
+    fn pgp_key_status_v6_unsupported_revocation_fails_closed() {
+        for (pub_key, sec_key, primary, sub) in [
+            (
+                V6_DESIGNATED_PUB,
+                V6_DESIGNATED_SEC,
+                V6_DESIGNATED_FPR,
+                V6_DESIGNATED_SUB_FPR,
+            ),
+            (
+                V6_FOREIGN_PUB,
+                V6_FOREIGN_SEC,
+                V6_FOREIGN_FPR,
+                V6_FOREIGN_SUB_FPR,
+            ),
+        ] {
+            let anchor = format!("ARRAY['{primary}']");
+            for (key, trusted) in [(pub_key, true), (sec_key, true)] {
+                let rows = status_rows_v6(key, V6_T0, &anchor);
+                let expected = format!(
+                    "{primary}|{}|{primary}|\
+                     false|false|false|false|false|1767225600|NULL|NULL|\
+                     true|false|unsupported_revocation|Unsupported revocation mechanism\n\
+                     {sub}|{}|{primary}|\
+                     true|false|false|false|false|1767225600|NULL|NULL|\
+                     true|false|unsupported_revocation|Unsupported revocation mechanism",
+                    &primary[..16],
+                    &sub[..16],
+                );
+                assert_eq!(rows, expected);
+                assert!(trusted);
+            }
+            let untrusted = status_rows_v6(pub_key, V6_T0, "ARRAY[]::text[]");
+            assert_eq!(untrusted.lines().count(), 2);
+            assert!(untrusted.lines().all(|line| {
+                line.contains(
+                    "|false|false|unsupported_revocation|Unsupported revocation mechanism",
+                )
+            }));
+            let later = status_rows_v6(pub_key, "timestamptz '2026-02-01 00:00:00+00'", &anchor);
+            assert!(
+                later
+                    .lines()
+                    .all(|line| line.contains("|false|unsupported_revocation|"))
+            );
+        }
+    }
+
+    #[pg_test]
+    fn pgp_key_status_v6_keyring_and_rejects_bad_inputs() {
+        // Keyring order, trust per primary block and unsupported-revocation
+        // isolation.
+        let mut keyring = V6_DIRECT_PUB.to_vec();
+        keyring.extend_from_slice(V6_ED25519_PUB);
+        keyring.extend_from_slice(V6_SIGNSUB_PUB);
+        let anchors = format!("ARRAY['{V6_DIRECT_FPR}', '{V6_SIGNSUB_FPR}']");
+        let rows = status_rows_v6(&keyring, V6_T0, &anchors);
+        let lines: Vec<&str> = rows.lines().collect();
+        assert_eq!(lines.len(), 7);
+        let expected = [
+            (V6_DIRECT_FPR, "6DF312145CD8E95B", true),
+            (V6_DIRECT_SUB_FPR, "D5CD6C179D09AF6C", true),
+            (V6_ED25519_FPR, "D5DE8F51FE9FFD82", false),
+            (V6_ED25519_SUB_FPR, "EF17768708971326", false),
+            (V6_SIGNSUB_FPR, "10ED9CF07AA2650D", true),
+            (V6_SIGNSUB_SIGN_FPR, "C83127AEEB89B8DC", true),
+            (V6_SIGNSUB_ENC_FPR, "46AE2BD6DD45F46E", true),
+        ];
+        for (line, (fingerprint, key_id, trusted)) in lines.iter().zip(expected) {
+            assert!(line.starts_with(&format!("{fingerprint}|{key_id}|")));
+            assert!(line.contains(&format!("|{trusted}|true|valid|NULL")));
+        }
+
+        let mut mixed = V6_DESIGNATED_PUB.to_vec();
+        mixed.extend_from_slice(V6_ED25519_PUB);
+        let mixed_rows = status_rows_v6(
+            &mixed,
+            V6_T0,
+            &format!("ARRAY['{V6_DESIGNATED_FPR}', '{V6_ED25519_FPR}']"),
+        );
+        let mixed_lines: Vec<&str> = mixed_rows.lines().collect();
+        assert_eq!(mixed_lines.len(), 4);
+        assert!(mixed_lines[0].starts_with(&format!("{V6_DESIGNATED_FPR}|")));
+        assert!(mixed_lines[0].contains("|true|false|unsupported_revocation|"));
+        assert!(mixed_lines[1].starts_with(&format!("{V6_DESIGNATED_SUB_FPR}|")));
+        assert!(mixed_lines[1].contains("|true|false|unsupported_revocation|"));
+        assert!(mixed_lines[2].starts_with(&format!("{V6_ED25519_FPR}|")));
+        assert!(mixed_lines[2].contains("|true|true|valid|NULL"));
+        assert!(mixed_lines[3].starts_with(&format!("{V6_ED25519_SUB_FPR}|")));
+        assert!(mixed_lines[3].contains("|true|true|valid|NULL"));
+
+        // Lifecycle time errors, malformed anchors (including V4/V6
+        // cross-rejection) and malformed keys fail with the documented
+        // SQLSTATEs.
+        let good_anchor = format!("ARRAY['{V6_ED25519_FPR}']");
+        for at_time in ["timestamptz 'infinity'", "timestamptz '-infinity'"] {
+            expect_sql_error(
+                &format!(
+                    "SELECT count(*) FROM pgp_key_status_v6(decode('{}', 'hex'), {at_time}, {good_anchor})",
+                    hex(V6_ED25519_PUB)
+                ),
+                "22023",
+                "Invalid lifecycle time",
+            );
+        }
+        for (anchors, message) in [
+            (
+                format!("ARRAY['{CONTROL_FPR}']"),
+                format!("Malformed trust anchor \"{CONTROL_FPR}\""),
+            ),
+            (
+                "ARRAY['not-a-fingerprint']".to_owned(),
+                "Malformed trust anchor \"not-a-fingerprint\"".to_owned(),
+            ),
+            (
+                format!("ARRAY['{}']", "0".repeat(63)),
+                format!("Malformed trust anchor \"{}\"", "0".repeat(63)),
+            ),
+            (
+                format!("ARRAY['{}']", "0".repeat(65)),
+                format!("Malformed trust anchor \"{}\"", "0".repeat(65)),
+            ),
+            (
+                format!("ARRAY['G{}']", "0".repeat(63)),
+                format!("Malformed trust anchor \"G{}\"", "0".repeat(63)),
+            ),
+            (
+                "ARRAY['  ']".to_owned(),
+                "Malformed trust anchor \"  \"".to_owned(),
+            ),
+            (
+                "ARRAY[NULL]::text[]".to_owned(),
+                "Malformed trust anchor \"\"".to_owned(),
+            ),
+        ] {
+            expect_sql_error(
+                &format!(
+                    "SELECT count(*) FROM pgp_key_status_v6(decode('{}', 'hex'), {V6_T0}, {anchors})",
+                    hex(V6_ED25519_PUB)
+                ),
+                "22023",
+                &message,
+            );
+        }
+        // The frozen V4 helper rejects a 64-hex V6 anchor with the same error.
+        expect_sql_error(
+            &format!(
+                "SELECT count(*) FROM pgp_key_status(decode('{}', 'hex'), {LIFECYCLE_T0}, ARRAY['{V6_ED25519_FPR}'])",
+                hex(LIFECYCLE_CONTROL_PUB)
+            ),
+            "22023",
+            &format!("Malformed trust anchor \"{V6_ED25519_FPR}\""),
+        );
+
+        let v5 = minimal_v6_key(5, 27, &[0u8; 32]);
+        let truncated = &V6_ED25519_PUB[..V6_ED25519_PUB.len() - 1];
+        let mut tampered = V6_ED25519_PUB.to_vec();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        for key in [
+            LIFECYCLE_CONTROL_PUB,
+            v5.as_slice(),
+            &[][..],
+            b"not a key".as_slice(),
+            truncated,
+            tampered.as_slice(),
+        ] {
+            expect_sql_error(
+                &format!(
+                    "SELECT count(*) FROM pgp_key_status_v6(decode('{}', 'hex'), {V6_T0}, {good_anchor})",
+                    hex(key)
+                ),
+                "39000",
+                "Corrupt key packet",
+            );
+        }
+        // V6 keys are also rejected by the frozen V4 key-status helper.
+        expect_sql_error(
+            &format!(
+                "SELECT count(*) FROM pgp_key_status(decode('{}', 'hex'), {LIFECYCLE_T0}, ARRAY[]::text[])",
+                hex(V6_ED25519_PUB)
+            ),
+            "39000",
+            "Corrupt key packet",
+        );
+        let mut trailing = V6_ED25519_PUB.to_vec();
+        trailing.extend_from_slice(&V6_ED25519_PUB[..V6_ED25519_PUB.len() - 1]);
+        expect_sql_error(
+            &format!(
+                "SELECT count(*) FROM pgp_key_status_v6(decode('{}', 'hex'), {V6_T0}, {good_anchor})",
+                hex(&trailing)
+            ),
+            "39000",
+            "Corrupt key packet",
+        );
+
+        // STRICT: NULL in any argument yields an empty result set.
+        for statement in [
+            format!("SELECT count(*)::text FROM pgp_key_status_v6(NULL, {V6_T0}, {good_anchor})"),
+            format!(
+                "SELECT count(*)::text FROM pgp_key_status_v6(decode('{}', 'hex'), NULL, {good_anchor})",
+                hex(V6_ED25519_PUB)
+            ),
+            format!(
+                "SELECT count(*)::text FROM pgp_key_status_v6(decode('{}', 'hex'), {V6_T0}, NULL)",
+                hex(V6_ED25519_PUB)
+            ),
+            format!(
+                "SELECT count(*)::text FROM pgp_key_status_v6(decode('{}', 'hex'), NULL, NULL)",
+                hex(V6_ED25519_PUB)
+            ),
+            format!(
+                "SELECT count(*)::text FROM pgp_key_status_v6(decode('00', 'hex'), {V6_T0}, NULL)"
+            ),
+        ] {
+            assert_eq!(query_text(&statement), "0");
+        }
     }
 
     #[pg_test]

@@ -1,8 +1,9 @@
 # Fuzzing the signing, decryption and key-status parsers
 
 These libFuzzer targets exercise the parsing entry points behind the SQL
-2.1/2.2 verification API, symmetric and public-key decryption, ASCII armor and
-the additive 2.3 key-status helper without needing a PostgreSQL server:
+2.1/2.2 verification API, symmetric and public-key decryption, ASCII armor, the
+additive 2.3 key-status helper and the additive 2.4 v6 key-status helpers
+without needing a PostgreSQL server:
 
 | Target | Entry point | What it exercises |
 | --- | --- | --- |
@@ -10,6 +11,7 @@ the additive 2.3 key-status helper without needing a PostgreSQL server:
 | `detached_signature` | `pgcrypto::fuzz::parse_detached_signature`, `verify_detached` | detached-signature packet parser and verifier |
 | `parse_key_block` | `pgcrypto::fuzz::parse_key_block` | key-block packet/flag parser |
 | `key_status` | `pgcrypto::fuzz::key_status` | SQL 2.3 key-status introspection (lifecycle fixtures, arbitrary `at_time` and key bytes) |
+| `key_status_v6` | `pgcrypto::fuzz::key_status_v6` | SQL 2.4 v6 key-status introspection (generated v6 fixtures, arbitrary `at_time` and key bytes) |
 | `sym_decrypt` | `pgcrypto::fuzz::sym_decrypt` | symmetric PGP packet/S2K/compression/MDC parser, text/debug path and option parser |
 | `pub_decrypt` | `pgcrypto::fuzz::pub_decrypt` | public-key PKESK parser and RSA/ElGamal/ECDH decryption, including a protected secret key and text/debug path (first input byte selects the key/path) |
 | `armor` | `pgcrypto::fuzz::armor` | ASCII armor encoder, decoder and header extractor |
@@ -23,15 +25,15 @@ cargo check --locked --manifest-path fuzz/Cargo.toml --bins
 
 Seed the local corpus from the committed fixtures before running a target.
 The script is additive: it adds or refreshes fixture seeds and encodes the
-`key_status` timestamp prefix without deleting inputs that libFuzzer has
-already evolved in `fuzz/corpus` (the directory is git-ignored):
+`key_status`/`key_status_v6` timestamp prefix without deleting inputs that
+libFuzzer has already evolved in `fuzz/corpus` (the directory is git-ignored):
 
 ```sh
 ./scripts/fuzz-seeds.sh
 ```
 
-It uses `tests/signed/`, `tests/detached/`, `tests/keys/`, `tests/encrypted/`
-and the lifecycle fixtures.
+It uses `tests/signed/`, `tests/detached/`, `tests/keys/`, `tests/encrypted/`,
+the lifecycle fixtures and the generated v6 fixtures.
 
 Run a target locally with nightly Rust and `cargo-fuzz`. Reuse the seeded
 corpus and keep crash inputs outside the source tree or under the ignored
@@ -40,7 +42,7 @@ corpus and keep crash inputs outside the source tree or under the ignored
 ```sh
 cargo install cargo-fuzz --locked
 cd fuzz
-mkdir -p artifacts/{verify_message,detached_signature,parse_key_block,key_status,sym_decrypt,pub_decrypt,armor}
+mkdir -p artifacts/{verify_message,detached_signature,parse_key_block,key_status,key_status_v6,sym_decrypt,pub_decrypt,armor}
 cargo +nightly fuzz run verify_message corpus/verify_message -- \
   -max_total_time=300 -artifact_prefix=artifacts/verify_message/
 cargo +nightly fuzz run detached_signature corpus/detached_signature -- \
@@ -49,6 +51,8 @@ cargo +nightly fuzz run parse_key_block corpus/parse_key_block -- \
   -max_total_time=300 -artifact_prefix=artifacts/parse_key_block/
 cargo +nightly fuzz run key_status corpus/key_status -- \
   -max_total_time=300 -artifact_prefix=artifacts/key_status/
+cargo +nightly fuzz run key_status_v6 corpus/key_status_v6 -- \
+  -max_total_time=300 -artifact_prefix=artifacts/key_status_v6/
 cargo +nightly fuzz run sym_decrypt corpus/sym_decrypt -- \
   -max_total_time=300 -artifact_prefix=artifacts/sym_decrypt/
 cargo +nightly fuzz run pub_decrypt corpus/pub_decrypt -- \
@@ -57,7 +61,7 @@ cargo +nightly fuzz run armor corpus/armor -- \
   -max_total_time=300 -artifact_prefix=artifacts/armor/
 ```
 
-`.github/workflows/fuzz.yml` runs all seven targets nightly in a matrix (and on
+`.github/workflows/fuzz.yml` runs all eight targets nightly in a matrix (and on
 manual dispatch with an optional `seconds` input). It initializes pgrx for
 PostgreSQL 19, restores the previous nightly corpus for each target with
 `actions/cache/restore`, seeds it additively with `scripts/fuzz-seeds.sh`,

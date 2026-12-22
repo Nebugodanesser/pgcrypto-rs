@@ -2,6 +2,48 @@
 
 ## [Unreleased]
 
+### RFC 9580 v6 read-only key inspection (SQL 2.4)
+
+- Default extension SQL version is now `2.4` with **64 functions**. Frozen SQL
+  `2.3` stays at 62 functions and remains installable; `2.0`/`2.1`/`2.2` stay
+  frozen at 37/53/61 functions. `sql/pgcrypto--2.3.sql` is the frozen 2.3 base
+  script and `sql/pgcrypto--2.3--2.4.sql` adds exactly two functions.
+- Added `pgp_key_id_v6(bytea) -> text`: V6 key blocks only, returning the
+  upper-case 16-hex V6 key ID (high 64 bits of the 32-byte fingerprint) of the
+  single encryption subkey; V4/V5 input, keyrings, missing encryption subkeys
+  and malformed input keep existing error semantics. No V6 PKESK/SKESK message
+  inspection is included.
+- Added `pgp_key_status_v6(bytea, timestamptz, text[])` with the exact 2.3
+  fifteen-column `TABLE` and `IMMUTABLE STRICT PARALLEL SAFE` attributes. It
+  parses and binding-validates V6 key blocks/keyrings, emits upper-case 64-hex
+  fingerprints and 16-hex key IDs in input order (primary first then subkeys),
+  preserves the six 2.3 status/reason codes and precedence, treats v6
+  direct-key self-signatures as first-class lifecycle sources (valid keys
+  without User IDs), validates optional UID certifications/subkey bindings,
+  and fails closed as `unsupported_revocation` (all capabilities false,
+  `expires_at`/`revoked_at` `NULL`) for designated revokers and unverifiable
+  or foreign revocations. `trusted` is 64-hex primary-fingerprint membership
+  and never changes `valid`/`status`.
+- Added V6 key parsing/key-ID support and V6 lifecycle evaluation alongside the
+  untouched V4 paths: Ed25519 (27) + X25519 (25) minimum, Ed448 (28) + X448
+  (26), SHA-256/SHA-384/SHA-512 and SHA3-256/SHA3-512 where rPGP validates
+  them. Frozen functions stay strict V4 with 40-hex anchors; `_v6` functions
+  are strict V6 with strict 64-hex V6 primary-fingerprint anchors. Malformed
+  anchors raise `Malformed trust anchor "<value>"` (`22023`) in both contracts.
+- Added deterministic rPGP fixtures for SHA-384, a future direct self-signature
+  (no active self-signature), primary/subkey expiry, primary/subkey revocation,
+  designated revoker and foreign revocation, with unit and `pg_test` coverage
+  for catalog parity, capabilities/trust, boundary times, lifecycle rows,
+  fail-closed revocations, keyring ordering, V4/V6 rejection, malformed inputs
+  and `STRICT` NULLs.
+- Added `fuzz/fuzz_targets/key_status_v6.rs` (8 fuzz targets total) with seeds
+  around V6 lifecycle/boundary timestamps, and extended scripts/install/
+  upgrade/package/release checks and documentation for SQL 2.4/64 functions
+  while preserving frozen 2.0–2.3 checks.
+- Stages 2–6 of the v6 plan (signature verification, signing, encryption,
+  protected secret-key unlocking and release hardening) remain deferred; see
+  `docs/rfc9580-v6.md`.
+
 ### Testing, packages and documentation
 
 - Exported contrib's legacy C entry-point names (`pg_digest`, `pg_hmac`,
@@ -14,21 +56,25 @@
   rows left untouched by an upgrade). The frozen SQL contracts are unchanged.
 - Added `scripts/test-package-upgrade.sh`, which installs a real `.deb` or
   `.rpm` over distro contrib `pgcrypto`, verifies package ownership, exercises
-  the legacy contrib C symbols on SQL `1.3` before upgrading to `2.3` while
-  preserving old ciphertext/digests, exercises fresh `2.3` and direct
-  `1.4`/`2.0`/`2.1`/`2.2 -> 2.3` upgrades through the packaged scripts and
-  APIs, and verifies clean removal with `--remove`.
+  the legacy contrib C symbols on SQL `1.3` before upgrading to `2.4` while
+  preserving old ciphertext/digests, exercises fresh `2.4` and direct
+  `1.4`/`2.0`/`2.1`/`2.2`/`2.3 -> 2.4` upgrades through the packaged scripts
+  and APIs (including v6 key-inspection smoke checks), and verifies clean
+  removal with `--remove`.
 - Release workflow now stages distro contrib files and runs the package
   takeover/upgrade/removal test for both `.deb` and `.rpm` on PostgreSQL 15–19
-  (on tags and manual dispatch), alongside the existing package-content checks
-  and `.deb` throwaway-cluster smoke test.
+  (on tags and manual dispatch), alongside package-content checks for
+  `2.3`/`2.4` scripts and a `.deb` throwaway-cluster smoke test covering fresh
+  `2.4`, direct `2.2 -> 2.3 -> 2.4` and `2.0 -> 2.1 -> 2.2 -> 2.3 -> 2.4`
+  paths plus v6 key inspection.
 - Extended `scripts/benchmark.sh` and `BENCHMARKS.md` with `pgp_key_status()`
   keyring scaling over 1, 16, 64, 256 and 1,024 concatenated
   `lifecycle-control` blocks.
-- Added `docs/lifecycle-cookbook.md` with runnable SQL 2.2/2.3 examples for
-  expiration, revocation, trust anchors, explicit-time signing,
-  `pgp_key_status()` interpretation and safe authorization checks; linked it
-  from `README.md`, `docs/signing.md` and `CONTRIBUTING.md`.
+- Added `docs/lifecycle-cookbook.md` with runnable SQL 2.2/2.3/2.4 examples
+  for expiration, revocation, trust anchors, explicit-time signing,
+  `pgp_key_status()`/`pgp_key_status_v6()` interpretation, v6 key ID inspection
+  and safe authorization checks; linked it from `README.md`,
+  `docs/signing.md` and `CONTRIBUTING.md`.
 
 ## [1.3.0] - 2026-12-20
 

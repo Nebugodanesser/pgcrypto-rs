@@ -40,6 +40,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "key_status_v6"
+path = "fuzz_targets/key_status_v6.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "sym_decrypt"
 path = "fuzz_targets/sym_decrypt.rs"
 test = false

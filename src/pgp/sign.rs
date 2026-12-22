@@ -25,9 +25,9 @@ use zeroize::Zeroizing;
 
 use super::Error;
 use super::key::{
-    ALG_ECDSA, ALG_EDDSA, ALG_RSA_ENCRYPT_SIGN, ALG_RSA_SIGN, Material, PublicKey, TAG_MARKER,
-    TAG_PUBLIC_KEY, TAG_PUBLIC_SUBKEY, TAG_SECRET_KEY, TAG_SECRET_SUBKEY, TAG_SIGNATURE, TAG_TRUST,
-    TAG_USER_ATTR, TAG_USER_ID, parse_public,
+    ALG_ECDSA, ALG_EDDSA, ALG_RSA_ENCRYPT_SIGN, ALG_RSA_SIGN, KeyFingerprint, Material, PublicKey,
+    TAG_MARKER, TAG_PUBLIC_KEY, TAG_PUBLIC_SUBKEY, TAG_SECRET_KEY, TAG_SECRET_SUBKEY,
+    TAG_SIGNATURE, TAG_TRUST, TAG_USER_ATTR, TAG_USER_ID, parse_public, parse_public_v6,
 };
 use super::packet::parse_packets;
 
@@ -316,8 +316,22 @@ fn map_key_parse_error(error: Error) -> SignError {
     }
 }
 
-fn parse_key_packet(tag: u8, body: Zeroizing<Vec<u8>>) -> Result<RawKeyPacket, SignError> {
-    let public = parse_public(&body).map_err(map_key_parse_error)?;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum KeyPacketVersion {
+    V4,
+    V6,
+}
+
+fn parse_key_packet(
+    tag: u8,
+    body: Zeroizing<Vec<u8>>,
+    version: KeyPacketVersion,
+) -> Result<RawKeyPacket, SignError> {
+    let public = match version {
+        KeyPacketVersion::V4 => parse_public(&body),
+        KeyPacketVersion::V6 => parse_public_v6(&body),
+    }
+    .map_err(map_key_parse_error)?;
     if matches!(tag, TAG_PUBLIC_KEY | TAG_PUBLIC_SUBKEY) && public.public_len != body.len() {
         return Err(SignError::CorruptKey);
     }
@@ -614,6 +628,17 @@ fn validate_key_block(block: ParsedKeyBlock) -> Result<RawKeyBlock, SignError> {
 /// back-signatures are verified here; key flags are taken only from verified
 /// signatures. Unsigned or invalid components make the block corrupt.
 fn parse_key_blocks(data: &[u8]) -> Result<Vec<RawKeyBlock>, SignError> {
+    parse_key_blocks_version(data, KeyPacketVersion::V4)
+}
+
+fn parse_key_blocks_v6(data: &[u8]) -> Result<Vec<RawKeyBlock>, SignError> {
+    parse_key_blocks_version(data, KeyPacketVersion::V6)
+}
+
+fn parse_key_blocks_version(
+    data: &[u8],
+    version: KeyPacketVersion,
+) -> Result<Vec<RawKeyBlock>, SignError> {
     let packets = parse_packets(data).map_err(|_| SignError::CorruptKey)?;
     let mut blocks: Vec<ParsedKeyBlock> = Vec::new();
     let mut current: Option<ParsedKeyBlock> = None;
@@ -625,7 +650,7 @@ fn parse_key_blocks(data: &[u8]) -> Result<Vec<RawKeyBlock>, SignError> {
                 if let Some(block) = current.take() {
                     blocks.push(block);
                 }
-                let primary = parse_key_packet(packet.tag, packet.body)?;
+                let primary = parse_key_packet(packet.tag, packet.body, version)?;
                 current = Some(ParsedKeyBlock {
                     primary,
                     primary_signatures: Vec::new(),
@@ -636,7 +661,7 @@ fn parse_key_blocks(data: &[u8]) -> Result<Vec<RawKeyBlock>, SignError> {
             }
             TAG_SECRET_SUBKEY | TAG_PUBLIC_SUBKEY => {
                 let block = current.as_mut().ok_or(SignError::CorruptKey)?;
-                let subkey = parse_key_packet(packet.tag, packet.body)?;
+                let subkey = parse_key_packet(packet.tag, packet.body, version)?;
                 block.subkeys.push(ParsedSubkey {
                     packet: subkey,
                     signatures: Vec::new(),
@@ -685,21 +710,19 @@ fn parse_key_blocks(data: &[u8]) -> Result<Vec<RawKeyBlock>, SignError> {
     blocks.into_iter().map(validate_key_block).collect()
 }
 
-/// Parse caller-supplied trust anchors (full 40-hex-character V4 primary
-/// fingerprints). Whitespace around an entry and letter case are ignored.
-pub(crate) fn parse_trust_anchors<'a>(
+fn parse_trust_anchors_fixed<'a, const N: usize>(
     anchors: impl IntoIterator<Item = Option<&'a str>>,
-) -> Result<Vec<[u8; 20]>, SignError> {
+) -> Result<Vec<[u8; N]>, SignError> {
     let mut parsed = Vec::new();
     for anchor in anchors {
         let Some(anchor) = anchor else {
             return Err(SignError::InvalidTrustAnchor(String::new()));
         };
         let trimmed = anchor.trim_matches(|c: char| c.is_ascii_whitespace());
-        if trimmed.len() != 40 || !trimmed.is_ascii() {
+        if trimmed.len() != N * 2 || !trimmed.is_ascii() {
             return Err(SignError::InvalidTrustAnchor(anchor.to_owned()));
         }
-        let mut fingerprint = [0u8; 20];
+        let mut fingerprint = [0u8; N];
         for (index, byte) in fingerprint.iter_mut().enumerate() {
             let pair = &trimmed[index * 2..index * 2 + 2];
             if !pair.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -711,6 +734,22 @@ pub(crate) fn parse_trust_anchors<'a>(
         parsed.push(fingerprint);
     }
     Ok(parsed)
+}
+
+/// Parse caller-supplied trust anchors (full 40-hex-character V4 primary
+/// fingerprints). Whitespace around an entry and letter case are ignored.
+pub(crate) fn parse_trust_anchors<'a>(
+    anchors: impl IntoIterator<Item = Option<&'a str>>,
+) -> Result<Vec<[u8; 20]>, SignError> {
+    parse_trust_anchors_fixed(anchors)
+}
+
+/// Parse caller-supplied v6 trust anchors (full 64-hex-character V6 primary
+/// fingerprints), with the same trimming and validation rules as V4 anchors.
+pub(crate) fn parse_trust_anchors_v6<'a>(
+    anchors: impl IntoIterator<Item = Option<&'a str>>,
+) -> Result<Vec<[u8; 32]>, SignError> {
+    parse_trust_anchors_fixed(anchors)
 }
 
 struct PrimaryStatus {
@@ -1066,7 +1105,7 @@ fn evaluate_subkey_status(
     );
 
     Ok(KeyStatus {
-        fingerprint: upper_hex(&subkey.packet.public.fingerprint),
+        fingerprint: upper_hex(subkey.packet.public.fingerprint.as_bytes()),
         key_id: upper_hex(&subkey.packet.public.key_id),
         primary_fingerprint: primary_fingerprint.to_owned(),
         is_subkey: true,
@@ -1091,7 +1130,7 @@ fn unsupported_revocation_status(
     trusted: bool,
 ) -> KeyStatus {
     let fingerprint = if is_subkey {
-        upper_hex(&packet.public.fingerprint)
+        upper_hex(packet.public.fingerprint.as_bytes())
     } else {
         primary_fingerprint.to_owned()
     };
@@ -1130,10 +1169,35 @@ pub(crate) fn key_status(
     trust_anchors: &[[u8; 20]],
 ) -> Result<Vec<KeyStatus>, SignError> {
     let blocks = parse_verification_blocks(key)?;
+    key_status_blocks(&blocks, at_time, |fingerprint| match fingerprint {
+        KeyFingerprint::V4(bytes) => trust_anchors.contains(bytes),
+        KeyFingerprint::V6(_) => false,
+    })
+}
+
+/// Evaluate a cryptographically validated v6 key block (or keyring) at an
+/// explicit time and return one row per primary key and subkey.
+pub(crate) fn key_status_v6(
+    key: &[u8],
+    at_time: i64,
+    trust_anchors: &[[u8; 32]],
+) -> Result<Vec<KeyStatus>, SignError> {
+    let blocks = parse_verification_blocks_v6(key)?;
+    key_status_blocks(&blocks, at_time, |fingerprint| match fingerprint {
+        KeyFingerprint::V6(bytes) => trust_anchors.contains(bytes),
+        KeyFingerprint::V4(_) => false,
+    })
+}
+
+fn key_status_blocks(
+    blocks: &[RawKeyBlock],
+    at_time: i64,
+    mut is_trusted: impl FnMut(&KeyFingerprint) -> bool,
+) -> Result<Vec<KeyStatus>, SignError> {
     let mut rows = Vec::new();
-    for block in &blocks {
-        let primary_fingerprint = upper_hex(&block.primary.public.fingerprint);
-        let trusted = trust_anchors.contains(&block.primary.public.fingerprint);
+    for block in blocks {
+        let primary_fingerprint = upper_hex(block.primary.public.fingerprint.as_bytes());
+        let trusted = is_trusted(&block.primary.public.fingerprint);
         if block.unsupported_revocation {
             rows.push(unsupported_revocation_status(
                 &block.primary,
@@ -1626,6 +1690,13 @@ fn parse_verification_blocks(data: &[u8]) -> Result<Vec<RawKeyBlock>, SignError>
     })
 }
 
+fn parse_verification_blocks_v6(data: &[u8]) -> Result<Vec<RawKeyBlock>, SignError> {
+    parse_key_blocks_v6(data).map_err(|err| match err {
+        SignError::UnsupportedSigningAlgorithm => SignError::CorruptKey,
+        other => other,
+    })
+}
+
 fn map_verify_error(error: ::pgp::errors::Error) -> SignError {
     let message = error.to_string().to_ascii_lowercase();
     if message.contains("unsupported") {
@@ -1702,7 +1773,13 @@ fn enforce_verification_policy(
 ) -> Result<(), SignError> {
     validate_data_signature_lifecycle(signature, at_time)?;
     let block = blocks.get(entry.block_index).ok_or(SignError::CorruptKey)?;
-    if !trust_anchors.contains(&block.primary.public.fingerprint) {
+    let fingerprint = block
+        .primary
+        .public
+        .fingerprint
+        .as_v4()
+        .ok_or(SignError::CorruptKey)?;
+    if !trust_anchors.contains(fingerprint) {
         return Err(SignError::UntrustedKey);
     }
     let primary = evaluate_primary_lifecycle(block, at_time)?;
@@ -1869,6 +1946,11 @@ pub(crate) fn fuzz_key_status(key: &[u8], at_time: i64) -> bool {
     key_status(key, at_time, &[]).is_ok()
 }
 
+#[cfg(feature = "fuzzing")]
+pub(crate) fn fuzz_key_status_v6(key: &[u8], at_time: i64) -> bool {
+    key_status_v6(key, at_time, &[]).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1992,6 +2074,110 @@ mod tests {
     const LIFECYCLE_REVOKED_AT_2: i64 = LIFECYCLE_T0 + 10_800;
     const LIFECYCLE_KEY_EXPIRES: i64 = LIFECYCLE_T0 + 86_400;
     const LIFECYCLE_SIG_EXPIRES: i64 = LIFECYCLE_SIGNED_AT + 86_400;
+
+    const V6_T0: i64 = 1_767_225_600;
+    const V6_ED25519_PUB: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6.pub.gpg");
+    const V6_ED25519_SEC: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6.sec.gpg");
+    const V6_PROTECTED_PUB: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-protected.pub.gpg");
+    const V6_PROTECTED_SEC: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-protected.sec.gpg");
+    const V6_DIRECT_PUB: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-direct.pub.gpg");
+    const V6_DIRECT_SEC: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-direct.sec.gpg");
+    const V6_SIGNSUB_PUB: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-signsub.pub.gpg");
+    const V6_SIGNSUB_SEC: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-signsub.sec.gpg");
+    const V6_ED448_PUB: &[u8] = include_bytes!("../../tests/v6/generated/ed448-x448-v6.pub.gpg");
+    const V6_ED448_SEC: &[u8] = include_bytes!("../../tests/v6/generated/ed448-x448-v6.sec.gpg");
+    const V6_SHA384_PUB: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-sha384.pub.gpg");
+    const V6_SHA384_SEC: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-sha384.sec.gpg");
+    const V6_NO_SELF_PUB: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-no-active-selfsig.pub.gpg");
+    const V6_NO_SELF_SEC: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-no-active-selfsig.sec.gpg");
+    const V6_EXPIRED_KEY_PUB: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-expired-key.pub.gpg");
+    const V6_EXPIRED_KEY_SEC: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-expired-key.sec.gpg");
+    const V6_EXPIRED_SUB_PUB: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-expired-subkey.pub.gpg");
+    const V6_EXPIRED_SUB_SEC: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-expired-subkey.sec.gpg");
+    const V6_REVOKED_KEY_PUB: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-revoked-key.pub.gpg");
+    const V6_REVOKED_KEY_SEC: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-revoked-key.sec.gpg");
+    const V6_REVOKED_SUB_PUB: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-revoked-subkey.pub.gpg");
+    const V6_REVOKED_SUB_SEC: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-revoked-subkey.sec.gpg");
+    const V6_DESIGNATED_PUB: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-designated-revoker.pub.gpg");
+    const V6_DESIGNATED_SEC: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-designated-revoker.sec.gpg");
+    const V6_FOREIGN_PUB: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-foreign-revocation.pub.gpg");
+    const V6_FOREIGN_SEC: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-foreign-revocation.sec.gpg");
+    const V6_ED25519_FPR: &str = "D5DE8F51FE9FFD829FFA436F008FE0A8C0B0528E670FECDCB5F1C9B67BE9324D";
+    const V6_ED25519_SUB_FPR: &str =
+        "EF17768708971326E369ED407B4E152E3BE01FFC7B3887A3AD6AC45B19A04228";
+    const V6_PROTECTED_FPR: &str =
+        "0A9448FBC447D9FABDA3914792BDC7F2E51EFD3641ABD9630809F63BB0503EBA";
+    const V6_PROTECTED_SUB_FPR: &str =
+        "0B45E404BFD180F03C81262D6EEFB841273B9ED758F7504BDCBFF12E4548D18E";
+    const V6_DIRECT_FPR: &str = "6DF312145CD8E95BEACDABE00149446FDF2610386A8CB8EC804EDC8134ABCBC2";
+    const V6_DIRECT_SUB_FPR: &str =
+        "D5CD6C179D09AF6C801FAB37C8C36D8F89AED8235716E7117277EA657A5E95DC";
+    const V6_SIGNSUB_FPR: &str = "10ED9CF07AA2650D273E1D8FE2636AB02434FC3A348A593E72D98EBA0B58600F";
+    const V6_SIGNSUB_SIGN_FPR: &str =
+        "C83127AEEB89B8DCFF52A79CA45803BA8C0E446D9E0A980705AEF7E685E6E90A";
+    const V6_SIGNSUB_ENC_FPR: &str =
+        "46AE2BD6DD45F46E938F7C93619AA08B432061019F86415B1FE69F61996F64AC";
+    const V6_ED448_FPR: &str = "7E28DE22CCEABE90999CF636A93E9D2DE2E4E62ADDA7B58B1F4E670A2B2CC314";
+    const V6_ED448_SUB_FPR: &str =
+        "14679FF4B0E95EFCAC65B1110A042DD230B1410AAFC5FF9C288B814DD5D5059E";
+    const V6_RFC_A3_FPR: &str = "CB186C4F0609A697E4D52DFA6C722B0C1F1E27C18A56708F6525EC27BAD9ACC9";
+    const V6_RFC_A3_SUB_FPR: &str =
+        "12C83F1E706F6308FE151A417743A1F033790E93E9978488D1DB378DA9930885";
+    const V6_SHA384_FPR: &str = "3226530229192AD975F914AE6F615BEB53302960EA0CC3027FC05812D4EF9FBE";
+    const V6_SHA384_SUB_FPR: &str =
+        "FBCE3482A635EAFF1B19AEAD7D7101A7507D4972654F8825A3E124B328A8EF77";
+    const V6_NO_SELF_FPR: &str = "62996DEC1061DC67C95A0909E815B621B32BFA553468B53476F504BC2EF9DC78";
+    const V6_NO_SELF_SUB_FPR: &str =
+        "8E7929A0CC016429740BF8A8306F56B77AC65905692F11E968606085C2775898";
+    const V6_EXPIRED_KEY_FPR: &str =
+        "2DFFA7891D79B1F4D31B967EB6F8E0A9736375104ABB56D6EFB0FC0EBE7B7535";
+    const V6_EXPIRED_KEY_SUB_FPR: &str =
+        "B2E7B0C3AB92B06BB6C2B29F99E3CBD4C7CE9F6482BC26B576C5AA86E1CA820E";
+    const V6_EXPIRED_SUB_FPR: &str =
+        "D943283C8787786B10D1CDA9215ABDC01852B449E476218834E34D14E901121D";
+    const V6_EXPIRED_ENC_SUB_FPR: &str =
+        "840A56FAA0ECCA6DAAAF1026E602026DAA0C5E9E55F19565D7A7C00221FDEBC1";
+    const V6_REVOKED_KEY_FPR: &str =
+        "3B67B42645EAD141DD5A679A75A0730A5E3DF03026D0FD7D7BE511904FD6A1FA";
+    const V6_REVOKED_KEY_SUB_FPR: &str =
+        "66A0D17092F2E34E930124EDFD3E364AF0832ECA3BABD589302F06634A811209";
+    const V6_REVOKED_SUB_FPR: &str =
+        "B4AD3D7C11E02A89A444AA851D32A8D3E305C651D044DFA1A2E1209C5435D433";
+    const V6_REVOKED_ENC_SUB_FPR: &str =
+        "02BF6FCF5671BAC8CFBA11457C92984820B1E5FC03B58351025422846330F658";
+    const V6_DESIGNATED_FPR: &str =
+        "0486A7A04D93AB2F5F30DEB5EB79017CC6361C1F531FE11877FE80BD561B8496";
+    const V6_DESIGNATED_SUB_FPR: &str =
+        "D36D37F2A11E919ADFEACE09B61BB5BDB54E9E9E26333F264763E16495B935B5";
+    const V6_FOREIGN_FPR: &str = "F33AFC40A871BB617193F4E389367E9FCA83131218E86360C67F086758EB9F61";
+    const V6_FOREIGN_SUB_FPR: &str =
+        "FD88A33EF74C0308FCA942F6809AB36A65C9EECB3F6C8F96E3DE59FB1493F1D5";
+    const V6_EXPIRES_AT: i64 = V6_T0 + 86_400;
+    const V6_REVOKED_AT: i64 = V6_T0 + 7_200;
 
     const CONTROL_FPR: &str = "295F44C997A36054D83CEF79F0834C7C7C189CF7";
     const EXPIRED_KEY_FPR: &str = "0A3E333C95EB3F3E2D6E1A29D7ACFF02F4CA3C9F";
@@ -4193,6 +4379,531 @@ mod tests {
                 LIFECYCLE_DESIGNATED_REVOKER_PUB
             ),
             Ok(true)
+        );
+    }
+
+    fn v6_anchors(fingerprints: &[&str]) -> Vec<[u8; 32]> {
+        parse_trust_anchors_v6(fingerprints.iter().copied().map(Some)).expect("v6 anchors")
+    }
+
+    fn v6_dearmor(text: &str) -> Vec<u8> {
+        let mut dearmor = ::pgp::armor::Dearmor::new(text.as_bytes());
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut dearmor, &mut bytes).expect("v6 armor");
+        bytes
+    }
+
+    fn assert_caps(row: &KeyStatus, certify: bool, sign: bool, encrypt: bool, auth: bool) {
+        assert_eq!(
+            (
+                row.can_certify,
+                row.can_sign,
+                row.can_encrypt,
+                row.can_authenticate
+            ),
+            (certify, sign, encrypt, auth),
+            "capabilities for {}",
+            row.fingerprint
+        );
+    }
+
+    fn assert_valid(row: &KeyStatus, trusted: bool) {
+        assert!(row.valid, "{} should be valid: {row:?}", row.fingerprint);
+        assert_eq!(row.status, "valid");
+        assert_eq!(row.reason, None);
+        assert_eq!(row.trusted, trusted);
+    }
+
+    #[test]
+    fn v6_status_fixture_capabilities_and_order() {
+        let now = V6_T0;
+        // Ed25519 + X25519, with and without a User ID, and the protected
+        // variant all have the same primary/subkey capability split.
+        for (name, pubkey, sec, primary, primary_id, sub, sub_id) in [
+            (
+                "ed25519",
+                V6_ED25519_PUB,
+                V6_ED25519_SEC,
+                V6_ED25519_FPR,
+                "D5DE8F51FE9FFD82",
+                V6_ED25519_SUB_FPR,
+                "EF17768708971326",
+            ),
+            (
+                "protected",
+                V6_PROTECTED_PUB,
+                V6_PROTECTED_SEC,
+                V6_PROTECTED_FPR,
+                "0A9448FBC447D9FA",
+                V6_PROTECTED_SUB_FPR,
+                "0B45E404BFD180F0",
+            ),
+            (
+                "direct",
+                V6_DIRECT_PUB,
+                V6_DIRECT_SEC,
+                V6_DIRECT_FPR,
+                "6DF312145CD8E95B",
+                V6_DIRECT_SUB_FPR,
+                "D5CD6C179D09AF6C",
+            ),
+            (
+                "ed448",
+                V6_ED448_PUB,
+                V6_ED448_SEC,
+                V6_ED448_FPR,
+                "7E28DE22CCEABE90",
+                V6_ED448_SUB_FPR,
+                "14679FF4B0E95EFC",
+            ),
+            (
+                "sha384",
+                V6_SHA384_PUB,
+                V6_SHA384_SEC,
+                V6_SHA384_FPR,
+                "3226530229192AD9",
+                V6_SHA384_SUB_FPR,
+                "FBCE3482A635EAFF",
+            ),
+        ] {
+            let anchors = v6_anchors(&[primary]);
+            let rows = key_status_v6(pubkey, now, &anchors)
+                .unwrap_or_else(|err| panic!("{name} public: {err:?}"));
+            let rows_sec = key_status_v6(sec, now, &anchors)
+                .unwrap_or_else(|err| panic!("{name} secret: {err:?}"));
+            assert_eq!(rows, rows_sec, "{name}: public and secret rows differ");
+            assert_eq!(rows.len(), 2, "{name}");
+            assert_eq!(rows[0].fingerprint, primary);
+            assert_eq!(rows[0].key_id, primary_id);
+            assert_eq!(rows[0].primary_fingerprint, primary);
+            assert!(!rows[0].is_subkey);
+            assert_eq!(rows[0].created_at, V6_T0);
+            assert_eq!(rows[0].expires_at, None);
+            assert_eq!(rows[0].revoked_at, None);
+            assert_caps(&rows[0], true, true, false, false);
+            assert_valid(&rows[0], true);
+            assert_eq!(rows[1].fingerprint, sub);
+            assert_eq!(rows[1].key_id, sub_id);
+            assert_eq!(rows[1].primary_fingerprint, primary);
+            assert!(rows[1].is_subkey);
+            assert_eq!(rows[1].created_at, V6_T0);
+            assert_eq!(rows[1].expires_at, None);
+            assert_eq!(rows[1].revoked_at, None);
+            assert_caps(&rows[1], false, false, true, false);
+            assert_valid(&rows[1], true);
+        }
+
+        // Signing subkey first, then encryption subkey in packet order.
+        let anchors = v6_anchors(&[V6_SIGNSUB_FPR]);
+        let rows = key_status_v6(V6_SIGNSUB_PUB, now, &anchors).expect("signsub");
+        assert_eq!(rows.len(), 3);
+        let expected = [
+            (V6_SIGNSUB_FPR, "10ED9CF07AA2650D", false),
+            (V6_SIGNSUB_SIGN_FPR, "C83127AEEB89B8DC", true),
+            (V6_SIGNSUB_ENC_FPR, "46AE2BD6DD45F46E", true),
+        ];
+        for (index, (fingerprint, key_id, is_subkey)) in expected.into_iter().enumerate() {
+            assert_eq!(rows[index].fingerprint, fingerprint);
+            assert_eq!(rows[index].key_id, key_id);
+            assert_eq!(rows[index].primary_fingerprint, V6_SIGNSUB_FPR);
+            assert_eq!(rows[index].is_subkey, is_subkey);
+            assert_valid(&rows[index], true);
+        }
+        assert_caps(&rows[0], true, false, false, false);
+        assert_caps(&rows[1], false, true, false, false);
+        assert_caps(&rows[2], false, false, true, false);
+        assert_eq!(
+            key_status_v6(V6_SIGNSUB_SEC, now, &anchors).expect("signsub secret"),
+            rows
+        );
+
+        // RFC 9580 Appendix A.3 certificate, A.4 secret key and A.5 locked
+        // secret key all yield identical status rows at the same time.
+        let a3 = v6_dearmor(include_str!(
+            "../../tests/v6/rfc9580/rfc9580-a3-v6-cert.asc"
+        ));
+        let a4 = v6_dearmor(include_str!(
+            "../../tests/v6/rfc9580/rfc9580-a4-v6-secret.asc"
+        ));
+        let a5 = v6_dearmor(include_str!(
+            "../../tests/v6/rfc9580/rfc9580-a5-v6-secret-locked.asc"
+        ));
+        let anchors = v6_anchors(&[V6_RFC_A3_FPR]);
+        let rows = key_status_v6(&a3, now, &anchors).expect("rfc a3");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].fingerprint, V6_RFC_A3_FPR);
+        assert_eq!(rows[0].key_id, "CB186C4F0609A697");
+        assert_eq!(rows[1].fingerprint, V6_RFC_A3_SUB_FPR);
+        assert_eq!(rows[1].key_id, "12C83F1E706F6308");
+        assert_eq!(rows[0].created_at, 1_669_824_483);
+        assert_eq!(rows[1].created_at, 1_669_824_483);
+        assert_caps(&rows[0], true, true, false, false);
+        assert_caps(&rows[1], false, false, true, false);
+        assert_valid(&rows[0], true);
+        assert_valid(&rows[1], true);
+        assert_eq!(key_status_v6(&a4, now, &anchors).expect("rfc a4"), rows);
+        assert_eq!(key_status_v6(&a5, now, &anchors).expect("rfc a5"), rows);
+    }
+
+    #[test]
+    fn v6_status_trust_anchors_are_strict_and_never_change_lifecycle() {
+        // 64-hex anchors ignore surrounding ASCII whitespace and case.
+        let padded = format!("  {}  ", V6_ED25519_FPR.to_ascii_lowercase());
+        let anchors = parse_trust_anchors_v6([Some(padded.as_str()), Some(V6_ED25519_FPR)])
+            .expect("padded v6 anchors");
+        assert_eq!(anchors.len(), 2);
+        assert_eq!(anchors[0], anchors[1]);
+        assert_eq!(anchors[0], v6_anchors(&[V6_ED25519_FPR])[0]);
+
+        let trusted = key_status_v6(V6_ED25519_PUB, V6_T0, &anchors).expect("trusted rows");
+        assert!(trusted.iter().all(|row| row.trusted));
+        let untrusted = key_status_v6(V6_ED25519_PUB, V6_T0, &[]).expect("untrusted rows");
+        assert!(untrusted.iter().all(|row| !row.trusted));
+        for (a, b) in trusted.iter().zip(&untrusted) {
+            assert_eq!(a.fingerprint, b.fingerprint);
+            assert_eq!(a.valid, b.valid);
+            assert_eq!(a.status, b.status);
+            assert_eq!(a.reason, b.reason);
+            assert_eq!(a.expires_at, b.expires_at);
+            assert_eq!(a.revoked_at, b.revoked_at);
+            assert_eq!(a.can_certify, b.can_certify);
+            assert_eq!(a.can_sign, b.can_sign);
+            assert_eq!(a.can_encrypt, b.can_encrypt);
+            assert_eq!(a.can_authenticate, b.can_authenticate);
+        }
+
+        // A subkey fingerprint or another primary fingerprint never trusts
+        // the block, including its subkey rows.
+        for wrong in [V6_ED25519_SUB_FPR, V6_DIRECT_FPR] {
+            let rows = key_status_v6(V6_ED25519_PUB, V6_T0, &v6_anchors(&[wrong]))
+                .expect("untrusted rows");
+            assert!(rows.iter().all(|row| !row.trusted));
+            assert!(rows.iter().all(|row| row.valid && row.status == "valid"));
+        }
+
+        // Strict 64-hex parsing: empty input is valid and trusts nothing,
+        // malformed entries preserve the caller's original text in the error.
+        assert_eq!(
+            parse_trust_anchors_v6([]).expect("empty"),
+            Vec::<[u8; 32]>::new()
+        );
+        assert_eq!(
+            parse_trust_anchors_v6([None]),
+            Err(SignError::InvalidTrustAnchor(String::new()))
+        );
+        for bad in [
+            " ".to_owned(),
+            "0".repeat(63),
+            "0".repeat(65),
+            format!("G{}", "0".repeat(63)),
+            "00 00".to_owned(),
+            "ff\u{00e9}".to_owned(),
+            V6_ED25519_FPR.chars().take(40).collect(),
+        ] {
+            assert_eq!(
+                parse_trust_anchors_v6([Some(bad.as_str())]),
+                Err(SignError::InvalidTrustAnchor(bad.clone())),
+                "anchor {bad:?} must be rejected"
+            );
+        }
+        // The frozen V4 parser accepts only 40-hex anchors, not 64-hex ones.
+        assert_eq!(
+            parse_trust_anchors([Some(V6_ED25519_FPR)]),
+            Err(SignError::InvalidTrustAnchor(V6_ED25519_FPR.to_owned()))
+        );
+        assert_eq!(
+            parse_trust_anchors_v6([Some(CONTROL_FPR)]),
+            Err(SignError::InvalidTrustAnchor(CONTROL_FPR.to_owned()))
+        );
+    }
+
+    #[test]
+    fn v6_status_lifecycle_expiry_and_revocation() {
+        // A direct-key self-signature dated after `at_time` does not count:
+        // at the key creation time there is no active self-signature.
+        let rows = key_status_v6(V6_NO_SELF_PUB, V6_T0, &[]).expect("no active selfsig");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].fingerprint, V6_NO_SELF_FPR);
+        assert_eq!(rows[1].fingerprint, V6_NO_SELF_SUB_FPR);
+        assert_eq!(
+            key_status_v6(V6_NO_SELF_SEC, V6_T0, &[]).expect("no active selfsig secret"),
+            rows
+        );
+        for row in &rows {
+            assert!(!row.valid);
+            assert_eq!(row.status, "no_valid_self_signature");
+            assert_eq!(row.reason, Some("Key has no valid self-signature"));
+            assert_eq!(row.expires_at, None);
+            assert_eq!(row.revoked_at, None);
+        }
+        assert_caps(&rows[0], false, false, false, false);
+        assert_caps(&rows[1], false, false, true, false);
+        let rows = key_status_v6(V6_NO_SELF_PUB, V6_T0 + 3_600, &[]).expect("selfsig active");
+        assert!(rows.iter().all(|row| row.valid && row.status == "valid"));
+
+        // Expired primary: both rows report the primary's expiry boundary and
+        // fail closed once it is reached, while the subkey keeps its own
+        // capability flags.
+        let rows = key_status_v6(V6_EXPIRED_KEY_PUB, V6_EXPIRES_AT - 1, &[]).expect("before");
+        assert_eq!(rows[0].fingerprint, V6_EXPIRED_KEY_FPR);
+        assert_eq!(rows[1].fingerprint, V6_EXPIRED_KEY_SUB_FPR);
+        assert_eq!(
+            key_status_v6(V6_EXPIRED_KEY_SEC, V6_EXPIRES_AT - 1, &[]).expect("expired key secret"),
+            rows
+        );
+        assert_eq!(rows[0].expires_at, Some(V6_EXPIRES_AT));
+        assert_eq!(rows[1].expires_at, Some(V6_EXPIRES_AT));
+        assert!(rows.iter().all(|row| row.valid && row.status == "valid"));
+        let rows = key_status_v6(V6_EXPIRED_KEY_PUB, V6_EXPIRES_AT, &[]).expect("expired");
+        for row in &rows {
+            assert!(!row.valid);
+            assert_eq!(row.status, "expired");
+            assert_eq!(row.reason, Some("Key has expired"));
+            assert_eq!(row.expires_at, Some(V6_EXPIRES_AT));
+        }
+        assert_caps(&rows[0], true, true, false, false);
+        assert_caps(&rows[1], false, false, true, false);
+
+        // Expired subkey leaves the primary valid.
+        let rows = key_status_v6(V6_EXPIRED_SUB_PUB, V6_EXPIRES_AT - 1, &[]).expect("before");
+        assert_eq!(rows[0].fingerprint, V6_EXPIRED_SUB_FPR);
+        assert_eq!(rows[1].fingerprint, V6_EXPIRED_ENC_SUB_FPR);
+        assert_eq!(
+            key_status_v6(V6_EXPIRED_SUB_SEC, V6_EXPIRES_AT - 1, &[])
+                .expect("expired subkey secret"),
+            rows
+        );
+        assert_eq!(rows[0].expires_at, None);
+        assert_eq!(rows[1].expires_at, Some(V6_EXPIRES_AT));
+        assert!(rows.iter().all(|row| row.valid));
+        let rows = key_status_v6(V6_EXPIRED_SUB_PUB, V6_EXPIRES_AT, &[]).expect("expired");
+        assert_valid(&rows[0], false);
+        assert_eq!(rows[0].expires_at, None);
+        assert!(!rows[1].valid);
+        assert_eq!(rows[1].status, "expired");
+        assert_eq!(rows[1].reason, Some("Key has expired"));
+        assert_eq!(rows[1].expires_at, Some(V6_EXPIRES_AT));
+        assert_caps(&rows[1], false, false, true, false);
+
+        // Primary revocation: future revocation is visible in revoked_at but
+        // only takes effect at its timestamp; subkey rows cascade.
+        let rows = key_status_v6(V6_REVOKED_KEY_PUB, V6_REVOKED_AT - 1, &[]).expect("before");
+        assert_eq!(rows[0].fingerprint, V6_REVOKED_KEY_FPR);
+        assert_eq!(rows[1].fingerprint, V6_REVOKED_KEY_SUB_FPR);
+        assert_eq!(
+            key_status_v6(V6_REVOKED_KEY_SEC, V6_REVOKED_AT - 1, &[]).expect("revoked key secret"),
+            rows
+        );
+        assert!(rows.iter().all(|row| row.valid && row.status == "valid"));
+        assert_eq!(rows[0].revoked_at, Some(V6_REVOKED_AT));
+        assert_eq!(rows[1].revoked_at, Some(V6_REVOKED_AT));
+        let rows = key_status_v6(V6_REVOKED_KEY_PUB, V6_REVOKED_AT, &[]).expect("revoked");
+        for row in &rows {
+            assert!(!row.valid);
+            assert_eq!(row.status, "revoked");
+            assert_eq!(row.reason, Some("Key has been revoked"));
+            assert_eq!(row.revoked_at, Some(V6_REVOKED_AT));
+        }
+        assert_caps(&rows[0], true, true, false, false);
+        assert_caps(&rows[1], false, false, true, false);
+
+        // Subkey revocation leaves the primary valid.
+        let rows = key_status_v6(V6_REVOKED_SUB_PUB, V6_REVOKED_AT - 1, &[]).expect("before");
+        assert_eq!(rows[0].fingerprint, V6_REVOKED_SUB_FPR);
+        assert_eq!(rows[1].fingerprint, V6_REVOKED_ENC_SUB_FPR);
+        assert_eq!(
+            key_status_v6(V6_REVOKED_SUB_SEC, V6_REVOKED_AT - 1, &[])
+                .expect("revoked subkey secret"),
+            rows
+        );
+        assert_eq!(rows[0].revoked_at, None);
+        assert_eq!(rows[1].revoked_at, Some(V6_REVOKED_AT));
+        assert!(rows.iter().all(|row| row.valid && row.status == "valid"));
+        let rows = key_status_v6(V6_REVOKED_SUB_PUB, V6_REVOKED_AT, &[]).expect("revoked");
+        assert_valid(&rows[0], false);
+        assert_eq!(rows[0].revoked_at, None);
+        assert!(!rows[1].valid);
+        assert_eq!(rows[1].status, "revoked");
+        assert_eq!(rows[1].reason, Some("Key has been revoked"));
+        assert_eq!(rows[1].revoked_at, Some(V6_REVOKED_AT));
+        assert_caps(&rows[1], false, false, true, false);
+
+        // Not-yet-valid applies at the component creation boundary.
+        let rows = key_status_v6(V6_ED25519_PUB, V6_T0 - 1, &[]).expect("not yet valid");
+        for row in &rows {
+            assert!(!row.valid);
+            assert_eq!(row.status, "not_yet_valid");
+            assert_eq!(row.reason, Some("Key is not yet valid"));
+        }
+    }
+
+    #[test]
+    fn v6_status_unsupported_revocation_fails_closed() {
+        for (name, pubkey, sec, primary, sub) in [
+            (
+                "designated revoker",
+                V6_DESIGNATED_PUB,
+                V6_DESIGNATED_SEC,
+                V6_DESIGNATED_FPR,
+                V6_DESIGNATED_SUB_FPR,
+            ),
+            (
+                "foreign revocation",
+                V6_FOREIGN_PUB,
+                V6_FOREIGN_SEC,
+                V6_FOREIGN_FPR,
+                V6_FOREIGN_SUB_FPR,
+            ),
+        ] {
+            let anchors = v6_anchors(&[primary]);
+            for (label, key, trusted) in [(name, pubkey, true), (name, sec, true)] {
+                let rows = key_status_v6(key, V6_T0, &anchors).expect("unsupported rows");
+                assert_eq!(rows.len(), 2, "{label}");
+                assert_eq!(rows[0].fingerprint, primary);
+                assert_eq!(rows[1].fingerprint, sub);
+                for row in &rows {
+                    assert!(!row.valid, "{label}");
+                    assert_eq!(row.status, "unsupported_revocation");
+                    assert_eq!(row.reason, Some("Unsupported revocation mechanism"));
+                    assert_eq!(row.expires_at, None);
+                    assert_eq!(row.revoked_at, None);
+                    assert_eq!(row.created_at, V6_T0);
+                    assert_eq!(row.trusted, trusted);
+                    assert_caps(row, false, false, false, false);
+                }
+            }
+            let untrusted = key_status_v6(pubkey, V6_T0, &[]).expect("untrusted rows");
+            assert!(untrusted.iter().all(|row| !row.trusted));
+            assert!(
+                untrusted
+                    .iter()
+                    .all(|row| row.status == "unsupported_revocation")
+            );
+            // The status is fail-closed at every time, including the far
+            // future.
+            let later = key_status_v6(pubkey, V6_T0 + 1_000_000, &anchors)
+                .expect("unsupported future rows");
+            assert!(
+                later
+                    .iter()
+                    .all(|row| row.status == "unsupported_revocation" && !row.valid)
+            );
+        }
+    }
+
+    #[test]
+    fn v6_status_rejects_v4_v5_and_malformed_inputs() {
+        // V4 key blocks, including the frozen lifecycle fixtures, are
+        // rejected by the v6-only API, and root keys are corrupt. The V4 API
+        // mirrors that and rejects V6 blocks.
+        assert_eq!(
+            key_status_v6(LIFECYCLE_CONTROL_PUB, V6_T0, &[]),
+            Err(SignError::CorruptKey)
+        );
+        assert!(key_status(LIFECYCLE_CONTROL_PUB, LIFECYCLE_T0, &[]).is_ok());
+        assert_eq!(
+            key_status(V6_ED25519_PUB, V6_T0, &[]),
+            Err(SignError::CorruptKey)
+        );
+        assert_eq!(key_status_v6(b"", V6_T0, &[]), Err(SignError::CorruptKey));
+        assert_eq!(
+            key_status_v6(b"not a key", V6_T0, &[]),
+            Err(SignError::CorruptKey)
+        );
+
+        // Truncated key material or tampered signature bytes fail closed.
+        let truncated = &V6_ED25519_PUB[..V6_ED25519_PUB.len() - 1];
+        assert_eq!(
+            key_status_v6(truncated, V6_T0, &[]),
+            Err(SignError::CorruptKey)
+        );
+        let mut tampered = V6_ED25519_PUB.to_vec();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert_eq!(
+            key_status_v6(&tampered, V6_T0, &[]),
+            Err(SignError::CorruptKey)
+        );
+        assert_eq!(
+            key_status_v6(&tampered, V6_T0, &v6_anchors(&[V6_ED25519_FPR])),
+            Err(SignError::CorruptKey)
+        );
+
+        // Public-key packets with trailing bytes after the declared material
+        // are malformed, as in the ID parser.
+        let mut trailing = vec![0xc6, 0x2a];
+        trailing.extend_from_slice(&[6]);
+        trailing.extend_from_slice(&0u32.to_be_bytes());
+        trailing.push(27);
+        trailing.extend_from_slice(&32u32.to_be_bytes());
+        trailing.extend_from_slice(&[0u8; 32]);
+        assert_eq!(
+            key_status_v6(&trailing, V6_T0, &[]),
+            Err(SignError::CorruptKey)
+        );
+        trailing[1] += 1;
+        trailing.push(0);
+        assert_eq!(
+            key_status_v6(&trailing, V6_T0, &[]),
+            Err(SignError::CorruptKey)
+        );
+    }
+
+    #[test]
+    fn v6_status_keyring_order_and_trust_per_block() {
+        let mut keyring = V6_DIRECT_PUB.to_vec();
+        keyring.extend_from_slice(V6_ED25519_PUB);
+        keyring.extend_from_slice(V6_SIGNSUB_PUB);
+        let anchors = v6_anchors(&[V6_DIRECT_FPR, V6_SIGNSUB_FPR]);
+        let rows = key_status_v6(&keyring, V6_T0, &anchors).expect("v6 keyring");
+        let fingerprints: Vec<&str> = rows.iter().map(|row| row.fingerprint.as_str()).collect();
+        assert_eq!(
+            fingerprints,
+            vec![
+                V6_DIRECT_FPR,
+                V6_DIRECT_SUB_FPR,
+                V6_ED25519_FPR,
+                V6_ED25519_SUB_FPR,
+                V6_SIGNSUB_FPR,
+                V6_SIGNSUB_SIGN_FPR,
+                V6_SIGNSUB_ENC_FPR,
+            ]
+        );
+        assert_eq!(
+            rows.iter().map(|row| row.trusted).collect::<Vec<_>>(),
+            vec![true, true, false, false, true, true, true]
+        );
+        assert!(rows.iter().all(|row| row.valid && row.status == "valid"));
+        assert_eq!(rows[0].primary_fingerprint, V6_DIRECT_FPR);
+        assert_eq!(rows[1].primary_fingerprint, V6_DIRECT_FPR);
+        assert_eq!(rows[2].primary_fingerprint, V6_ED25519_FPR);
+        assert_eq!(rows[3].primary_fingerprint, V6_ED25519_FPR);
+        assert_eq!(rows[4].primary_fingerprint, V6_SIGNSUB_FPR);
+        assert_eq!(rows[5].primary_fingerprint, V6_SIGNSUB_FPR);
+        assert_eq!(rows[6].primary_fingerprint, V6_SIGNSUB_FPR);
+
+        // A keyring containing an unsupported revocation block reports it
+        // fail-closed while leaving other blocks untouched.
+        let mut mixed = V6_DESIGNATED_PUB.to_vec();
+        mixed.extend_from_slice(V6_ED25519_PUB);
+        let rows = key_status_v6(
+            &mixed,
+            V6_T0,
+            &v6_anchors(&[V6_DESIGNATED_FPR, V6_ED25519_FPR]),
+        )
+        .expect("mixed keyring");
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].status, "unsupported_revocation");
+        assert_eq!(rows[1].status, "unsupported_revocation");
+        assert_valid(&rows[2], true);
+        assert_valid(&rows[3], true);
+
+        // A trailing malformed block rejects the entire keyring.
+        let mut corrupt = keyring.clone();
+        corrupt.extend_from_slice(&V6_ED25519_PUB[..V6_ED25519_PUB.len() - 1]);
+        assert_eq!(
+            key_status_v6(&corrupt, V6_T0, &anchors),
+            Err(SignError::CorruptKey)
         );
     }
 }

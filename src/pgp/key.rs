@@ -9,6 +9,7 @@
 //! used as a superset of contrib, which only understands RSA, ElGamal and DSA.
 
 use sha1::{Digest, Sha1};
+use sha2::Sha256;
 use zeroize::Zeroizing;
 
 use super::Error;
@@ -39,6 +40,15 @@ pub(crate) const ALG_DSA: u8 = 17;
 pub(crate) const ALG_ECDH: u8 = 18;
 pub(crate) const ALG_ECDSA: u8 = 19;
 pub(crate) const ALG_EDDSA: u8 = 22;
+pub(crate) const ALG_X25519: u8 = 25;
+pub(crate) const ALG_X448: u8 = 26;
+pub(crate) const ALG_ED25519: u8 = 27;
+pub(crate) const ALG_ED448: u8 = 28;
+
+const ALG_ED25519_KEY_LEN: usize = 32;
+const ALG_X25519_KEY_LEN: usize = 32;
+const ALG_ED448_KEY_LEN: usize = 57;
+const ALG_X448_KEY_LEN: usize = 56;
 
 /// Public parameters of an encryption-capable key.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -74,14 +84,44 @@ pub(crate) enum Material {
         oid: Vec<u8>,
         point: Vec<u8>,
     },
+    /// RFC 9580 v6 raw curve keys.
+    X25519(Vec<u8>),
+    X448(Vec<u8>),
+    Ed25519(Vec<u8>),
+    Ed448(Vec<u8>),
+}
+
+/// Fingerprint bytes; the variant identifies the key version (V4 = SHA-1,
+/// V6 = SHA-256). Frozen V4 callers only ever see `V4`, while the additive
+/// `_v6` API only ever sees `V6`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum KeyFingerprint {
+    V4([u8; 20]),
+    V6([u8; 32]),
+}
+
+impl KeyFingerprint {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::V4(bytes) => bytes,
+            Self::V6(bytes) => bytes,
+        }
+    }
+
+    pub(crate) fn as_v4(&self) -> Option<&[u8; 20]> {
+        match self {
+            Self::V4(bytes) => Some(bytes),
+            Self::V6(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PublicKey {
     pub(crate) algorithm: u8,
     pub(crate) key_id: [u8; 8],
-    pub(crate) fingerprint: [u8; 20],
-    /// V4 key creation timestamp (seconds since the Unix epoch).
+    pub(crate) fingerprint: KeyFingerprint,
+    /// Key creation timestamp (seconds since the Unix epoch).
     pub(crate) created_at: u32,
     /// Length of the public part inside the packet body. Used to rebuild a
     /// public key packet from a secret key packet for verification.
@@ -149,26 +189,12 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Parse the public part of a V4 key or subkey packet body.
-///
-/// The secret part, if any, is ignored: the caller only needs the public
-/// parameters and the key ID.
-pub(crate) fn parse_public(body: &[u8]) -> Result<PublicKey, Error> {
-    let mut reader = Reader::new(body);
-
-    if reader.byte()? != 4 {
-        return Err(Error::NotV4Key);
-    }
-    // Creation time; included in the fingerprint material.
-    let created_at = u32::from_be_bytes(
-        reader
-            .bytes(4)?
-            .try_into()
-            .expect("4-byte key creation timestamp"),
-    );
-    let algorithm = reader.byte()?;
-
-    let (material, can_encrypt) = match algorithm {
+fn parse_material(
+    reader: &mut Reader<'_>,
+    algorithm: u8,
+    allow_v6_curves: bool,
+) -> Result<(Material, bool), Error> {
+    Ok(match algorithm {
         ALG_RSA_ENCRYPT_SIGN | ALG_RSA_ENCRYPT | ALG_RSA_SIGN => {
             let n = reader.mpi()?;
             let e = reader.mpi()?;
@@ -218,8 +244,46 @@ pub(crate) fn parse_public(body: &[u8]) -> Result<PublicKey, Error> {
             let point = reader.mpi()?;
             (Material::Eddsa { oid, point }, false)
         }
+        ALG_X25519 if allow_v6_curves => (
+            Material::X25519(reader.bytes(ALG_X25519_KEY_LEN)?.to_vec()),
+            true,
+        ),
+        ALG_X448 if allow_v6_curves => (
+            Material::X448(reader.bytes(ALG_X448_KEY_LEN)?.to_vec()),
+            true,
+        ),
+        ALG_ED25519 if allow_v6_curves => (
+            Material::Ed25519(reader.bytes(ALG_ED25519_KEY_LEN)?.to_vec()),
+            false,
+        ),
+        ALG_ED448 if allow_v6_curves => (
+            Material::Ed448(reader.bytes(ALG_ED448_KEY_LEN)?.to_vec()),
+            false,
+        ),
         _ => return Err(Error::UnknownPubAlgo),
-    };
+    })
+}
+
+/// Parse the public part of a V4 key or subkey packet body.
+///
+/// The secret part, if any, is ignored: the caller only needs the public
+/// parameters and the key ID.
+pub(crate) fn parse_public(body: &[u8]) -> Result<PublicKey, Error> {
+    let mut reader = Reader::new(body);
+
+    if reader.byte()? != 4 {
+        return Err(Error::NotV4Key);
+    }
+    // Creation time; included in the fingerprint material.
+    let created_at = u32::from_be_bytes(
+        reader
+            .bytes(4)?
+            .try_into()
+            .expect("4-byte key creation timestamp"),
+    );
+    let algorithm = reader.byte()?;
+
+    let (material, can_encrypt) = parse_material(&mut reader, algorithm, false)?;
 
     let public_len = reader.pos;
     let fingerprint = compute_fingerprint(body, public_len);
@@ -229,7 +293,59 @@ pub(crate) fn parse_public(body: &[u8]) -> Result<PublicKey, Error> {
     Ok(PublicKey {
         algorithm,
         key_id,
-        fingerprint,
+        fingerprint: KeyFingerprint::V4(fingerprint),
+        created_at,
+        public_len,
+        can_encrypt,
+        material,
+    })
+}
+
+/// Parse the public part of an RFC 9580 v6 key or subkey packet body.
+///
+/// A v6 key carries an explicit four-octet public-material length after the
+/// algorithm identifier. The secret part of a secret key packet, if any, is
+/// ignored.
+pub(crate) fn parse_public_v6(body: &[u8]) -> Result<PublicKey, Error> {
+    let mut reader = Reader::new(body);
+
+    if reader.byte()? != 6 {
+        return Err(Error::NotV6Key);
+    }
+    let created_at = u32::from_be_bytes(
+        reader
+            .bytes(4)?
+            .try_into()
+            .expect("4-byte key creation timestamp"),
+    );
+    let algorithm = reader.byte()?;
+    let material_len = u32::from_be_bytes(
+        reader
+            .bytes(4)?
+            .try_into()
+            .expect("4-byte v6 material length"),
+    ) as usize;
+    if material_len == 0 {
+        return Err(Error::CorruptData);
+    }
+    let material_bytes = reader.bytes(material_len)?;
+    let public_len = reader.pos;
+    u32::try_from(public_len).map_err(|_| Error::CorruptData)?;
+
+    let mut material_reader = Reader::new(material_bytes);
+    let (material, can_encrypt) = parse_material(&mut material_reader, algorithm, true)?;
+    if !material_reader.rest().is_empty() {
+        return Err(Error::CorruptData);
+    }
+
+    let fingerprint = compute_fingerprint_v6(body, public_len)?;
+    let mut key_id = [0u8; 8];
+    key_id.copy_from_slice(&fingerprint[..8]);
+
+    Ok(PublicKey {
+        algorithm,
+        key_id,
+        fingerprint: KeyFingerprint::V6(fingerprint),
         created_at,
         public_len,
         can_encrypt,
@@ -245,6 +361,17 @@ fn compute_fingerprint(body: &[u8], public_len: usize) -> [u8; 20] {
     digest.update([0x99, (len >> 8) as u8, (len & 0xff) as u8]);
     digest.update(&body[..public_len]);
     digest.finalize().into()
+}
+
+/// The V6 fingerprint: SHA-256 over `0x9B || len32 || public key packet
+/// body`. The V6 key ID is its high 64 bits.
+fn compute_fingerprint_v6(body: &[u8], public_len: usize) -> Result<[u8; 32], Error> {
+    let len = u32::try_from(public_len).map_err(|_| Error::CorruptData)?;
+    let mut digest = Sha256::new();
+    digest.update([0x9b]);
+    digest.update(len.to_be_bytes());
+    digest.update(body.get(..public_len).ok_or(Error::CorruptData)?);
+    Ok(digest.finalize().into())
 }
 
 fn read_pubenc_keyid(body: &[u8]) -> Result<[u8; 8], Error> {
@@ -304,6 +431,57 @@ pub(crate) fn key_id(data: &[u8]) -> Result<KeyId, Error> {
     }
     if got_symenc_key > 0 {
         return Ok(KeyId::Symmetric);
+    }
+    Err(Error::NoUsableKey)
+}
+
+/// `pgp_key_id_v6()`: like [`key_id`] but strictly for v6 key blocks only.
+///
+/// Message inspection (PKESK/SKESK) is deliberately not part of the SQL 2.4
+/// read-only v6 surface: those packet types are rejected rather than
+/// interpreted. V4 and V5 key blocks are rejected with `NotV6Key`.
+pub(crate) fn key_id_v6(data: &[u8]) -> Result<KeyId, Error> {
+    let packets = parse_packets(data)?;
+    let mut got_main_key = false;
+    let mut got_pub_key = 0usize;
+    let mut found = None;
+
+    for Packet { tag, body } in packets {
+        match tag {
+            TAG_SECRET_KEY | TAG_PUBLIC_KEY => {
+                if got_main_key {
+                    return Err(Error::MultipleKeys);
+                }
+                got_main_key = true;
+                let key = parse_public_v6(&body)?;
+                if tag == TAG_PUBLIC_KEY && key.public_len != body.len() {
+                    return Err(Error::CorruptData);
+                }
+            }
+            TAG_SECRET_SUBKEY | TAG_PUBLIC_SUBKEY => {
+                let key = parse_public_v6(&body)?;
+                if tag == TAG_PUBLIC_SUBKEY && key.public_len != body.len() {
+                    return Err(Error::CorruptData);
+                }
+                if key.can_encrypt {
+                    got_pub_key += 1;
+                    found = Some(KeyId::Key(key.key_id));
+                }
+            }
+            TAG_SIGNATURE | TAG_MARKER | TAG_TRUST | TAG_USER_ID | TAG_USER_ATTR | TAG_PRIV_61 => {}
+            TAG_PUBENCRYPTED_SESSKEY
+            | TAG_SYMENCRYPTED_SESSKEY
+            | TAG_SYMENCRYPTED_DATA
+            | TAG_SYMENCRYPTED_DATA_MDC => return Err(Error::UnexpectedPacket),
+            _ => return Err(Error::CorruptData),
+        }
+    }
+
+    if got_pub_key > 1 {
+        return Err(Error::MultipleKeys);
+    }
+    if got_pub_key > 0 {
+        return Ok(found.expect("a key was found"));
     }
     Err(Error::NoUsableKey)
 }
@@ -734,5 +912,137 @@ mod tests {
             key_id(b"\x99\x00\x01\x01\x04\x00\x00\x00\x00\x01"),
             Err(Error::CorruptData)
         );
+    }
+
+    const V6_ED25519_PUB: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6.pub.gpg");
+    const V6_ED25519_SEC: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6.sec.gpg");
+    const V6_PROTECTED_PUB: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-protected.pub.gpg");
+    const V6_DIRECT_PUB: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-direct.pub.gpg");
+    const V6_SIGNSUB_PUB: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-signsub.pub.gpg");
+    const V6_ED448_PUB: &[u8] = include_bytes!("../../tests/v6/generated/ed448-x448-v6.pub.gpg");
+    const V6_SHA384_PUB: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-sha384.pub.gpg");
+
+    fn v6_id(data: &[u8]) -> String {
+        key_id_v6(data).unwrap().as_text()
+    }
+
+    fn dearmor(text: &str) -> Vec<u8> {
+        let mut dearmor = ::pgp::armor::Dearmor::new(text.as_bytes());
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut dearmor, &mut bytes).expect("armor");
+        bytes
+    }
+
+    /// A minimal single V6 public-key packet (tag 6) with no subkeys.
+    fn minimal_v6_key(version: u8, algorithm: u8, material: &[u8]) -> Vec<u8> {
+        let mut body = vec![version];
+        body.extend_from_slice(&0u32.to_be_bytes());
+        body.push(algorithm);
+        body.extend_from_slice(&(material.len() as u32).to_be_bytes());
+        body.extend_from_slice(material);
+        let mut packet = vec![0xC0 | 6];
+        if body.len() < 192 {
+            packet.push(body.len() as u8);
+        } else {
+            packet.push(255);
+            packet.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        }
+        packet.extend_from_slice(&body);
+        packet
+    }
+
+    #[test]
+    fn v6_key_id_uses_the_high_64_bits_of_the_encryption_subkey() {
+        assert_eq!(v6_id(V6_ED25519_PUB), "EF17768708971326");
+        assert_eq!(v6_id(V6_ED25519_SEC), "EF17768708971326");
+        assert_eq!(v6_id(V6_PROTECTED_PUB), "0B45E404BFD180F0");
+        assert_eq!(v6_id(V6_DIRECT_PUB), "D5CD6C179D09AF6C");
+        assert_eq!(v6_id(V6_ED448_PUB), "14679FF4B0E95EFC");
+        assert_eq!(v6_id(V6_SHA384_PUB), "FBCE3482A635EAFF");
+        // A signing subkey is ignored; the encryption subkey is selected.
+        assert_eq!(v6_id(V6_SIGNSUB_PUB), "46AE2BD6DD45F46E");
+        let a3 = dearmor(include_str!(
+            "../../tests/v6/rfc9580/rfc9580-a3-v6-cert.asc"
+        ));
+        assert_eq!(v6_id(&a3), "12C83F1E706F6308");
+        let a4 = dearmor(include_str!(
+            "../../tests/v6/rfc9580/rfc9580-a4-v6-secret.asc"
+        ));
+        assert_eq!(v6_id(&a4), "12C83F1E706F6308");
+        let a5 = dearmor(include_str!(
+            "../../tests/v6/rfc9580/rfc9580-a5-v6-secret-locked.asc"
+        ));
+        assert_eq!(v6_id(&a5), "12C83F1E706F6308");
+    }
+
+    #[test]
+    fn v6_key_id_rejects_v4_v5_and_non_key_packets() {
+        for v4 in [RSA_PUB, SIGN_ONLY, DSA_PUB] {
+            assert_eq!(key_id_v6(v4), Err(Error::NotV6Key));
+        }
+        // A structurally valid V6-shaped key with version 5 is still V5.
+        let v5 = minimal_v6_key(5, ALG_ED25519, &[0u8; 32]);
+        assert_eq!(key_id_v6(&v5), Err(Error::NotV6Key));
+        // PKESK and SKESK/SKESK-encrypted messages are rejected, not inspected.
+        assert_eq!(key_id_v6(&[0xc1, 2, 3, 0]), Err(Error::UnexpectedPacket));
+        assert_eq!(key_id_v6(&[0xc3, 2, 4, 7]), Err(Error::UnexpectedPacket));
+        assert_eq!(key_id_v6(&[0xc9, 2, 4, 7]), Err(Error::UnexpectedPacket));
+        // Unknown packet tags are corrupt, not silently skipped.
+        assert_eq!(key_id_v6(&[0xfc, 1, 0]), Err(Error::CorruptData));
+    }
+
+    #[test]
+    fn v6_key_id_reports_missing_or_multiple_encryption_keys() {
+        let signing_only = minimal_v6_key(6, ALG_ED25519, &[0u8; 32]);
+        assert_eq!(key_id_v6(&signing_only), Err(Error::NoUsableKey));
+        let unknown_algorithm = minimal_v6_key(6, 99, &[0u8; 32]);
+        assert_eq!(key_id_v6(&unknown_algorithm), Err(Error::UnknownPubAlgo));
+        let mut keyring = V6_ED25519_PUB.to_vec();
+        keyring.extend_from_slice(V6_DIRECT_PUB);
+        assert_eq!(key_id_v6(&keyring), Err(Error::MultipleKeys));
+        assert_eq!(key_id_v6(b"\xde\xad\xbe\xef"), Err(Error::CorruptData));
+    }
+
+    #[test]
+    fn v6_public_parser_requires_exact_material_length() {
+        let mut packet = minimal_v6_key(6, ALG_ED25519, &[0u8; 32]);
+        let body_len = packet[1] as usize;
+        // Truncate the 32-byte Ed25519 material to 31 bytes but keep the
+        // declared material length, and adjust the packet length.
+        let mut body = packet[2..2 + body_len].to_vec();
+        body[6..10].copy_from_slice(&32u32.to_be_bytes());
+        body.pop();
+        let mut truncated = vec![packet[0], body.len() as u8];
+        truncated.extend_from_slice(&body);
+        let err = parse_public_v6(&body).unwrap_err();
+        assert_eq!(err, Error::CorruptData);
+        assert_eq!(key_id_v6(&truncated), Err(Error::CorruptData));
+
+        // Material length zero, trailing public-packet bytes, and a bad
+        // version.
+        let empty = minimal_v6_key(6, ALG_ED25519, &[]);
+        assert_eq!(key_id_v6(&empty), Err(Error::CorruptData));
+        let mut trailing = packet.clone();
+        trailing[1] += 1;
+        trailing.push(1);
+        assert_eq!(key_id_v6(&trailing), Err(Error::CorruptData));
+        let mut body = packet[2..2 + body_len].to_vec();
+        body[0] = 4;
+        assert_eq!(parse_public_v6(&body).unwrap_err(), Error::NotV6Key);
+
+        // Wrong material size for X25519/X448/Ed448.
+        let x25519_short = minimal_v6_key(6, ALG_X25519, &[0u8; 31]);
+        assert_eq!(key_id_v6(&x25519_short), Err(Error::CorruptData));
+        let x448_short = minimal_v6_key(6, ALG_X448, &[0u8; 55]);
+        assert_eq!(key_id_v6(&x448_short), Err(Error::CorruptData));
+        let ed448_short = minimal_v6_key(6, ALG_ED448, &[0u8; 56]);
+        assert_eq!(key_id_v6(&ed448_short), Err(Error::CorruptData));
+        let _ = &mut packet;
     }
 }

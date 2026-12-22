@@ -8,6 +8,11 @@ selection and error paths. Nothing here is secret.
 
 The protected keys use the passphrase `secret`.
 
+RFC 9580 v6 fixtures (deterministic rPGP keys/signatures and extracted
+Appendix A vectors) live in [`tests/v6/`](../v6/README.md); they are additive
+Stage 0 fixtures for the planned `_v6` SQL family and do not affect the V4
+fixtures below.
+
 ## Encryption and key-parsing corpus
 
 | File | Primary | Encryption subkey | `pgp_key_id()` |

@@ -760,7 +760,7 @@ post-quantum algorithms and PostgreSQL 20 remain out of scope for 1.x.
       PostgreSQL 15–19. This leaves RFC 9580 v6 keys and PostgreSQL 20 support
       as the remaining roadmap items.
 
-## Future plan — RFC 9580 v6 (planned, not started)
+## Future plan — RFC 9580 v6 (Stage 0 complete; implementation deferred)
 
 Detailed staged plan: `docs/rfc9580-v6.md`. Out of scope for frozen 1.x SQL
 `2.0`–`2.3`; any future work is additive and extension-only. rPGP 0.22.1
@@ -769,9 +769,17 @@ SHA-3, but the local V4 parser, trust anchors (`[u8; 20]` / 40-hex), lifecycle
 logic and PKESK v3/CFB encryption must be extended. GnuPG follows LibrePGP v5
 rather than RFC 9580 v6, so v6 interop is limited to Sequoia/rPGP/OpenPGP.js.
 
-- [ ] Stage 0: decide additive SQL contract/trust-anchor rules, generate
-      Sequoia/rPGP v6 fixtures and RFC 9580 vectors, document in
-      `tests/keys/README.md`; leave frozen SQL scripts untouched.
+- [x] Stage 0: decided the additive parallel `_v6` SQL contract (SQL `2.4`
+      adds `pgp_key_id_v6` and `pgp_key_status_v6` only; frozen functions stay
+      strict V4 with 40-hex anchors; `_v6` is V6-only with 64-hex anchors and
+      the same six status/reason codes), fixed the Ed25519/X25519 minimum plus
+      Ed448/X448 and the stage ordering; committed deterministic rPGP 0.22.1
+      fixtures in `tests/v6/generated/` (protected, direct-key-only, signing
+      subkey, detached signatures) and RFC 9580 Appendix A vectors in
+      `tests/v6/rfc9580/`; documented regeneration and attribution in
+      `tests/v6/README.md` (linked from `tests/keys/README.md`). `sq` was not
+      installed locally, so RFC vectors provide the independent corpus and
+      Sequoia cross-checks remain in Stages 2–3. Frozen SQL scripts untouched.
 - [ ] Stage 1: read-only v6 parsing, 64-hex fingerprints/key IDs,
       `pgp_key_id()`/`pgp_key_status()`, 64-hex trust anchors in a new
       additive API, v6 fuzz target (lowest-risk first step).

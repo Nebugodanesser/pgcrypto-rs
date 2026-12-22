@@ -1,0 +1,481 @@
+//! Deterministic RFC 9580 v6 fixture generator.
+//!
+//! Every fixture uses a fixed ChaCha8 seed and a fixed creation timestamp, so
+//! the generated key material, v6 signature salts, Argon2 salts/nonces and
+//! serialized bytes are fully reproducible without relying on the wall clock.
+//!
+//! Run from the repository root:
+//!
+//! ```sh
+//! cargo run --offline --manifest-path tools/v6-fixtures/Cargo.toml -- tests/v6/generated
+//! ```
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use pgp::{
+    composed::{
+        ArmorOptions, KeyType, SignedKeyDetails, SignedPublicKey, SignedSecretKey,
+        SignedSecretSubKey,
+    },
+    crypto::{aead::AeadAlgorithm, hash::HashAlgorithm, sym::SymmetricKeyAlgorithm},
+    errors::Result,
+    packet::{
+        self, Features, KeyFlags, PacketTrait, SignatureConfig, SignatureType, Subpacket,
+        SubpacketData, UserId,
+    },
+    ser::Serialize,
+    types::{
+        CompressionAlgorithm, KeyDetails, KeyVersion, PacketHeaderVersion, Password, S2kParams,
+        SigningKey, Tag, Timestamp,
+    },
+};
+use rand::SeedableRng;
+use rand_chacha::ChaCha8Rng;
+use smallvec::smallvec;
+
+/// 2026-01-01T00:00:00Z.
+const CREATED_AT: u32 = 1_767_225_600;
+const PASSPHRASE: &str = "secret";
+const DETACHED_PAYLOAD: &[u8] = b"pgcrypto RFC 9580 v6 fixture\n";
+
+#[derive(Clone, Copy)]
+struct FixtureSpec {
+    stem: &'static str,
+    seed: u64,
+    primary: PrimaryKind,
+    hash: HashAlgorithm,
+    primary_can_sign: bool,
+    signing_subkey: bool,
+    encryption_subkey: Option<EncryptionKind>,
+    uid: Option<&'static str>,
+    protected: bool,
+}
+
+#[derive(Clone, Copy)]
+enum PrimaryKind {
+    Ed25519,
+    Ed448,
+}
+
+#[derive(Clone, Copy)]
+enum EncryptionKind {
+    X25519,
+    X448,
+}
+
+impl PrimaryKind {
+    fn key_type(self) -> KeyType {
+        match self {
+            Self::Ed25519 => KeyType::Ed25519,
+            Self::Ed448 => KeyType::Ed448,
+        }
+    }
+}
+
+impl EncryptionKind {
+    fn key_type(self) -> KeyType {
+        match self {
+            Self::X25519 => KeyType::X25519,
+            Self::X448 => KeyType::X448,
+        }
+    }
+}
+
+struct Generated {
+    secret: SignedSecretKey,
+    primary_fpr: String,
+    primary_key_id: String,
+    subkey_fprs: Vec<String>,
+    subkey_key_ids: Vec<String>,
+}
+
+fn main() {
+    let out_dir = std::env::args()
+        .nth(1)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("tests/v6/generated"));
+    fs::create_dir_all(&out_dir).expect("create output directory");
+
+    let specs = [
+        FixtureSpec {
+            stem: "ed25519-x25519-v6",
+            seed: 0x5636_0001,
+            primary: PrimaryKind::Ed25519,
+            hash: HashAlgorithm::Sha256,
+            primary_can_sign: true,
+            signing_subkey: false,
+            encryption_subkey: Some(EncryptionKind::X25519),
+            uid: Some("PGCRYPTO V6 Ed25519+X25519 <v6-ed25519@example.invalid>"),
+            protected: false,
+        },
+        FixtureSpec {
+            stem: "ed25519-x25519-v6-protected",
+            seed: 0x5636_0002,
+            primary: PrimaryKind::Ed25519,
+            hash: HashAlgorithm::Sha256,
+            primary_can_sign: true,
+            signing_subkey: false,
+            encryption_subkey: Some(EncryptionKind::X25519),
+            uid: Some("PGCRYPTO V6 Protected <v6-protected@example.invalid>"),
+            protected: true,
+        },
+        FixtureSpec {
+            stem: "ed25519-x25519-v6-direct",
+            seed: 0x5636_0003,
+            primary: PrimaryKind::Ed25519,
+            hash: HashAlgorithm::Sha256,
+            primary_can_sign: true,
+            signing_subkey: false,
+            encryption_subkey: Some(EncryptionKind::X25519),
+            uid: None,
+            protected: false,
+        },
+        FixtureSpec {
+            stem: "ed25519-x25519-v6-signsub",
+            seed: 0x5636_0004,
+            primary: PrimaryKind::Ed25519,
+            hash: HashAlgorithm::Sha256,
+            primary_can_sign: false,
+            signing_subkey: true,
+            encryption_subkey: Some(EncryptionKind::X25519),
+            uid: Some("PGCRYPTO V6 Signing Subkey <v6-signsub@example.invalid>"),
+            protected: false,
+        },
+        FixtureSpec {
+            stem: "ed448-x448-v6",
+            seed: 0x5636_0005,
+            primary: PrimaryKind::Ed448,
+            hash: HashAlgorithm::Sha512,
+            primary_can_sign: true,
+            signing_subkey: false,
+            encryption_subkey: Some(EncryptionKind::X448),
+            uid: Some("PGCRYPTO V6 Ed448+X448 <v6-ed448@example.invalid>"),
+            protected: false,
+        },
+    ];
+
+    let mut generated = Vec::new();
+    for spec in specs {
+        let result = generate_fixture(spec).expect("generate fixture");
+        write_key_bundle(&out_dir, spec.stem, &result.secret).expect("write key bundle");
+        println!(
+            "{}\tprimary_fpr={}\tprimary_key_id={}\tsubkey_fprs={}\tsubkey_key_ids={}",
+            spec.stem,
+            result.primary_fpr,
+            result.primary_key_id,
+            result.subkey_fprs.join(","),
+            result.subkey_key_ids.join(","),
+        );
+        generated.push((spec.stem, result));
+    }
+
+    // Detached signatures over a fixed payload for verification fixtures.
+    for (stem, file_name, seed, use_subkey) in [
+        (
+            "ed25519-x25519-v6",
+            "detached-ed25519-v6.sig",
+            0xD37A_0001,
+            None,
+        ),
+        (
+            "ed25519-x25519-v6-signsub",
+            "detached-ed25519-signsub-v6.sig",
+            0xD37A_0002,
+            Some(0usize),
+        ),
+        ("ed448-x448-v6", "detached-ed448-v6.sig", 0xD37A_0003, None),
+    ] {
+        let (_, result) = generated
+            .iter()
+            .find(|(name, _)| *name == stem)
+            .expect("fixture exists");
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let (signature, issuer) = match use_subkey {
+            Some(index) => {
+                let signer = &result.secret.secret_subkeys[index].key;
+                (
+                    detached_signature(&mut rng, signer, HashAlgorithm::Sha256)
+                        .expect("sign with subkey"),
+                    result.subkey_fprs[index].clone(),
+                )
+            }
+            None => {
+                let signer = &result.secret.primary_key;
+                let hash = if stem.starts_with("ed448") {
+                    HashAlgorithm::Sha512
+                } else {
+                    HashAlgorithm::Sha256
+                };
+                (
+                    detached_signature(&mut rng, signer, hash).expect("sign with primary"),
+                    result.primary_fpr.clone(),
+                )
+            }
+        };
+        let mut bytes = Vec::new();
+        signature
+            .to_writer_with_header(&mut bytes)
+            .expect("serialize detached signature");
+        fs::write(out_dir.join(file_name), bytes).expect("write detached signature");
+        println!("{file_name}\tissuer_fpr={issuer}");
+    }
+    fs::write(out_dir.join("message.txt"), DETACHED_PAYLOAD).expect("write payload");
+}
+
+fn generate_fixture(spec: FixtureSpec) -> Result<Generated> {
+    let mut rng = ChaCha8Rng::seed_from_u64(spec.seed);
+    let created = Timestamp::from_secs(CREATED_AT);
+    let primary_type = spec.primary.key_type();
+    let primary_alg = primary_type.to_alg();
+
+    let (pub_params, secret_params) = primary_type.generate(&mut rng)?;
+    let inner = packet::PubKeyInner::new(KeyVersion::V6, primary_alg, created, None, pub_params)?;
+    let primary_pub = packet::PublicKey::from_inner(inner)?;
+    let mut primary_sec = packet::SecretKey::new(primary_pub, secret_params)?;
+
+    let mut primary_flags = KeyFlags::default();
+    primary_flags.set_certify(true);
+    primary_flags.set_sign(spec.primary_can_sign);
+
+    let mut config = SignatureConfig::v6(&mut rng, SignatureType::Key, primary_alg, spec.hash)?;
+    config.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(created))?,
+        Subpacket::regular(SubpacketData::PreferredSymmetricAlgorithms(smallvec![
+            SymmetricKeyAlgorithm::AES256,
+            SymmetricKeyAlgorithm::AES192,
+            SymmetricKeyAlgorithm::AES128,
+        ]))?,
+        Subpacket::regular(SubpacketData::PreferredHashAlgorithms(smallvec![
+            HashAlgorithm::Sha512,
+            HashAlgorithm::Sha384,
+            HashAlgorithm::Sha256,
+        ]))?,
+        Subpacket::regular(SubpacketData::PreferredCompressionAlgorithms(smallvec![
+            CompressionAlgorithm::Uncompressed,
+        ]))?,
+        Subpacket::regular(SubpacketData::KeyFlags(primary_flags.clone()))?,
+        Subpacket::regular(SubpacketData::Features(features()))?,
+        Subpacket::regular(SubpacketData::IssuerFingerprint(primary_sec.fingerprint()))?,
+        Subpacket::regular(SubpacketData::PreferredAeadAlgorithms(smallvec![
+            (SymmetricKeyAlgorithm::AES256, AeadAlgorithm::Ocb),
+            (SymmetricKeyAlgorithm::AES128, AeadAlgorithm::Ocb),
+        ]))?,
+    ];
+    let direct_signature =
+        config.sign_key(&primary_sec, &Password::empty(), primary_sec.public_key())?;
+
+    let users = match spec.uid {
+        Some(uid_text) => {
+            let uid = UserId::from_str(PacketHeaderVersion::New, uid_text)?;
+            let mut config = SignatureConfig::v6(
+                &mut rng,
+                SignatureType::CertPositive,
+                primary_alg,
+                spec.hash,
+            )?;
+            config.hashed_subpackets = vec![
+                Subpacket::regular(SubpacketData::SignatureCreationTime(created))?,
+                Subpacket::regular(SubpacketData::IssuerFingerprint(primary_sec.fingerprint()))?,
+                Subpacket::regular(SubpacketData::IsPrimary(true))?,
+            ];
+            let sig = config.sign_certification(
+                &primary_sec,
+                primary_sec.public_key(),
+                &Password::empty(),
+                Tag::UserId,
+                &uid,
+            )?;
+            vec![uid.into_signed(sig)]
+        }
+        None => Vec::new(),
+    };
+
+    let mut subkeys = Vec::new();
+    if spec.signing_subkey {
+        subkeys.push(build_subkey(
+            &mut rng,
+            &primary_sec,
+            KeyType::Ed25519,
+            created,
+            spec.hash,
+            true,
+            false,
+        )?);
+    }
+    if let Some(encryption) = spec.encryption_subkey {
+        subkeys.push(build_subkey(
+            &mut rng,
+            &primary_sec,
+            encryption.key_type(),
+            created,
+            spec.hash,
+            false,
+            true,
+        )?);
+    }
+
+    let mut signed_subkeys = Vec::new();
+    for (mut subkey, signature) in subkeys {
+        if spec.protected {
+            let s2k = S2kParams::new_default(&mut rng, KeyVersion::V6);
+            subkey.set_password_with_s2k(&Password::from(PASSPHRASE), s2k)?;
+        }
+        signed_subkeys.push(SignedSecretSubKey::new(subkey, vec![signature]));
+    }
+    if spec.protected {
+        let s2k = S2kParams::new_default(&mut rng, KeyVersion::V6);
+        primary_sec.set_password_with_s2k(&Password::from(PASSPHRASE), s2k)?;
+    }
+
+    let secret = SignedSecretKey::new(
+        primary_sec,
+        SignedKeyDetails::new(vec![], vec![direct_signature], users, vec![]),
+        vec![],
+        signed_subkeys,
+    );
+
+    // Verify our own output using rPGP before writing anything.
+    secret.verify_bindings()?;
+    let public = secret.to_public_key();
+    public.verify_bindings()?;
+
+    let primary_fpr = secret.primary_key.fingerprint();
+    let primary_key_id = secret.primary_key.legacy_key_id();
+    assert_eq!(
+        primary_fpr,
+        public.primary_key.fingerprint(),
+        "public and secret fingerprints must match"
+    );
+    let subkey_fprs = secret
+        .secret_subkeys
+        .iter()
+        .map(|s| hex_upper(s.key.fingerprint()))
+        .collect::<Vec<_>>();
+    let subkey_key_ids = secret
+        .secret_subkeys
+        .iter()
+        .map(|s| s.key.legacy_key_id().to_string().to_uppercase())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        secret.secret_subkeys.len(),
+        public.public_subkeys.len(),
+        "public and secret subkey counts must match"
+    );
+
+    Ok(Generated {
+        secret,
+        primary_fpr: hex_upper(primary_fpr),
+        primary_key_id: primary_key_id.to_string().to_uppercase(),
+        subkey_fprs,
+        subkey_key_ids,
+    })
+}
+
+fn build_subkey(
+    rng: &mut ChaCha8Rng,
+    primary: &packet::SecretKey,
+    key_type: KeyType,
+    created: Timestamp,
+    hash: HashAlgorithm,
+    can_sign: bool,
+    can_encrypt: bool,
+) -> Result<(packet::SecretSubkey, packet::Signature)> {
+    let alg = key_type.to_alg();
+    let (pub_params, secret_params) = key_type.generate(&mut *rng)?;
+    let inner = packet::PubKeyInner::new(KeyVersion::V6, alg, created, None, pub_params)?;
+    let public_subkey = packet::PublicSubkey::from_inner(inner)?;
+    let secret_subkey = packet::SecretSubkey::new(public_subkey, secret_params)?;
+
+    let mut flags = KeyFlags::default();
+    flags.set_sign(can_sign);
+    flags.set_encrypt_comms(can_encrypt);
+    flags.set_encrypt_storage(can_encrypt);
+
+    let embedded = if can_sign {
+        let mut back = SignatureConfig::v6(&mut *rng, SignatureType::KeyBinding, alg, hash)?;
+        back.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(created))?,
+            Subpacket::regular(SubpacketData::IssuerFingerprint(
+                secret_subkey.fingerprint(),
+            ))?,
+        ];
+        Some(back.sign_primary_key_binding(
+            &secret_subkey,
+            secret_subkey.public_key(),
+            &Password::empty(),
+            primary.public_key(),
+        )?)
+    } else {
+        None
+    };
+
+    let mut binding = SignatureConfig::v6(
+        &mut *rng,
+        SignatureType::SubkeyBinding,
+        primary.algorithm(),
+        hash,
+    )?;
+    binding.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(created))?,
+        Subpacket::regular(SubpacketData::KeyFlags(flags))?,
+        Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint()))?,
+    ];
+    if let Some(embedded) = embedded {
+        binding
+            .hashed_subpackets
+            .push(Subpacket::regular(SubpacketData::EmbeddedSignature(
+                Box::new(embedded),
+            ))?);
+    }
+    let signature = binding.sign_subkey_binding(
+        primary,
+        primary.public_key(),
+        &Password::empty(),
+        secret_subkey.public_key(),
+    )?;
+    Ok((secret_subkey, signature))
+}
+
+fn features() -> Features {
+    let mut features = Features::default();
+    features.set_seipd_v1(true);
+    features.set_seipd_v2(true);
+    features
+}
+
+fn detached_signature(
+    rng: &mut ChaCha8Rng,
+    signer: &impl SigningKey,
+    hash: HashAlgorithm,
+) -> Result<packet::Signature> {
+    let mut config = SignatureConfig::v6(rng, SignatureType::Binary, signer.algorithm(), hash)?;
+    config.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+            CREATED_AT,
+        )))?,
+        Subpacket::regular(SubpacketData::IssuerFingerprint(signer.fingerprint()))?,
+    ];
+    config.sign(signer, &Password::empty(), DETACHED_PAYLOAD)
+}
+
+fn write_key_bundle(dir: &Path, stem: &str, secret: &SignedSecretKey) -> Result<()> {
+    let public: SignedPublicKey = secret.to_public_key();
+    fs::write(dir.join(format!("{stem}.sec.gpg")), secret.to_bytes()?)?;
+    fs::write(dir.join(format!("{stem}.pub.gpg")), public.to_bytes()?)?;
+    fs::write(
+        dir.join(format!("{stem}.sec.asc")),
+        secret.to_armored_string(ArmorOptions::default())?,
+    )?;
+    fs::write(
+        dir.join(format!("{stem}.pub.asc")),
+        public.to_armored_string(ArmorOptions::default())?,
+    )?;
+    Ok(())
+}
+
+fn hex_upper(fpr: impl std::fmt::Display) -> String {
+    fpr.to_string().to_uppercase()
+}

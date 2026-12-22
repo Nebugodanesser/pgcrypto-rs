@@ -639,8 +639,11 @@ supported target.
   (2.1/2.2/2.3), which operates on V4 keys and NIST/Ed25519 curves. The
   primitives for some v6 schemes exist in rPGP; v6 is planned as additive,
   extension-only work in [docs/rfc9580-v6.md](docs/rfc9580-v6.md) and will not
-  change the frozen SQL contracts. GnuPG follows LibrePGP v5 rather than
-  RFC 9580 v6, so v6 interop is limited to Sequoia/rPGP/OpenPGP.js.
+  change the frozen SQL contracts. Stage 0 fixed the parallel `_v6` contract
+  and committed deterministic fixtures and RFC 9580 Appendix A vectors in
+  [tests/v6/](tests/v6/README.md); implementation remains deferred. GnuPG
+  follows LibrePGP v5 rather than RFC 9580 v6, so v6 interop is limited to
+  Sequoia/rPGP/OpenPGP.js.
 - **FIPS mode**: impossible by design without OpenSSL. `fips_mode()` returns
   `false` and the `fips` GUC setting behaves like `on`; this is documented
   behaviour rather than a bug.

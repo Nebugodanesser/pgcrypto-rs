@@ -1,0 +1,12 @@
+[package]
+name = "v6-fixtures"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+pgp = { version = "=0.22.1", default-features = false }
+rand = "=0.8.8"
+rand_chacha = "=0.3.1"
+smallvec = "1"

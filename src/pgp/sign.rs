@@ -25,9 +25,10 @@ use zeroize::Zeroizing;
 
 use super::Error;
 use super::key::{
-    ALG_ECDSA, ALG_EDDSA, ALG_RSA_ENCRYPT_SIGN, ALG_RSA_SIGN, KeyFingerprint, Material, PublicKey,
-    TAG_MARKER, TAG_PUBLIC_KEY, TAG_PUBLIC_SUBKEY, TAG_SECRET_KEY, TAG_SECRET_SUBKEY,
-    TAG_SIGNATURE, TAG_TRUST, TAG_USER_ATTR, TAG_USER_ID, parse_public, parse_public_v6,
+    ALG_ECDSA, ALG_EDDSA, ALG_RSA_ENCRYPT_SIGN, ALG_RSA_SIGN, KeyFingerprint, KeyVersionProfile,
+    Material, PublicKey, TAG_MARKER, TAG_PUBLIC_KEY, TAG_PUBLIC_SUBKEY, TAG_SECRET_KEY,
+    TAG_SECRET_SUBKEY, TAG_SIGNATURE, TAG_TRUST, TAG_USER_ATTR, TAG_USER_ID, key_version_profile,
+    parse_public, parse_public_v6,
 };
 use super::packet::parse_packets;
 
@@ -58,6 +59,8 @@ pub(crate) enum SignError {
     WrongPassword,
     UnsupportedCipher,
     CorruptKey,
+    UnsupportedKeyVersion,
+    MixedKeyVersions,
 
     // Signed message parsing and verification.
     MalformedMessage,
@@ -752,6 +755,30 @@ pub(crate) fn parse_trust_anchors_v6<'a>(
     parse_trust_anchors_fixed(anchors)
 }
 
+/// Validate anchors without choosing a fingerprint width.
+///
+/// Used only for inputs whose key version is rejected anyway (V5 or a mixed
+/// V4/V6 keyring). The anchors still have to be structurally valid 40-hex or
+/// 64-hex fingerprints so a malformed anchor keeps its precedence over the
+/// key-version error.
+fn parse_trust_anchors_either<'a>(
+    anchors: impl IntoIterator<Item = Option<&'a str>>,
+) -> Result<(), SignError> {
+    for anchor in anchors {
+        let Some(anchor) = anchor else {
+            return Err(SignError::InvalidTrustAnchor(String::new()));
+        };
+        let trimmed = anchor.trim_matches(|c: char| c.is_ascii_whitespace());
+        if !(trimmed.len() == 40 || trimmed.len() == 64)
+            || !trimmed.is_ascii()
+            || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(SignError::InvalidTrustAnchor(anchor.to_owned()));
+        }
+    }
+    Ok(())
+}
+
 struct PrimaryStatus {
     sign_capable: bool,
 }
@@ -1177,6 +1204,7 @@ pub(crate) fn key_status(
 
 /// Evaluate a cryptographically validated v6 key block (or keyring) at an
 /// explicit time and return one row per primary key and subkey.
+#[cfg(any(test, feature = "fuzzing"))]
 pub(crate) fn key_status_v6(
     key: &[u8],
     at_time: i64,
@@ -1187,6 +1215,48 @@ pub(crate) fn key_status_v6(
         KeyFingerprint::V6(bytes) => trust_anchors.contains(bytes),
         KeyFingerprint::V4(_) => false,
     })
+}
+
+/// Unified SQL 2.4 `pgp_key_status()`: dispatch V4 and V6 keyring parsing
+/// from the key packet version.
+///
+/// Trust anchors are validated before the key is parsed so malformed-anchor
+/// errors keep precedence over corrupt-key errors. V5 keys and mixed V4/V6
+/// keyrings are rejected deliberately; their anchors are still validated
+/// first (as either supported width) so a malformed anchor is reported before
+/// the key-version error.
+pub(crate) fn key_status_unified<'a>(
+    key: &[u8],
+    at_time: i64,
+    trust_anchors: impl IntoIterator<Item = Option<&'a str>>,
+) -> Result<Vec<KeyStatus>, SignError> {
+    let anchors: Vec<Option<&str>> = trust_anchors.into_iter().collect();
+    match key_version_profile(key) {
+        KeyVersionProfile::V4 | KeyVersionProfile::Unknown => {
+            let parsed = parse_trust_anchors(anchors)?;
+            let blocks = parse_verification_blocks(key)?;
+            key_status_blocks(&blocks, at_time, |fingerprint| match fingerprint {
+                KeyFingerprint::V4(bytes) => parsed.contains(bytes),
+                KeyFingerprint::V6(_) => false,
+            })
+        }
+        KeyVersionProfile::V6 => {
+            let parsed = parse_trust_anchors_v6(anchors)?;
+            let blocks = parse_verification_blocks_v6(key)?;
+            key_status_blocks(&blocks, at_time, |fingerprint| match fingerprint {
+                KeyFingerprint::V6(bytes) => parsed.contains(bytes),
+                KeyFingerprint::V4(_) => false,
+            })
+        }
+        KeyVersionProfile::V5 => {
+            parse_trust_anchors_either(anchors)?;
+            Err(SignError::UnsupportedKeyVersion)
+        }
+        KeyVersionProfile::MixedV4V6 => {
+            parse_trust_anchors_either(anchors)?;
+            Err(SignError::MixedKeyVersions)
+        }
+    }
 }
 
 fn key_status_blocks(
@@ -4789,6 +4859,64 @@ mod tests {
                     .all(|row| row.status == "unsupported_revocation" && !row.valid)
             );
         }
+    }
+
+    #[test]
+    fn unified_status_dispatches_and_checks_anchors_before_version_errors() {
+        let v6 = key_status_unified(V6_ED25519_PUB, V6_T0, [Some(V6_ED25519_FPR)])
+            .expect("unified v6 rows");
+        assert_eq!(v6.len(), 2);
+        assert_eq!(v6[0].fingerprint, V6_ED25519_FPR);
+        assert!(v6.iter().all(|row| row.trusted && row.valid));
+
+        let v4 = key_status_unified(LIFECYCLE_CONTROL_PUB, LIFECYCLE_T0, [Some(CONTROL_FPR)])
+            .expect("unified v4 rows");
+        assert_eq!(v4.len(), 1);
+        assert_eq!(v4[0].fingerprint, CONTROL_FPR);
+        assert!(v4[0].trusted && v4[0].valid);
+
+        // Each version uses its own strict anchor width.
+        assert_eq!(
+            key_status_unified(V6_ED25519_PUB, V6_T0, [Some(CONTROL_FPR)],),
+            Err(SignError::InvalidTrustAnchor(CONTROL_FPR.to_owned()))
+        );
+        assert_eq!(
+            key_status_unified(LIFECYCLE_CONTROL_PUB, LIFECYCLE_T0, [Some(V6_ED25519_FPR)],),
+            Err(SignError::InvalidTrustAnchor(V6_ED25519_FPR.to_owned()))
+        );
+
+        // V5 is rejected, but malformed anchors still win over the
+        // key-version error.
+        let mut v5 = V6_ED25519_PUB.to_vec();
+        v5[2] = 5;
+        for anchor in [CONTROL_FPR, V6_ED25519_FPR] {
+            assert_eq!(
+                key_status_unified(&v5, V6_T0, [Some(anchor)]),
+                Err(SignError::UnsupportedKeyVersion)
+            );
+        }
+        assert_eq!(
+            key_status_unified(&v5, V6_T0, [Some("not-a-fingerprint")]),
+            Err(SignError::InvalidTrustAnchor(
+                "not-a-fingerprint".to_owned()
+            ))
+        );
+
+        // Mixed V4/V6 keyrings are rejected; anchors are validated first.
+        let mut mixed = V6_ED25519_PUB.to_vec();
+        mixed.extend_from_slice(LIFECYCLE_CONTROL_PUB);
+        for anchor in [CONTROL_FPR, V6_ED25519_FPR] {
+            assert_eq!(
+                key_status_unified(&mixed, V6_T0, [Some(anchor)]),
+                Err(SignError::MixedKeyVersions)
+            );
+        }
+        assert_eq!(
+            key_status_unified(&mixed, V6_T0, [Some("not-a-fingerprint")]),
+            Err(SignError::InvalidTrustAnchor(
+                "not-a-fingerprint".to_owned()
+            ))
+        );
     }
 
     #[test]

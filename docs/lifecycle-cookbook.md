@@ -2,21 +2,21 @@
 
 SQL 2.2 adds explicit-time, caller-supplied trust policy to signing and
 verification, SQL 2.3 adds `pgp_key_status()` for read-only lifecycle
-introspection, and SQL 2.4 adds the parallel `pgp_key_id_v6()` and
-`pgp_key_status_v6()` functions for RFC 9580 v6 keys. This cookbook shows
+introspection, and SQL 2.4 upgrades `pgp_key_id()` and `pgp_key_status()` in
+place to detect RFC 9580 v6 key blocks automatically. This cookbook shows
 runnable examples for the `pgp_key_status()` workflow using the deterministic
-GnuPG fixtures in `tests/keys/`, plus the parallel v6 inspection call using
-the fixtures in `tests/v6/`:
+GnuPG fixtures in `tests/keys/`, plus the same unified functions over the
+fixtures in `tests/v6/`:
 
 - **SQL 2.2**: verify and sign with `at_time timestamptz` and
   `trust_anchors text[]`, enforce expiration and revocation boundaries, and
   understand the updated-key-block requirement.
 - **SQL 2.3**: interpret `pgp_key_status()` rows, status codes, capabilities,
   trust and timestamps, and build a safe authorization check.
-- **SQL 2.4**: inspect v6 key blocks with `pgp_key_id_v6()` and
-  `pgp_key_status_v6()`, using strict 64-hex v6 primary-fingerprint anchors;
-  the same status/reason semantics apply (v6 verification/signing remains
-  deferred).
+- **SQL 2.4**: inspect both V4 and v6 key blocks through the same unified
+  `pgp_key_id()` and `pgp_key_status()` names, using strict 64-hex v6
+  primary-fingerprint anchors for v6 input; the same status/reason semantics
+  apply (v6 verification/signing remains deferred).
 
 The complete API contract and error table are in
 [docs/signing.md](signing.md); the fixture generation commands and fingerprints
@@ -28,7 +28,7 @@ enforcement mechanism.
 
 The cookbook assumes PostgreSQL with the Rust `pgcrypto` extension installed at
 SQL version **2.4** (which includes all SQL 2.2 overloads, `pgp_key_status()`
-and the additive SQL 2.4 v6 inspection functions). Start `psql` in the
+and unified V4/V6 key inspection). Start `psql` in the
 repository checkout and run:
 
 ```sh
@@ -490,20 +490,23 @@ fingerprint makes both rows trusted without changing their lifecycle status.
 
 ### V6 key inspection (SQL 2.4)
 
-The SQL 2.4 functions are V6-only and use the same status/reason codes and
-column layout, with 64-hex fingerprints and 16-hex key IDs. V4/V5 key blocks
-are rejected, and trust anchors must be strict 64-hex V6 primary fingerprints.
-The deterministic v6 fixtures in `tests/v6/generated/` use fixed timestamps
+SQL 2.4 detects the key version automatically in `pgp_key_id()` and
+`pgp_key_status()`. For V6 input the status function uses the same
+status/reason codes and column layout as SQL 2.3, with 64-hex fingerprints and
+16-hex key IDs, and trust anchors must be strict 64-hex V6 primary
+fingerprints. V4 input keeps 40-hex anchors; V5 key blocks and mixed V4/V6
+keyrings are rejected explicitly. The deterministic v6 fixtures in
+`tests/v6/generated/` use fixed timestamps
 (`T0 = 2026-01-01 00:00:00+00`), so their lifecycle rows are reproducible:
 
 ```sql
-SELECT pgp_key_id_v6(pg_read_binary_file(
+SELECT pgp_key_id(pg_read_binary_file(
     '/path/to/pgcrypto-rs/tests/v6/generated/ed25519-x25519-v6.pub.gpg'));
 -- EF17768708971326
 
 SELECT fingerprint, key_id, is_subkey, can_certify, can_sign,
        can_encrypt, trusted, valid, status, reason
-FROM pgp_key_status_v6(
+FROM pgp_key_status(
     pg_read_binary_file('/path/to/pgcrypto-rs/tests/v6/generated/ed25519-x25519-v6.pub.gpg'),
     timestamptz '2026-01-01 00:00:00+00',
     ARRAY['D5DE8F51FE9FFD829FFA436F008FE0A8C0B0528E670FECDCB5F1C9B67BE9324D']
@@ -608,7 +611,7 @@ single `trusted` or `valid` row as permission for another block's signature.
 | SQLSTATE | Message | Trigger |
 | --- | --- | --- |
 | `22023` | `Invalid lifecycle time` | `at_time` is `infinity`, `-infinity` or unrepresentable |
-| `22023` | `Malformed trust anchor "<value>"` | anchor entry is not 40 hex characters for V4 (`2.2`/`2.3`) or 64 hex characters for `_v6` (`2.4`) (a `NULL` element reports `""`) |
+| `22023` | `Malformed trust anchor "<value>"` | anchor entry is not 40 hex characters for V4 input (`2.2`/`2.3` and V4/unknown `2.4`) or not 64 hex characters for V6 input (`2.4`); V5/mixed inputs still validate 40- or 64-hex anchor syntax before the key-version error (a `NULL` element reports `""`) |
 | `39000` | `Key is not trusted` | SQL 2.2 primary fingerprint is not in `trust_anchors` |
 | `39000` | `Key is not yet valid` | `at_time` is before primary or subkey creation |
 | `39000` | `Key has no valid self-signature` | no active verified self-signature at `at_time` |
@@ -619,8 +622,9 @@ single `trusted` or `valid` row as permission for another block's signature.
 | `39000` | `Signature has no creation time` | data signature has no creation-time subpacket |
 | `39000` | `Signature is not yet valid` | signature creation time is after `at_time` |
 | `39000` | `Signature has expired` | signature is at/after creation + signature expiration |
-| `39000` | `Corrupt key packet` | malformed/truncated key block, V4/V5 key passed to `pgp_key_status_v6`, or failed key-binding validation |
-| `39000` | `Only V6 key packets are supported` | V4/V5 key block passed to `pgp_key_id_v6` (2.4) |
+| `39000` | `Corrupt key packet` | malformed/truncated key block or failed key-binding validation |
+| `39000` | `Only V4 and V6 key packets are supported` | V5 key block passed to unified `pgp_key_id`/`pgp_key_status` (2.4) |
+| `39000` | `Cannot mix V4 and V6 keys in one keyring` | mixed V4/V6 keyring passed to unified `pgp_key_id`/`pgp_key_status` (2.4) |
 
 See [docs/signing.md](signing.md#errors) for the complete 2.1/2.2/2.3/2.4
 error table, NULL handling rules and API signatures.

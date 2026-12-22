@@ -145,7 +145,7 @@ jobs:
             SELECT 1 / 0;
           \endif
 
-          SELECT (count(*) = 64)::int AS ok
+          SELECT (count(*) = 62)::int AS ok
           FROM pg_depend d JOIN pg_proc p ON p.oid = d.objid
           WHERE d.classid = 'pg_proc'::regclass
             AND d.refclassid = 'pg_extension'::regclass
@@ -225,7 +225,7 @@ jobs:
             SELECT 1 / 0;
           \endif
 
-          SELECT (pgp_key_id_v6(pg_read_binary_file(
+          SELECT (pgp_key_id(pg_read_binary_file(
             :'repo_root' || '/tests/v6/generated/ed25519-x25519-v6.pub.gpg'))
             = 'EF17768708971326')::int AS ok \gset
           \if :ok
@@ -238,7 +238,7 @@ jobs:
                   AND bool_and(fingerprint IN (
                     'D5DE8F51FE9FFD829FFA436F008FE0A8C0B0528E670FECDCB5F1C9B67BE9324D',
                     'EF17768708971326E369ED407B4E152E3BE01FFC7B3887A3AD6AC45B19A04228')))::int AS ok
-          FROM pgp_key_status_v6(
+          FROM pgp_key_status(
             pg_read_binary_file(:'repo_root' || '/tests/v6/generated/ed25519-x25519-v6.pub.gpg'),
             timestamptz '2026-01-01 00:00:00+00',
             ARRAY['D5DE8F51FE9FFD829FFA436F008FE0A8C0B0528E670FECDCB5F1C9B67BE9324D']) \gset
@@ -345,7 +345,7 @@ jobs:
             SELECT 1 / 0;
           \endif
 
-          SELECT (count(*) = 64)::int AS ok
+          SELECT (count(*) = 62)::int AS ok
           FROM pg_depend d JOIN pg_proc p ON p.oid = d.objid
           WHERE d.classid = 'pg_proc'::regclass
             AND d.refclassid = 'pg_extension'::regclass
@@ -356,7 +356,7 @@ jobs:
             SELECT 1 / 0;
           \endif
 
-          SELECT (pgp_key_id_v6(pg_read_binary_file(
+          SELECT (pgp_key_id(pg_read_binary_file(
             :'repo_root' || '/tests/v6/generated/ed25519-x25519-v6.pub.gpg'))
             = 'EF17768708971326')::int AS ok \gset
           \if :ok
@@ -485,7 +485,7 @@ jobs:
             SELECT 1 / 0;
           \endif
 
-          SELECT (count(*) = 64)::int AS ok
+          SELECT (count(*) = 62)::int AS ok
           FROM pg_depend d JOIN pg_proc p ON p.oid = d.objid
           WHERE d.classid = 'pg_proc'::regclass
             AND d.refclassid = 'pg_extension'::regclass
@@ -496,7 +496,7 @@ jobs:
             SELECT 1 / 0;
           \endif
 
-          SELECT (pgp_key_id_v6(pg_read_binary_file(
+          SELECT (pgp_key_id(pg_read_binary_file(
             :'repo_root' || '/tests/v6/generated/ed25519-x25519-v6.pub.gpg'))
             = 'EF17768708971326')::int AS ok \gset
           \if :ok
@@ -506,7 +506,7 @@ jobs:
 
           SELECT (count(*) = 2 AND bool_and(valid) AND bool_and(trusted)
                   AND bool_and(status = 'valid'))::int AS ok
-          FROM pgp_key_status_v6(
+          FROM pgp_key_status(
             pg_read_binary_file(:'repo_root' || '/tests/v6/generated/ed25519-x25519-v6.pub.gpg'),
             timestamptz '2026-01-01 00:00:00+00',
             ARRAY['D5DE8F51FE9FFD829FFA436F008FE0A8C0B0528E670FECDCB5F1C9B67BE9324D']) \gset

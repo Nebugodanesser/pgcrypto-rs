@@ -3,15 +3,15 @@
 -- complain if script is sourced in psql, rather than via ALTER EXTENSION
 \echo Use "ALTER EXTENSION pgcrypto UPDATE TO '2.4'" to load this file. \quit
 
--- Version 2.4 adds the read-only RFC 9580 v6 key inspection functions.
--- They reject V4/V5 key blocks and accept only 64-hex v6 trust anchors.
--- The frozen 2.0, 2.1, 2.2 and 2.3 functions stay unchanged.
+-- Version 2.4 rebinds pgp_key_id() and pgp_key_status() to the unified
+-- V4/V6 key-inspection wrappers. Frozen 2.0-2.3 bindings remain V4-only when
+-- installed directly; 2.4 keeps the same 62-function catalogue.
 
-CREATE FUNCTION pgp_key_id_v6(bytea) RETURNS text
-AS 'MODULE_PATHNAME', 'pgp_key_id_v6_wrapper'
+CREATE OR REPLACE FUNCTION pgp_key_id(bytea) RETURNS text
+AS 'MODULE_PATHNAME', 'pgp_key_id_unified_wrapper'
 LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
 
-CREATE FUNCTION pgp_key_status_v6(bytea, timestamptz, text[])
+CREATE OR REPLACE FUNCTION pgp_key_status(bytea, timestamptz, text[])
 RETURNS TABLE (
     fingerprint text,
     key_id text,
@@ -29,5 +29,5 @@ RETURNS TABLE (
     status text,
     reason text
 )
-AS 'MODULE_PATHNAME', 'pgp_key_status_v6_wrapper'
+AS 'MODULE_PATHNAME', 'pgp_key_status_unified_wrapper'
 LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;

@@ -11,9 +11,9 @@ Nothing here is secret. The protected keys use the passphrase `secret`, and
 the RFC vectors use the passphrases stated in RFC 9580 (Appendix A.5:
 `correct horse battery staple`; Appendix A.9–A.12: `password`).
 
-SQL 2.4 adds the read-only `pgp_key_id_v6(bytea)` and
-`pgp_key_status_v6(bytea, timestamptz, text[])` functions, which consume these
-fixtures in unit, `pg_test`, package-smoke and fuzz coverage. The committed
+SQL 2.4's unified `pgp_key_id(bytea)` and
+`pgp_key_status(bytea, timestamptz, text[])` functions detect V6 keys and
+consume these fixtures in unit, `pg_test`, package-smoke and fuzz coverage. The committed
 fixture bytes are the test corpus; regeneration is deterministic but should be
 checked with the commands below.
 

@@ -2,8 +2,8 @@
 
 These libFuzzer targets exercise the parsing entry points behind the SQL
 2.1/2.2 verification API, symmetric and public-key decryption, ASCII armor, the
-additive 2.3 key-status helper and the additive 2.4 v6 key-status helpers
-without needing a PostgreSQL server:
+2.3 key-status helper and the internal SQL 2.4 v6 key-status parser backing
+the unified `pgp_key_status` wrapper without needing a PostgreSQL server:
 
 | Target | Entry point | What it exercises |
 | --- | --- | --- |
@@ -11,7 +11,7 @@ without needing a PostgreSQL server:
 | `detached_signature` | `pgcrypto::fuzz::parse_detached_signature`, `verify_detached` | detached-signature packet parser and verifier |
 | `parse_key_block` | `pgcrypto::fuzz::parse_key_block` | key-block packet/flag parser |
 | `key_status` | `pgcrypto::fuzz::key_status` | SQL 2.3 key-status introspection (lifecycle fixtures, arbitrary `at_time` and key bytes) |
-| `key_status_v6` | `pgcrypto::fuzz::key_status_v6` | SQL 2.4 v6 key-status introspection (generated v6 fixtures, arbitrary `at_time` and key bytes) |
+| `key_status_v6` | `pgcrypto::fuzz::key_status_v6` | internal V6 parser for unified SQL 2.4 `pgp_key_status` (generated v6 fixtures, arbitrary `at_time` and key bytes; internal target name only) |
 | `sym_decrypt` | `pgcrypto::fuzz::sym_decrypt` | symmetric PGP packet/S2K/compression/MDC parser, text/debug path and option parser |
 | `pub_decrypt` | `pgcrypto::fuzz::pub_decrypt` | public-key PKESK parser and RSA/ElGamal/ECDH decryption, including a protected secret key and text/debug path (first input byte selects the key/path) |
 | `armor` | `pgcrypto::fuzz::armor` | ASCII armor encoder, decoder and header extractor |

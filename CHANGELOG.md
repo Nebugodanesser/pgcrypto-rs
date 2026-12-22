@@ -4,42 +4,56 @@
 
 ### RFC 9580 v6 read-only key inspection (SQL 2.4)
 
-- Default extension SQL version is now `2.4` with **64 functions**. Frozen SQL
-  `2.3` stays at 62 functions and remains installable; `2.0`/`2.1`/`2.2` stay
+- Default extension SQL version is now `2.4` with **62 functions**, the same
+  catalogue size as `2.3`. SQL `2.4` upgrades `pgp_key_id` and `pgp_key_status`
+  in place to unified V4/V6 wrappers; frozen SQL `2.3` stays at 62 functions
+  and remains installable with strict V4 behavior, and `2.0`/`2.1`/`2.2` stay
   frozen at 37/53/61 functions. `sql/pgcrypto--2.3.sql` is the frozen 2.3 base
-  script and `sql/pgcrypto--2.3--2.4.sql` adds exactly two functions.
-- Added `pgp_key_id_v6(bytea) -> text`: V6 key blocks only, returning the
-  upper-case 16-hex V6 key ID (high 64 bits of the 32-byte fingerprint) of the
-  single encryption subkey; V4/V5 input, keyrings, missing encryption subkeys
-  and malformed input keep existing error semantics. No V6 PKESK/SKESK message
-  inspection is included.
-- Added `pgp_key_status_v6(bytea, timestamptz, text[])` with the exact 2.3
-  fifteen-column `TABLE` and `IMMUTABLE STRICT PARALLEL SAFE` attributes. It
-  parses and binding-validates V6 key blocks/keyrings, emits upper-case 64-hex
-  fingerprints and 16-hex key IDs in input order (primary first then subkeys),
-  preserves the six 2.3 status/reason codes and precedence, treats v6
-  direct-key self-signatures as first-class lifecycle sources (valid keys
-  without User IDs), validates optional UID certifications/subkey bindings,
-  and fails closed as `unsupported_revocation` (all capabilities false,
-  `expires_at`/`revoked_at` `NULL`) for designated revokers and unverifiable
-  or foreign revocations. `trusted` is 64-hex primary-fingerprint membership
-  and never changes `valid`/`status`.
+  script and `sql/pgcrypto--2.3--2.4.sql` contains only two
+  `CREATE OR REPLACE FUNCTION` rebinds, adding no functions.
+- `pgp_key_id(bytea) -> text` automatically detects V4/V6 key packets. For V6
+  key blocks it returns the upper-case 16-hex V6 key ID (high 64 bits of the
+  32-byte fingerprint) of the single encryption subkey; V4 and non-key input
+  keep the frozen V4 path, including PKESK/SKESK message inspection. V5 keys
+  fail with `Only V4 and V6 key packets are supported` (`39000`), mixed V4/V6
+  keyrings fail with `Cannot mix V4 and V6 keys in one keyring` (`39000`), and
+  V6 PKESK/SKESK message inspection is not included.
+- `pgp_key_status(bytea, timestamptz, text[])` has the exact 2.3 fifteen-column
+  `TABLE` and `IMMUTABLE STRICT PARALLEL SAFE` attributes and detects V4/V6
+  key packets internally. For V6 keys it parses and binding-validates key
+  blocks/keyrings, emits upper-case 64-hex fingerprints and 16-hex key IDs in
+  input order (primary first then subkeys), preserves the six 2.3
+  status/reason codes and precedence, treats v6 direct-key self-signatures as
+  first-class lifecycle sources (valid keys without User IDs), validates
+  optional UID certifications/subkey bindings, and fails closed as
+  `unsupported_revocation` (all capabilities false, `expires_at`/`revoked_at`
+  `NULL`) for designated revokers and unverifiable or foreign revocations.
+  V4 input keeps 40-hex fingerprints; `trusted` is primary-fingerprint
+  membership in the version-matched anchor list and never changes
+  `valid`/`status`.
 - Added V6 key parsing/key-ID support and V6 lifecycle evaluation alongside the
   untouched V4 paths: Ed25519 (27) + X25519 (25) minimum, Ed448 (28) + X448
   (26), SHA-256/SHA-384/SHA-512 and SHA3-256/SHA3-512 where rPGP validates
-  them. Frozen functions stay strict V4 with 40-hex anchors; `_v6` functions
-  are strict V6 with strict 64-hex V6 primary-fingerprint anchors. Malformed
-  anchors raise `Malformed trust anchor "<value>"` (`22023`) in both contracts.
+  them. Frozen SQL `2.0`–`2.3` functions stay strict V4 with strict 40-hex
+  anchors and reject V6 keys and 64-hex anchors. Unified SQL 2.4
+  `pgp_key_status` selects strict 40-hex anchors for V4/unknown input and
+  strict 64-hex V6 primary-fingerprint anchors for V6 input; mismatched or
+  malformed anchors raise `Malformed trust anchor "<value>"` (`22023`), after
+  lifecycle-time validation and before V5/mixed key-version errors and key
+  parsing. There is no parallel `_v6` SQL function family; future v6 stages use
+  unified SQL names too.
 - Added deterministic rPGP fixtures for SHA-384, a future direct self-signature
   (no active self-signature), primary/subkey expiry, primary/subkey revocation,
   designated revoker and foreign revocation, with unit and `pg_test` coverage
-  for catalog parity, capabilities/trust, boundary times, lifecycle rows,
-  fail-closed revocations, keyring ordering, V4/V6 rejection, malformed inputs
+  for catalog parity and wrapper bindings, capabilities/trust, boundary times,
+  lifecycle rows, fail-closed revocations, keyring ordering, V4/V6 dispatch,
+  V5/mixed rejection, anchor-width dispatch, error precedence, malformed inputs
   and `STRICT` NULLs.
-- Added `fuzz/fuzz_targets/key_status_v6.rs` (8 fuzz targets total) with seeds
-  around V6 lifecycle/boundary timestamps, and extended scripts/install/
-  upgrade/package/release checks and documentation for SQL 2.4/64 functions
-  while preserving frozen 2.0–2.3 checks.
+- Added `fuzz/fuzz_targets/key_status_v6.rs` (internal V6 parser target; 8 fuzz
+  targets total) with seeds around V6 lifecycle/boundary timestamps, and
+  extended install/upgrade/package/release checks and documentation for SQL
+  2.4/62 functions while preserving frozen 2.0–2.3 checks, including rejection
+  of V6 keys and 64-hex anchors.
 - Stages 2–6 of the v6 plan (signature verification, signing, encryption,
   protected secret-key unlocking and release hardening) remain deferred; see
   `docs/rfc9580-v6.md`.
@@ -72,8 +86,8 @@
   `lifecycle-control` blocks.
 - Added `docs/lifecycle-cookbook.md` with runnable SQL 2.2/2.3/2.4 examples
   for expiration, revocation, trust anchors, explicit-time signing,
-  `pgp_key_status()`/`pgp_key_status_v6()` interpretation, v6 key ID inspection
-  and safe authorization checks; linked it from `README.md`,
+  `pgp_key_status()` interpretation, unified v6 key ID inspection and safe
+  authorization checks; linked it from `README.md`,
   `docs/signing.md` and `CONTRIBUTING.md`.
 
 ## [1.3.0] - 2026-12-20

@@ -149,6 +149,8 @@ pub(crate) fn pgp(err: crate::pgp::Error) -> ! {
         Error::KeyTooBig => "Key was too big",
         Error::NotV4Key => "Only V4 key packets are supported",
         Error::NotV6Key => "Only V6 key packets are supported",
+        Error::UnsupportedKeyVersion => "Only V4 and V6 key packets are supported",
+        Error::MixedKeyVersions => "Cannot mix V4 and V6 keys in one keyring",
         Error::UnknownPubAlgo => "Unknown public-key encryption algorithm",
         Error::MultipleKeys => "Several keys given - pgcrypto does not handle keyring",
         Error::NoUsableKey => "No encryption key found",
@@ -227,6 +229,14 @@ pub(crate) fn signing(err: crate::pgp::SignError) -> ! {
         SignError::CorruptKey => (
             PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
             "Corrupt key packet".to_owned(),
+        ),
+        SignError::UnsupportedKeyVersion => (
+            PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+            "Only V4 and V6 key packets are supported".to_owned(),
+        ),
+        SignError::MixedKeyVersions => (
+            PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,
+            "Cannot mix V4 and V6 keys in one keyring".to_owned(),
         ),
         SignError::MalformedMessage => (
             PgSqlErrorCode::ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,

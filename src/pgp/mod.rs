@@ -14,12 +14,12 @@ mod packet;
 mod pubkey;
 mod sign;
 
-pub(crate) use key::{key_id, key_id_v6};
+pub(crate) use key::{key_id, key_id_unified};
 pub(crate) use pubkey::{decrypt as pub_decrypt, encrypt as pub_encrypt};
 pub(crate) use sign::{
-    SignError, key_status, key_status_v6, parse_trust_anchors, parse_trust_anchors_v6,
-    sign_detached, sign_detached_at, sign_message, sign_message_at, verify_detached,
-    verify_detached_at, verify_message, verify_message_at,
+    SignError, key_status, key_status_unified, parse_trust_anchors, sign_detached,
+    sign_detached_at, sign_message, sign_message_at, verify_detached, verify_detached_at,
+    verify_message, verify_message_at,
 };
 #[cfg(feature = "fuzzing")]
 pub(crate) use sign::{
@@ -70,8 +70,13 @@ pub(crate) enum Error {
     KeyTooBig,
     /// `PXE_PGP_NOT_V4_KEYPKT`.
     NotV4Key,
-    /// The `_v6` API only accepts RFC 9580 v6 key packets.
+    /// The internal V6-only helpers accept RFC 9580 v6 key packets only.
     NotV6Key,
+    /// The unified SQL 2.4 API accepts RFC 9580 v4 and v6 key packets only.
+    UnsupportedKeyVersion,
+    /// A keyring mixes v4 and v6 key packets and cannot be evaluated under one
+    /// trust-anchor version policy.
+    MixedKeyVersions,
     /// `PXE_PGP_UNKNOWN_PUBALGO`.
     UnknownPubAlgo,
     /// `PXE_PGP_MULTIPLE_KEYS`.

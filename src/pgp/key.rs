@@ -92,8 +92,9 @@ pub(crate) enum Material {
 }
 
 /// Fingerprint bytes; the variant identifies the key version (V4 = SHA-1,
-/// V6 = SHA-256). Frozen V4 callers only ever see `V4`, while the additive
-/// `_v6` API only ever sees `V6`.
+/// V6 = SHA-256). Frozen V4 callers only ever see `V4`, the internal V6-only
+/// helpers only ever see `V6`, and the unified SQL 2.4 API selects the parser
+/// from the input key version.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum KeyFingerprint {
     V4([u8; 20]),
@@ -435,11 +436,75 @@ pub(crate) fn key_id(data: &[u8]) -> Result<KeyId, Error> {
     Err(Error::NoUsableKey)
 }
 
-/// `pgp_key_id_v6()`: like [`key_id`] but strictly for v6 key blocks only.
+/// The key packet versions seen while scanning a key block or keyring.
 ///
-/// Message inspection (PKESK/SKESK) is deliberately not part of the SQL 2.4
-/// read-only v6 surface: those packet types are rejected rather than
-/// interpreted. V4 and V5 key blocks are rejected with `NotV6Key`.
+/// The scan is deliberately lenient: packet framing errors and missing body
+/// bytes leave the profile `Unknown` so callers can preserve their existing
+/// error precedence (for example, parsing trust anchors before reporting a
+/// corrupt key).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum KeyVersionProfile {
+    V4,
+    V6,
+    V5,
+    MixedV4V6,
+    Unknown,
+}
+
+pub(crate) fn key_version_profile(data: &[u8]) -> KeyVersionProfile {
+    let Ok(packets) = parse_packets(data) else {
+        return KeyVersionProfile::Unknown;
+    };
+    let mut saw_v4 = false;
+    let mut saw_v6 = false;
+    let mut saw_v5 = false;
+    for packet in &packets {
+        if !matches!(
+            packet.tag,
+            TAG_SECRET_KEY | TAG_PUBLIC_KEY | TAG_SECRET_SUBKEY | TAG_PUBLIC_SUBKEY
+        ) {
+            continue;
+        }
+        match packet.body.first() {
+            Some(4) => saw_v4 = true,
+            Some(6) => saw_v6 = true,
+            Some(5) => saw_v5 = true,
+            _ => {}
+        }
+    }
+    if saw_v5 {
+        KeyVersionProfile::V5
+    } else if saw_v4 && saw_v6 {
+        KeyVersionProfile::MixedV4V6
+    } else if saw_v6 {
+        KeyVersionProfile::V6
+    } else if saw_v4 {
+        KeyVersionProfile::V4
+    } else {
+        KeyVersionProfile::Unknown
+    }
+}
+
+/// Unified SQL 2.4 `pgp_key_id()`: dispatch V4 and V6 key blocks by inspecting
+/// the key packet version.
+///
+/// V5 keys are rejected explicitly, mixed V4/V6 keyrings are rejected as
+/// ambiguous, and every other input keeps the frozen V4 path (including
+/// PKESK/SKESK message inspection and the existing V3 error semantics).
+pub(crate) fn key_id_unified(data: &[u8]) -> Result<KeyId, Error> {
+    match key_version_profile(data) {
+        KeyVersionProfile::V6 => key_id_v6(data),
+        KeyVersionProfile::V5 => Err(Error::UnsupportedKeyVersion),
+        KeyVersionProfile::MixedV4V6 => Err(Error::MixedKeyVersions),
+        KeyVersionProfile::V4 | KeyVersionProfile::Unknown => key_id(data),
+    }
+}
+
+/// Internal V6-only `key_id` helper used by the unified SQL 2.4 dispatcher.
+///
+/// Message inspection (PKESK/SKESK) is deliberately not part of SQL 2.4:
+/// those packet types are rejected rather than interpreted when the input is
+/// dispatched to V6. V4 and V5 key blocks are rejected with `NotV6Key`.
 pub(crate) fn key_id_v6(data: &[u8]) -> Result<KeyId, Error> {
     let packets = parse_packets(data)?;
     let mut got_main_key = false;
@@ -979,6 +1044,33 @@ mod tests {
             "../../tests/v6/rfc9580/rfc9580-a5-v6-secret-locked.asc"
         ));
         assert_eq!(v6_id(&a5), "12C83F1E706F6308");
+    }
+
+    #[test]
+    fn unified_key_id_dispatches_v4_v6_and_rejects_v5_and_mixed() {
+        assert_eq!(
+            key_id_unified(RSA_PUB).map(KeyId::as_text),
+            Ok("80D0F0E1A2F8AC9D".to_owned())
+        );
+        assert_eq!(
+            key_id_unified(V6_ED25519_PUB).map(KeyId::as_text),
+            Ok("EF17768708971326".to_owned())
+        );
+        // Existing message inspection stays on the V4/Unknown path.
+        assert_eq!(key_id_unified(&[0xc3, 2, 4, 7]), Ok(KeyId::Symmetric));
+        // Malformed PKESK on the V4/Unknown path still fails in the V4
+        // message parser (not as an unexpected V6 packet).
+        assert_eq!(key_id_unified(&[0xc1, 2, 3, 0]), Err(Error::CorruptData));
+        assert_eq!(key_id_unified(&[0xfc, 1, 0]), Err(Error::CorruptData));
+
+        let v5 = minimal_v6_key(5, ALG_ED25519, &[0u8; 32]);
+        assert_eq!(key_id_unified(&v5), Err(Error::UnsupportedKeyVersion));
+        let mut mixed = RSA_PUB.to_vec();
+        mixed.extend_from_slice(V6_ED25519_PUB);
+        assert_eq!(key_id_unified(&mixed), Err(Error::MixedKeyVersions));
+        let mut mixed = V6_ED25519_PUB.to_vec();
+        mixed.extend_from_slice(RSA_PUB);
+        assert_eq!(key_id_unified(&mixed), Err(Error::MixedKeyVersions));
     }
 
     #[test]

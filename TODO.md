@@ -6,10 +6,11 @@ PostgreSQL 15–19, install/upgrade scripts `1.3`, `1.4`, `2.0`, `2.1`, `2.2`,
 Current release: `1.3.0` uses SQL version `2.3` (62 functions), adding the
 additive `pgp_key_status` key-status/introspection helper plus lifecycle
 hardening fixtures, tests and a `key_status` fuzz target. The working tree
-completes Stage 1 of the RFC 9580 v6 plan: SQL `2.4` (64 functions) adds
-read-only V6 key inspection (`pgp_key_id_v6`, `pgp_key_status_v6`) plus v6
-fixtures, tests and a `key_status_v6` fuzz target. SQL `2.3` stays frozen at
-62 functions, SQL `2.2` frozen at 61 functions, SQL `2.1` frozen at 53
+completes Stage 1 of the RFC 9580 v6 plan: SQL `2.4` (62 functions, same
+catalogue as `2.3`) upgrades `pgp_key_id` and `pgp_key_status` in place to
+unified V4/V6 wrappers for read-only V6 key inspection, plus v6 fixtures,
+tests and an internal `key_status_v6` fuzz target. SQL `2.3` stays frozen at
+62 functions with strict V4 behavior, SQL `2.2` frozen at 61 functions, SQL `2.1` frozen at 53
 lifecycle-blind functions and SQL `2.0` frozen at the 37-function
 contrib-compatible catalogue.
 Released `1.1.0` uses SQL version `2.1` and adds the extension-only OpenPGP
@@ -773,10 +774,13 @@ SHA-3, but the local V4 parser, trust anchors (`[u8; 20]` / 40-hex), lifecycle
 logic and PKESK v3/CFB encryption must be extended. GnuPG follows LibrePGP v5
 rather than RFC 9580 v6, so v6 interop is limited to Sequoia/rPGP/OpenPGP.js.
 
-- [x] Stage 0: decided the additive parallel `_v6` SQL contract (SQL `2.4`
-      adds `pgp_key_id_v6` and `pgp_key_status_v6` only; frozen functions stay
-      strict V4 with 40-hex anchors; `_v6` is V6-only with 64-hex anchors and
-      the same six status/reason codes), fixed the Ed25519/X25519 minimum plus
+- [x] Stage 0: decided the versioned SQL contract (frozen SQL `2.0`–`2.3`
+      functions stay strict V4 with 40-hex anchors and reject V6 keys and
+      64-hex anchors; SQL `2.4` uses unified no-suffix `pgp_key_id` and
+      `pgp_key_status` names that detect V4/V6 key packets, select 40/64-hex
+      anchors to match, reject V5 keys and mixed V4/V6 keyrings, and keep the
+      same six status/reason codes; future v6 stages use unified names with no
+      `_v6` suffix), fixed the Ed25519/X25519 minimum plus
       Ed448/X448 and the stage ordering; committed deterministic rPGP 0.22.1
       fixtures in `tests/v6/generated/` (protected, direct-key-only, signing
       subkey, detached signatures) and RFC 9580 Appendix A vectors in
@@ -790,21 +794,25 @@ rather than RFC 9580 v6, so v6 interop is limited to Sequoia/rPGP/OpenPGP.js.
       SHA-256/SHA-384/SHA-512 (and SHA3-256/SHA3-512 where rPGP validates),
       direct-key self-signatures, optional UID/subkey bindings, fail-closed
       designated-revoker/foreign-revocation handling and strict 64-hex v6
-      anchors. Added frozen `sql/pgcrypto--2.3.sql` plus generated
-      `sql/pgcrypto--2.3--2.4.sql` with exactly `pgp_key_id_v6(bytea)` and
-      `pgp_key_status_v6(bytea, timestamptz, text[])` (62 -> 64 functions);
+      anchors. Unified SQL 2.4 `pgp_key_id`/`pgp_key_status` dispatch between
+      V4 and V6, reject V5 and mixed V4/V6 keyrings, validate anchors before
+      version rejects, and add no SQL functions: frozen `sql/pgcrypto--2.3.sql`
+      has 62 functions and generated `sql/pgcrypto--2.3--2.4.sql` contains
+      only two `CREATE OR REPLACE FUNCTION` rebinds to the unified wrappers;
       `pgcrypto.control` defaults to `2.4`. Added deterministic v6 lifecycle,
       revocation, SHA-384 and foreign-revocation fixtures, unit and `pg_test`
       coverage, `fuzz/fuzz_targets/key_status_v6.rs` plus seeds, upgraded
       install/upgrade/package/release checks and docs. Frozen `2.0`–`2.3`
-      contracts remain unchanged and V4-only.
+      contracts remain unchanged, V4-only, and reject V6 keys/64-hex anchors.
 - [ ] Stage 2: v6 signature verification (salted signatures, version/issuer
       matching, lifecycle rules), Sequoia/rPGP interop; preserve v4 GnuPG
-      tests.
+      tests; use unified SQL names with no `_v6` suffix.
 - [ ] Stage 3: v6 signing with protected/unprotected keys, direct-key-only
-      keys and signing subkeys; non-deterministic signature tests.
+      keys and signing subkeys; non-deterministic signature tests; use unified
+      SQL names with no `_v6` suffix.
 - [ ] Stage 4: PKESK v6, SKESK v6, SEIPDv2 with AEAD/HKDF; preserve V4 and
-      contrib-compatible encryption byte-for-byte; dedicated fuzz/soak tests.
+      contrib-compatible encryption byte-for-byte; dedicated fuzz/soak tests;
+      use unified SQL names with no `_v6` suffix.
 - [ ] Stage 5: protected v6 secret keys (Argon2/AEAD) and zeroization.
 - [ ] Stage 6: full v4 differential regression on PG 15–19, v6 vectors/interop,
       docs, package upgrade tests and release of the additive SQL version(s).

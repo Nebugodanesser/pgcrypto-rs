@@ -23,11 +23,13 @@ and adds the extension-only signing API while keeping the `2.0` objects
 intact; `2.2` is frozen at 61 functions, adding eight lifecycle-aware,
 explicit-time and explicit-trust overloads without changing the 2.0 or 2.1
 objects or attributes; `2.3` is frozen at 62 functions with the single
-`pgp_key_status` introspection helper; `2.4` adds exactly two read-only RFC
-9580 v6 key-inspection functions (`pgp_key_id_v6`, `pgp_key_status_v6`) for 64
-functions in total without changing any frozen 2.0, 2.1, 2.2 or 2.3 object.
-Frozen V4 functions stay strict V4 with 40-hex anchors; `_v6` functions are
-strict V6 with 64-hex anchors.
+`pgp_key_status` introspection helper; `2.4` keeps the 62-function catalogue
+and rebinds `pgp_key_id`/`pgp_key_status` to unified V4/V6 wrappers for
+read-only RFC 9580 v6 key inspection without changing any frozen 2.0, 2.1, 2.2
+or 2.3 object. Frozen V4 functions stay strict V4 with 40-hex anchors and
+reject V6 keys and 64-hex anchors; unified SQL 2.4 functions select strict
+40-hex V4 anchors or strict 64-hex V6 anchors based on the detected key
+version, and reject V5 keys and mixed V4/V6 keyrings explicitly.
 
 ## Reporting a vulnerability
 
@@ -131,19 +133,26 @@ a superuser, read the server memory or the WAL can read keys and plaintext.
   signature verification (or use the 2.2 verification functions). Secret key
   blocks are accepted without a password and secret material is never
   returned.
-- **V6 key inspection is read-only and explicitly separated in SQL 2.4.**
-  `pgp_key_id_v6(key)` and `pgp_key_status_v6(key, at_time, trust_anchors)`
-  accept V6 key blocks only; frozen V4 functions reject V6 input and V6
-  functions reject V4/V5 input. V6 trust anchors are strict 64-hex V6 primary
-  fingerprints, with the same trimming/case/NULL/empty-array/subkey-anchor
-  rules as V4, and `trusted` never changes lifecycle status. `pgp_key_status_v6`
-  validates direct-key self-signatures, optional User-ID certifications and
-  subkey bindings; keys without User IDs are valid when their direct-key
-  self-signature is active. Designated revokers, foreign revocations and
-  unverifiable revocation targets fail closed as `unsupported_revocation` with
-  all capabilities false and `expires_at`/`revoked_at` NULL. No v6 data
-  signature verification, signing, encryption or protected-secret-key
-  unlocking is exposed in SQL 2.4; those remain deferred Stages 2–6.
+- **V6 key inspection is read-only in SQL 2.4 and never weakens frozen
+  versions.** SQL 2.4 `pgp_key_id(key)` and
+  `pgp_key_status(key, at_time, trust_anchors)` detect V4/V6 key packets
+  internally, while frozen `2.0`–`2.3` functions remain strict V4 and reject
+  V6 keys and 64-hex anchors. V5 key blocks fail with
+  `Only V4 and V6 key packets are supported` and mixed V4/V6 keyrings with
+  `Cannot mix V4 and V6 keys in one keyring`; V4/unknown inputs keep the frozen
+  V4 path, so V6 PKESK/SKESK inspection is not exposed. V6 trust anchors are
+  strict 64-hex V6 primary fingerprints, with the same
+  trimming/case/NULL/empty-array/subkey-anchor rules as V4, and `trusted` never
+  changes lifecycle status. Unified `pgp_key_status` validates direct-key
+  self-signatures, optional User-ID certifications and subkey bindings; keys
+  without User IDs are valid when their direct-key self-signature is active.
+  Designated revokers, foreign revocations and unverifiable revocation targets
+  fail closed as `unsupported_revocation` with all capabilities false and
+  `expires_at`/`revoked_at` NULL. Invalid lifecycle times and malformed trust
+  anchors take precedence over key parsing and V5/mixed version errors. No v6
+  data signature verification, signing, encryption or protected-secret-key
+  unlocking is exposed in SQL 2.4; those remain deferred Stages 2–6 and will
+  use unified SQL names with no `_v6` suffix.
 - **SHA-1 is verification-only.** `pgp_sign*` and `pgp_sign_detached*` accept
   only `sha256`, `sha384` and `sha512`. Verification still accepts legacy
   SHA-1 signatures (and DSA keys in verify-only mode) for old OpenPGP data,
@@ -241,8 +250,9 @@ suite and in `scripts/differential-pgp.sh`.
   verification (`detached_signature`), key-block parsing
   (`parse_key_block`), SQL 2.3 key-status evaluation (`key_status`, which
   sweeps all lifecycle fixtures around their timestamp boundaries and fuzzes
-  arbitrary key bytes plus `at_time`), SQL 2.4 v6 key-status evaluation
-  (`key_status_v6` over generated v6 fixtures), symmetric and public-key
+  arbitrary key bytes plus `at_time`), the internal SQL 2.4 V6 key-status path
+  (`key_status_v6` over generated v6 fixtures, backing the unified SQL 2.4
+  wrapper), symmetric and public-key
   decryption
   (`sym_decrypt` and `pub_decrypt`, covering S2K, compression, MDC, RSA,
   ElGamal, ECDH and the option parser), and ASCII armor (`armor`), backed by

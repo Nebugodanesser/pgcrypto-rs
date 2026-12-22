@@ -294,16 +294,19 @@ fn pgp_sym_decrypt_bytea_options(data: &[u8], passphrase: &[u8], options: &[u8])
     pgp_sym_decrypt_inner(data, passphrase, Some(options), false)
 }
 
-#[pg_extern(immutable, strict, parallel_safe)]
+// Frozen SQL 1.3-2.3 bind `pgp_key_id` to this V4-only wrapper. Its SQL is
+// suppressed so fresh SQL 2.4 installs the unified wrapper instead.
+#[pg_extern(sql = false, immutable, strict, parallel_safe)]
 fn pgp_key_id(data: &[u8]) -> String {
     pgp::key_id(data)
         .unwrap_or_else(|err| error::pgp(err))
         .as_text()
 }
 
-#[pg_extern(immutable, strict, parallel_safe)]
-fn pgp_key_id_v6(data: &[u8]) -> String {
-    pgp::key_id_v6(data)
+// SQL 2.4 binds `pgp_key_id` to this wrapper, which detects V4/V6 key packets.
+#[pg_extern(name = "pgp_key_id", sql = false, immutable, strict, parallel_safe)]
+fn pgp_key_id_unified(data: &[u8]) -> String {
+    pgp::key_id_unified(data)
         .unwrap_or_else(|err| error::pgp(err))
         .as_text()
 }
@@ -544,11 +547,6 @@ fn trust_anchors_from_array<'a>(anchors: pgrx::datum::Array<'a, &'a str>) -> Vec
     pgp::parse_trust_anchors(values).unwrap_or_else(|err| error::signing(err))
 }
 
-fn trust_anchors_from_array_v6<'a>(anchors: pgrx::datum::Array<'a, &'a str>) -> Vec<[u8; 32]> {
-    let values: Vec<Option<&str>> = anchors.iter().collect();
-    pgp::parse_trust_anchors_v6(values).unwrap_or_else(|err| error::signing(err))
-}
-
 #[pg_extern(name = "pgp_verify", immutable, strict, parallel_safe)]
 fn pgp_verify_at<'a>(
     message: &[u8],
@@ -667,7 +665,9 @@ fn unix_seconds_to_timestamptz(seconds: i64) -> pgrx::datum::TimestampWithTimeZo
         .unwrap_or_else(|_| error::signing(pgp::SignError::InvalidTime))
 }
 
-#[pg_extern(immutable, strict, parallel_safe)]
+// Frozen SQL 2.3 binds `pgp_key_status` to this V4-only wrapper. Its SQL is
+// suppressed so fresh SQL 2.4 installs the unified wrapper instead.
+#[pg_extern(sql = false, immutable, strict, parallel_safe)]
 #[allow(clippy::type_complexity)]
 fn pgp_key_status<'a>(
     key: &[u8],
@@ -720,9 +720,11 @@ fn pgp_key_status<'a>(
     TableIterator::new(rows)
 }
 
-#[pg_extern(immutable, strict, parallel_safe)]
+// SQL 2.4 binds `pgp_key_status` to this unified wrapper, which detects
+// V4/V6 key packets and validates trust anchors for the detected version.
+#[pg_extern(name = "pgp_key_status", sql = false, immutable, strict, parallel_safe)]
 #[allow(clippy::type_complexity)]
-fn pgp_key_status_v6<'a>(
+fn pgp_key_status_unified<'a>(
     key: &[u8],
     at_time: pgrx::datum::TimestampWithTimeZone,
     trust_anchors: pgrx::datum::Array<'a, &'a str>,
@@ -747,8 +749,8 @@ fn pgp_key_status_v6<'a>(
     ),
 > {
     let at_time = timestamptz_to_unix_seconds(at_time);
-    let anchors = trust_anchors_from_array_v6(trust_anchors);
-    let rows = pgp::key_status_v6(key, at_time, &anchors)
+    let anchors: Vec<Option<&str>> = trust_anchors.iter().collect();
+    let rows = pgp::key_status_unified(key, at_time, anchors)
         .unwrap_or_else(|err| error::signing(err))
         .into_iter()
         .map(|row| {
@@ -980,7 +982,7 @@ LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
 
 DROP FUNCTION pgp_key_id(bytea);
 CREATE FUNCTION pgp_key_id(bytea) RETURNS text
-AS 'MODULE_PATHNAME', 'pgp_key_id_wrapper'
+AS 'MODULE_PATHNAME', 'pgp_key_id_unified_wrapper'
 LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
 
 DROP FUNCTION pgp_pub_encrypt(bytea, bytea);
@@ -1228,7 +1230,7 @@ LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
 // the frozen 2.0/2.1/2.2 APIs. The frozen earlier functions stay untouched.
 ::pgrx::extension_sql!(
     r#"
-DROP FUNCTION pgp_key_status(bytea, timestamptz, text[]);
+DROP FUNCTION IF EXISTS pgp_key_status(bytea, timestamptz, text[]);
 CREATE FUNCTION pgp_key_status(bytea, timestamptz, text[])
 RETURNS TABLE (
     fingerprint text,
@@ -1254,20 +1256,21 @@ LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
     requires = [pgp_key_status]
 );
 
-// Extension-only SQL 2.4 read-only RFC 9580 v6 key inspection API.
+// Extension-only SQL 2.4 unified key inspection API.
 //
-// The two `_v6` functions are V6-only and additive: the frozen 2.0-2.3
-// catalogue above stays unchanged. pgrx emits named arguments; recreate the
-// public signatures with unnamed inputs and the exact 2.3 OUT columns.
+// The two existing public functions are rebound in place to the unified
+// V4/V6 wrappers via CREATE OR REPLACE, preserving user dependencies while
+// leaving the 2.4 catalogue at 62 functions. Frozen 2.0-2.3 scripts keep
+// binding to the V4-only wrappers. pgrx emits named arguments for wrappers,
+// so recreate the public signatures with unnamed inputs and the exact 2.3
+// OUT columns.
 ::pgrx::extension_sql!(
     r#"
-DROP FUNCTION pgp_key_id_v6(bytea);
-CREATE FUNCTION pgp_key_id_v6(bytea) RETURNS text
-AS 'MODULE_PATHNAME', 'pgp_key_id_v6_wrapper'
+CREATE OR REPLACE FUNCTION pgp_key_id(bytea) RETURNS text
+AS 'MODULE_PATHNAME', 'pgp_key_id_unified_wrapper'
 LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
 
-DROP FUNCTION pgp_key_status_v6(bytea, timestamptz, text[]);
-CREATE FUNCTION pgp_key_status_v6(bytea, timestamptz, text[])
+CREATE OR REPLACE FUNCTION pgp_key_status(bytea, timestamptz, text[])
 RETURNS TABLE (
     fingerprint text,
     key_id text,
@@ -1285,11 +1288,11 @@ RETURNS TABLE (
     status text,
     reason text
 )
-AS 'MODULE_PATHNAME', 'pgp_key_status_v6_wrapper'
+AS 'MODULE_PATHNAME', 'pgp_key_status_unified_wrapper'
 LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
 "#,
-    name = "v6_key_api",
-    requires = [pgp_key_id_v6, pgp_key_status_v6]
+    name = "key_inspection_api_24",
+    requires = ["key_status_api"]
 );
 
 #[cfg(any(test, feature = "pg_test"))]
@@ -1349,6 +1352,12 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
             statements(&lib_rs[start..end])
         };
         let block = source_block("contrib_catalog_parity");
+        // Frozen 1.3/1.4 are strict V4 and bind pgp_key_id to the old wrapper;
+        // only SQL 2.4 uses the unified V4/V6 wrapper.
+        let frozen_block = block
+            .iter()
+            .map(|stmt| stmt.replace("'pgp_key_id_unified_wrapper'", "'pgp_key_id_wrapper'"))
+            .collect::<Vec<_>>();
         let signing = source_block("signing_api");
 
         let script = |name: &str| {
@@ -1357,10 +1366,10 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
         let v13 = script("pgcrypto--1.3.sql");
         let v14 = script("pgcrypto--1.4.sql");
 
-        assert_eq!(v14, block, "sql/pgcrypto--1.4.sql is stale");
+        assert_eq!(v14, frozen_block, "sql/pgcrypto--1.4.sql is stale");
         assert_eq!(
             v13,
-            block
+            frozen_block
                 .iter()
                 .filter(|stmt| !stmt.starts_with("CREATE FUNCTION fips_mode()"))
                 .cloned()
@@ -1436,9 +1445,12 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
             .expect("frozen 2.3 script");
         assert!(
             v23.contains("CREATE FUNCTION pgp_key_status(bytea, timestamptz, text[])")
+                && v23.contains("'pgp_key_id_wrapper'")
+                && v23.contains("'pgp_key_status_wrapper'")
                 && !v23.contains("_v6")
+                && !v23.contains("_unified_wrapper")
                 && !v23.contains("FUNCTION tests."),
-            "sql/pgcrypto--2.3.sql must be the clean frozen 2.3 script"
+            "sql/pgcrypto--2.3.sql must be the clean frozen V4-only 2.3 script"
         );
         let v23_final_functions = v23
             .lines()
@@ -1451,31 +1463,47 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
             v23_final_functions, 62,
             "sql/pgcrypto--2.3.sql must contain exactly the 62-function 2.3 catalogue"
         );
-        let v6_key_api = source_block("v6_key_api");
+        let key_inspection_24 = source_block("key_inspection_api_24");
         assert_eq!(
             script("pgcrypto--2.3--2.4.sql"),
-            v6_key_api,
+            key_inspection_24,
             "sql/pgcrypto--2.3--2.4.sql is stale"
         );
         assert_eq!(
-            v6_key_api.len(),
+            key_inspection_24.len(),
             2,
-            "SQL 2.4 adds exactly two v6 key inspection functions"
+            "SQL 2.4 rebinds exactly pgp_key_id and pgp_key_status"
         );
         assert!(
-            v6_key_api[0].starts_with("CREATE FUNCTION pgp_key_id_v6(bytea)"),
-            "SQL 2.4 v6 key-ID helper has the expected signature"
+            key_inspection_24[0].starts_with("CREATE FUNCTION pgp_key_id(bytea)")
+                && key_inspection_24[0].contains("'pgp_key_id_unified_wrapper'"),
+            "SQL 2.4 pgp_key_id must bind the unified wrapper"
         );
         assert!(
-            v6_key_api[1].starts_with(
-                "CREATE FUNCTION pgp_key_status_v6(bytea, timestamptz, text[]) RETURNS TABLE ("
-            ) && v6_key_api[1].contains("LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE"),
-            "SQL 2.4 v6 key-status helper has the expected signature and attributes"
+            key_inspection_24[1].starts_with(
+                "CREATE FUNCTION pgp_key_status(bytea, timestamptz, text[]) RETURNS TABLE ("
+            ) && key_inspection_24[1].contains("'pgp_key_status_unified_wrapper'")
+                && key_inspection_24[1].contains("LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE"),
+            "SQL 2.4 pgp_key_status must bind the unified wrapper with the 2.3 signature"
+        );
+        let v24_upgrade = std::fs::read_to_string(format!("{manifest}/sql/pgcrypto--2.3--2.4.sql"))
+            .expect("2.3--2.4 upgrade script");
+        assert_eq!(
+            v24_upgrade.matches("CREATE OR REPLACE FUNCTION").count(),
+            2,
+            "2.3--2.4 must rebind both functions in place"
+        );
+        assert!(
+            v24_upgrade.contains("CREATE OR REPLACE FUNCTION pgp_key_id(bytea)")
+                && v24_upgrade.contains(
+                    "CREATE OR REPLACE FUNCTION pgp_key_status(bytea, timestamptz, text[])"
+                )
+                && !v24_upgrade.contains("_v6"),
+            "2.3--2.4 must only rebind the two unified key-inspection functions"
         );
         assert_eq!(
-            v23_final_functions + v6_key_api.len(),
-            64,
-            "SQL 2.4 leaves the frozen 2.3 catalogue in place and totals 64 functions"
+            v23_final_functions, 62,
+            "SQL 2.4 keeps the 62-function catalogue by rebinding existing functions"
         );
         let v20 = std::fs::read_to_string(format!("{manifest}/sql/pgcrypto--2.0.sql"))
             .expect("frozen 2.0 script");
@@ -1826,7 +1854,7 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
         // the default PUBLIC EXECUTE privilege (proacl IS NULL) and belong to
         // the extension.  The 16 extension-only 2.1 signing functions, the 8
         // extension-only 2.2 lifecycle overloads, the 2.3 key-status helper
-        // and the two 2.4 read-only v6 key helpers keep the same default.  An
+        // and the unified 2.4 key-inspection bindings keep the same default.  An
         // explicit ACL would silently break callers that rely on the default.
         // Restrict to the extension's own schema: a
         // `cargo pgrx test` install also registers the `tests` schema
@@ -1841,7 +1869,7 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
                    AND p.pronamespace = \
                        (SELECT extnamespace FROM pg_extension WHERE extname = 'pgcrypto')"
             ),
-            "64"
+            "62"
         );
         assert_eq!(
             query_text(
@@ -5884,11 +5912,11 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
         );
     }
 
-    // -- pgp_key_id_v6() / pgp_key_status_v6() (SQL 2.4) ---------------------
+    // -- pgp_key_id() / pgp_key_status() (SQL 2.4) ---------------------
 
     fn key_id_v6_of(bytes: &[u8]) -> String {
         query_text(&format!(
-            "SELECT pgp_key_id_v6(decode('{}', 'hex'))",
+            "SELECT pgp_key_id(decode('{}', 'hex'))",
             hex(bytes)
         ))
     }
@@ -5928,7 +5956,7 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
                      coalesce(extract(epoch FROM expires_at)::bigint::text, 'NULL'), \
                      coalesce(extract(epoch FROM revoked_at)::bigint::text, 'NULL'), \
                      trusted::text, valid::text, status, coalesce(reason, 'NULL')) AS row_text \
-                 FROM pgp_key_status_v6(decode('{}', 'hex'), {at_time}, {anchors}) \
+                 FROM pgp_key_status(decode('{}', 'hex'), {at_time}, {anchors}) \
              ) rows",
             hex(key),
         )
@@ -5939,18 +5967,23 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
     }
 
     #[pg_test]
-    fn pgp_key_id_v6_catalog_and_fixtures() {
+    fn pgp_key_id_unified_catalog_and_v6_fixtures() {
         assert_eq!(
             query_text(
                 "SELECT proname || '(' || pg_get_function_identity_arguments(oid) || '):' || \
                  provolatile::text || ':' || proisstrict::text || ':' || proparallel::text \
                  FROM pg_proc \
-                 WHERE pronamespace = 'public'::regnamespace AND proname = 'pgp_key_id_v6'"
+                 WHERE pronamespace = 'public'::regnamespace AND proname = 'pgp_key_id'"
             ),
-            "pgp_key_id_v6(bytea):i:true:s"
+            "pgp_key_id(bytea):i:true:s"
         );
         assert!(query_bool(
-            "SELECT proargnames IS NULL FROM pg_proc \
+            "SELECT proargnames IS NULL AND prosrc = 'pgp_key_id_unified_wrapper' \
+             FROM pg_proc \
+             WHERE pronamespace = 'public'::regnamespace AND proname = 'pgp_key_id'"
+        ));
+        assert!(query_bool(
+            "SELECT count(*) = 0 FROM pg_proc \
              WHERE pronamespace = 'public'::regnamespace AND proname = 'pgp_key_id_v6'"
         ));
 
@@ -5971,19 +6004,31 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
 
         let expect_id_error = |key: &[u8], sqlstate: &str, message: &str| {
             expect_sql_error(
-                &format!("SELECT pgp_key_id_v6(decode('{}', 'hex'))", hex(key)),
+                &format!("SELECT pgp_key_id(decode('{}', 'hex'))", hex(key)),
                 sqlstate,
                 message,
             )
         };
-        // Frozen V4 keys are rejected by the v6-only helper, including V5.
-        expect_id_error(
-            LIFECYCLE_CONTROL_PUB,
-            "39000",
-            "Only V6 key packets are supported",
-        );
+        // Unified dispatch keeps V4 key-ID behavior and rejects V5 and mixed
+        // V4/V6 keyrings explicitly.
+        assert_eq!(key_id_v6_of(RSA_PUB), "80D0F0E1A2F8AC9D");
         let v5 = minimal_v6_key(5, 27, &[0u8; 32]);
-        expect_id_error(&v5, "39000", "Only V6 key packets are supported");
+        expect_id_error(&v5, "39000", "Only V4 and V6 key packets are supported");
+        let mut mixed_versions = RSA_PUB.to_vec();
+        mixed_versions.extend_from_slice(V6_ED25519_PUB);
+        expect_id_error(
+            &mixed_versions,
+            "39000",
+            "Cannot mix V4 and V6 keys in one keyring",
+        );
+        mixed_versions.clear();
+        mixed_versions.extend_from_slice(V6_ED25519_PUB);
+        mixed_versions.extend_from_slice(RSA_PUB);
+        expect_id_error(
+            &mixed_versions,
+            "39000",
+            "Cannot mix V4 and V6 keys in one keyring",
+        );
         expect_id_error(
             &minimal_v6_key(6, 27, &[0u8; 32]),
             "39000",
@@ -6001,22 +6046,22 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
             "39000",
             "Several keys given - pgcrypto does not handle keyring",
         );
-        expect_id_error(&[0xc1, 2, 3, 0], "39000", "Unexpected packet in key data");
+        expect_id_error(&[0xc1, 2, 3, 0], "39000", "Wrong key or corrupt data");
         expect_id_error(&[0xfc, 1, 0], "39000", "Wrong key or corrupt data");
-        assert!(query_bool("SELECT pgp_key_id_v6(NULL) IS NULL"));
+        assert!(query_bool("SELECT pgp_key_id(NULL) IS NULL"));
     }
 
     #[pg_test]
-    fn pgp_key_status_v6_catalog_matches_api() {
+    fn pgp_key_status_unified_catalog_matches_api() {
         assert_eq!(
             query_text(
                 "SELECT proname || '(' || pg_get_function_identity_arguments(oid) || \
                  '):' || provolatile::text || ':' || proisstrict::text || ':' || \
                  proparallel::text || ':' || pg_get_function_result(oid) \
                  FROM pg_proc \
-                 WHERE pronamespace = 'public'::regnamespace AND proname = 'pgp_key_status_v6'"
+                 WHERE pronamespace = 'public'::regnamespace AND proname = 'pgp_key_status'"
             ),
-            "pgp_key_status_v6(bytea, timestamp with time zone, text[]):i:true:s:\
+            "pgp_key_status(bytea, timestamp with time zone, text[]):i:true:s:\
              TABLE(fingerprint text, key_id text, primary_fingerprint text, \
              is_subkey boolean, can_certify boolean, can_sign boolean, \
              can_encrypt boolean, can_authenticate boolean, \
@@ -6034,12 +6079,20 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
                         'created_at','expires_at','revoked_at','trusted','valid', \
                         'status','reason']::text[] \
              FROM pg_proc \
+             WHERE pronamespace = 'public'::regnamespace AND proname = 'pgp_key_status'"
+        ));
+        assert!(query_bool(
+            "SELECT prosrc = 'pgp_key_status_unified_wrapper' FROM pg_proc \
+             WHERE pronamespace = 'public'::regnamespace AND proname = 'pgp_key_status'"
+        ));
+        assert!(query_bool(
+            "SELECT count(*) = 0 FROM pg_proc \
              WHERE pronamespace = 'public'::regnamespace AND proname = 'pgp_key_status_v6'"
         ));
     }
 
     #[pg_test]
-    fn pgp_key_status_v6_rows_capabilities_and_trust() {
+    fn pgp_key_status_unified_v6_rows_capabilities_and_trust() {
         for (pub_key, sec_key, primary, primary_id, sub, sub_id) in [
             (
                 V6_ED25519_PUB,
@@ -6167,7 +6220,7 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
     }
 
     #[pg_test]
-    fn pgp_key_status_v6_lifecycle_expiry_and_revocation() {
+    fn pgp_key_status_unified_v6_lifecycle_expiry_and_revocation() {
         // A future direct-key self-signature does not count yet.
         let no_self = status_rows_v6(V6_NO_SELF_PUB, V6_T0, "ARRAY[]::text[]");
         assert_eq!(
@@ -6309,7 +6362,7 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
     }
 
     #[pg_test]
-    fn pgp_key_status_v6_unsupported_revocation_fails_closed() {
+    fn pgp_key_status_unified_v6_unsupported_revocation_fails_closed() {
         for (pub_key, sec_key, primary, sub) in [
             (
                 V6_DESIGNATED_PUB,
@@ -6357,7 +6410,7 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
     }
 
     #[pg_test]
-    fn pgp_key_status_v6_keyring_and_rejects_bad_inputs() {
+    fn pgp_key_status_unified_v6_keyring_and_rejects_bad_inputs() {
         // Keyring order, trust per primary block and unsupported-revocation
         // isolation.
         let mut keyring = V6_DIRECT_PUB.to_vec();
@@ -6399,20 +6452,29 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
         assert!(mixed_lines[3].starts_with(&format!("{V6_ED25519_SUB_FPR}|")));
         assert!(mixed_lines[3].contains("|true|true|valid|NULL"));
 
-        // Lifecycle time errors, malformed anchors (including V4/V6
-        // cross-rejection) and malformed keys fail with the documented
-        // SQLSTATEs.
-        let good_anchor = format!("ARRAY['{V6_ED25519_FPR}']");
-        for at_time in ["timestamptz 'infinity'", "timestamptz '-infinity'"] {
-            expect_sql_error(
-                &format!(
-                    "SELECT count(*) FROM pgp_key_status_v6(decode('{}', 'hex'), {at_time}, {good_anchor})",
-                    hex(V6_ED25519_PUB)
-                ),
-                "22023",
-                "Invalid lifecycle time",
-            );
+        // Lifecycle time errors precede malformed-anchor and key errors,
+        // even when the key version would be rejected.
+        for (key, anchors) in [
+            (V6_ED25519_PUB, format!("ARRAY['{V6_ED25519_FPR}']")),
+            (V6_ED25519_PUB, "ARRAY['not-a-fingerprint']".to_owned()),
+            (
+                minimal_v6_key(5, 27, &[0u8; 32]).as_slice(),
+                format!("ARRAY['{V6_ED25519_FPR}']"),
+            ),
+        ] {
+            for at_time in ["timestamptz 'infinity'", "timestamptz '-infinity'"] {
+                expect_sql_error(
+                    &format!(
+                        "SELECT count(*) FROM pgp_key_status(decode('{}', 'hex'), {at_time}, {anchors})",
+                        hex(key)
+                    ),
+                    "22023",
+                    "Invalid lifecycle time",
+                );
+            }
         }
+        let good_anchor = format!("ARRAY['{V6_ED25519_FPR}']");
+        let v4_anchor = format!("ARRAY['{CONTROL_FPR}']");
         for (anchors, message) in [
             (
                 format!("ARRAY['{CONTROL_FPR}']"),
@@ -6445,14 +6507,15 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
         ] {
             expect_sql_error(
                 &format!(
-                    "SELECT count(*) FROM pgp_key_status_v6(decode('{}', 'hex'), {V6_T0}, {anchors})",
+                    "SELECT count(*) FROM pgp_key_status(decode('{}', 'hex'), {V6_T0}, {anchors})",
                     hex(V6_ED25519_PUB)
                 ),
                 "22023",
                 &message,
             );
         }
-        // The frozen V4 helper rejects a 64-hex V6 anchor with the same error.
+        // The anchor width is selected from the detected key version: V4
+        // rejects 64-hex V6 anchors and V6 rejects 40-hex V4 anchors.
         expect_sql_error(
             &format!(
                 "SELECT count(*) FROM pgp_key_status(decode('{}', 'hex'), {LIFECYCLE_T0}, ARRAY['{V6_ED25519_FPR}'])",
@@ -6461,43 +6524,119 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
             "22023",
             &format!("Malformed trust anchor \"{V6_ED25519_FPR}\""),
         );
+        expect_sql_error(
+            &format!(
+                "SELECT count(*) FROM pgp_key_status(decode('{}', 'hex'), {V6_T0}, {v4_anchor})",
+                hex(V6_ED25519_PUB)
+            ),
+            "22023",
+            &format!("Malformed trust anchor \"{CONTROL_FPR}\""),
+        );
 
+        // V5 keys are rejected explicitly, but malformed anchors still take
+        // precedence over the key-version error.
         let v5 = minimal_v6_key(5, 27, &[0u8; 32]);
+        for anchors in [
+            good_anchor.clone(),
+            v4_anchor.clone(),
+            "ARRAY[]::text[]".to_owned(),
+        ] {
+            expect_sql_error(
+                &format!(
+                    "SELECT count(*) FROM pgp_key_status(decode('{}', 'hex'), {V6_T0}, {anchors})",
+                    hex(&v5)
+                ),
+                "39000",
+                "Only V4 and V6 key packets are supported",
+            );
+        }
+        expect_sql_error(
+            &format!(
+                "SELECT count(*) FROM pgp_key_status(decode('{}', 'hex'), {V6_T0}, ARRAY['not-a-fingerprint'])",
+                hex(&v5)
+            ),
+            "22023",
+            "Malformed trust anchor \"not-a-fingerprint\"",
+        );
+
+        // Mixed V4/V6 keyrings are rejected as a whole; anchor validation
+        // still happens first.
+        let mut mixed_versions = V6_ED25519_PUB.to_vec();
+        mixed_versions.extend_from_slice(LIFECYCLE_CONTROL_PUB);
+        for anchors in [
+            good_anchor.clone(),
+            v4_anchor.clone(),
+            format!("ARRAY['{V6_ED25519_FPR}', '{CONTROL_FPR}']"),
+            "ARRAY[]::text[]".to_owned(),
+        ] {
+            expect_sql_error(
+                &format!(
+                    "SELECT count(*) FROM pgp_key_status(decode('{}', 'hex'), {V6_T0}, {anchors})",
+                    hex(&mixed_versions)
+                ),
+                "39000",
+                "Cannot mix V4 and V6 keys in one keyring",
+            );
+        }
+        expect_sql_error(
+            &format!(
+                "SELECT count(*) FROM pgp_key_status(decode('{}', 'hex'), {V6_T0}, ARRAY['not-a-fingerprint'])",
+                hex(&mixed_versions)
+            ),
+            "22023",
+            "Malformed trust anchor \"not-a-fingerprint\"",
+        );
+
         let truncated = &V6_ED25519_PUB[..V6_ED25519_PUB.len() - 1];
         let mut tampered = V6_ED25519_PUB.to_vec();
         let last = tampered.len() - 1;
         tampered[last] ^= 0x01;
-        for key in [
-            LIFECYCLE_CONTROL_PUB,
-            v5.as_slice(),
-            &[][..],
-            b"not a key".as_slice(),
-            truncated,
-            tampered.as_slice(),
-        ] {
+        // Inputs whose version cannot be detected keep the V4 anchor policy;
+        // once the anchors are valid the key parser reports the corruption.
+        for key in [&[][..], b"not a key".as_slice(), truncated] {
             expect_sql_error(
                 &format!(
-                    "SELECT count(*) FROM pgp_key_status_v6(decode('{}', 'hex'), {V6_T0}, {good_anchor})",
+                    "SELECT count(*) FROM pgp_key_status(decode('{}', 'hex'), {V6_T0}, {v4_anchor})",
                     hex(key)
                 ),
                 "39000",
                 "Corrupt key packet",
             );
         }
-        // V6 keys are also rejected by the frozen V4 key-status helper.
+        // Framing corruption leaves the version unknown, so a 64-hex anchor
+        // is rejected under the V4 anchor policy before key parsing.
         expect_sql_error(
             &format!(
-                "SELECT count(*) FROM pgp_key_status(decode('{}', 'hex'), {LIFECYCLE_T0}, ARRAY[]::text[])",
-                hex(V6_ED25519_PUB)
+                "SELECT count(*) FROM pgp_key_status(decode('{}', 'hex'), {V6_T0}, {good_anchor})",
+                hex(truncated)
+            ),
+            "22023",
+            &format!("Malformed trust anchor \"{V6_ED25519_FPR}\""),
+        );
+        // A well-framed V6 key reaches the V6 parser and fails closed.
+        expect_sql_error(
+            &format!(
+                "SELECT count(*) FROM pgp_key_status(decode('{}', 'hex'), {V6_T0}, {good_anchor})",
+                hex(&tampered)
             ),
             "39000",
             "Corrupt key packet",
+        );
+        // Anchor width is checked before the V6 key parser rejects a V4
+        // anchor.
+        expect_sql_error(
+            &format!(
+                "SELECT count(*) FROM pgp_key_status(decode('{}', 'hex'), {V6_T0}, {v4_anchor})",
+                hex(&tampered)
+            ),
+            "22023",
+            &format!("Malformed trust anchor \"{CONTROL_FPR}\""),
         );
         let mut trailing = V6_ED25519_PUB.to_vec();
         trailing.extend_from_slice(&V6_ED25519_PUB[..V6_ED25519_PUB.len() - 1]);
         expect_sql_error(
             &format!(
-                "SELECT count(*) FROM pgp_key_status_v6(decode('{}', 'hex'), {V6_T0}, {good_anchor})",
+                "SELECT count(*) FROM pgp_key_status(decode('{}', 'hex'), {V6_T0}, {v4_anchor})",
                 hex(&trailing)
             ),
             "39000",
@@ -6506,21 +6645,21 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
 
         // STRICT: NULL in any argument yields an empty result set.
         for statement in [
-            format!("SELECT count(*)::text FROM pgp_key_status_v6(NULL, {V6_T0}, {good_anchor})"),
+            format!("SELECT count(*)::text FROM pgp_key_status(NULL, {V6_T0}, {good_anchor})"),
             format!(
-                "SELECT count(*)::text FROM pgp_key_status_v6(decode('{}', 'hex'), NULL, {good_anchor})",
+                "SELECT count(*)::text FROM pgp_key_status(decode('{}', 'hex'), NULL, {good_anchor})",
                 hex(V6_ED25519_PUB)
             ),
             format!(
-                "SELECT count(*)::text FROM pgp_key_status_v6(decode('{}', 'hex'), {V6_T0}, NULL)",
+                "SELECT count(*)::text FROM pgp_key_status(decode('{}', 'hex'), {V6_T0}, NULL)",
                 hex(V6_ED25519_PUB)
             ),
             format!(
-                "SELECT count(*)::text FROM pgp_key_status_v6(decode('{}', 'hex'), NULL, NULL)",
+                "SELECT count(*)::text FROM pgp_key_status(decode('{}', 'hex'), NULL, NULL)",
                 hex(V6_ED25519_PUB)
             ),
             format!(
-                "SELECT count(*)::text FROM pgp_key_status_v6(decode('00', 'hex'), {V6_T0}, NULL)"
+                "SELECT count(*)::text FROM pgp_key_status(decode('00', 'hex'), {V6_T0}, NULL)"
             ),
         ] {
             assert_eq!(query_text(&statement), "0");

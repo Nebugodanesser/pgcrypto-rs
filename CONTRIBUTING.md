@@ -56,8 +56,10 @@ Pure Rust unit tests live in `#[test]` functions; keep them free of PostgreSQL
 calls so that the test binary still links against the server symbols.
 
 The `fuzz/` crate contains libFuzzer targets for signing/verification,
-symmetric/public-key decryption, ASCII armor, `key_status` and
-`key_status_v6`. Check that they still compile with
+symmetric/public-key decryption, ASCII armor, `key_status` and the internal
+`key_status_v6` V6 key-status parser target. SQL 2.4 exposes unified
+`pgp_key_id`/`pgp_key_status` names; future v6 stages must also use unified
+names rather than a `_v6` SQL family. Check that they still compile with
 `cargo check --locked --manifest-path fuzz/Cargo.toml --bins`; for a local run,
 seed the ignored corpus with `scripts/fuzz-seeds.sh` and use nightly and
 `cargo fuzz` as described in `fuzz/README.md`. The nightly workflow runs all

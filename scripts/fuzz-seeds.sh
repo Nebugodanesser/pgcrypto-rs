@@ -23,15 +23,18 @@ mkdir -p \
     "$corpus/pub_decrypt" \
     "$corpus/armor"
 
-# Signed messages accepted by pgp_verify*.
+# Signed messages accepted by pgp_verify* (V4 fixtures and SQL 2.5 V6 ones).
 cp "$root"/tests/signed/*.bin "$corpus/verify_message/"
+cp "$root"/tests/v6/generated/signed-*.msg "$corpus/verify_message/"
 
-# Detached signatures: GnuPG fixtures plus the deterministic lifecycle ones.
+# Detached signatures: GnuPG, deterministic lifecycle and SQL 2.5 V6 fixtures.
 cp "$root"/tests/detached/*.sig "$root"/tests/keys/lifecycle-*.sig \
-    "$corpus/detached_signature/"
+    "$root"/tests/v6/generated/detached-*.sig "$corpus/detached_signature/"
 
 # Every committed key block (public, secret and armored) for the key parser.
-for key in "$root"/tests/keys/*.gpg "$root"/tests/keys/*.asc; do
+for key in "$root"/tests/keys/*.gpg "$root"/tests/keys/*.asc \
+           "$root"/tests/v6/generated/*.gpg "$root"/tests/v6/generated/*.asc \
+           "$root"/tests/v6/rfc9580/*.asc; do
     [ -f "$key" ] || continue
     cp "$key" "$corpus/parse_key_block/$(basename -- "$key")"
 done
@@ -61,8 +64,9 @@ for fixture in sorted((root / "tests" / "encrypted").glob("pub-*.bin")):
 PY
 
 # Real ASCII-armored blocks for the armor decoder/header extractor, including a
-# block with comment/version headers.
-cp "$root"/tests/keys/*.asc "$root"/tests/encrypted/*.asc "$corpus/armor/"
+# block with comment/version headers and the RFC 9580 V6 vectors.
+cp "$root"/tests/keys/*.asc "$root"/tests/encrypted/*.asc \
+    "$root"/tests/v6/generated/*.asc "$root"/tests/v6/rfc9580/*.asc "$corpus/armor/"
 
 # key_status inputs encode an arbitrary signed Unix time (8 bytes, little
 # endian) followed by a key block.  Seed the lifecycle fixtures around their

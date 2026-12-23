@@ -19,7 +19,7 @@ pub(crate) use pubkey::{decrypt as pub_decrypt, encrypt as pub_encrypt};
 pub(crate) use sign::{
     SignError, key_status, key_status_unified, parse_trust_anchors, sign_detached,
     sign_detached_at, sign_message, sign_message_at, verify_detached, verify_detached_at,
-    verify_message, verify_message_at,
+    verify_detached_unified, verify_message, verify_message_at, verify_message_unified,
 };
 #[cfg(feature = "fuzzing")]
 pub(crate) use sign::{

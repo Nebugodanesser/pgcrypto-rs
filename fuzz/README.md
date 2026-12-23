@@ -1,14 +1,15 @@
 # Fuzzing the signing, decryption and key-status parsers
 
 These libFuzzer targets exercise the parsing entry points behind the SQL
-2.1/2.2 verification API, symmetric and public-key decryption, ASCII armor, the
-2.3 key-status helper and the internal SQL 2.4 v6 key-status parser backing
-the unified `pgp_key_status` wrapper without needing a PostgreSQL server:
+2.1–2.5 verification API, symmetric and public-key decryption, ASCII armor, the
+2.3 key-status helper and the internal SQL 2.4/2.5 v6 key-status parser
+backing the unified `pgp_key_status` wrapper without needing a PostgreSQL
+server:
 
 | Target | Entry point | What it exercises |
 | --- | --- | --- |
-| `verify_message` | `pgcrypto::fuzz::verify_message` | `pgp_verify` signed-message parser/verifier with a fixed Ed25519 key |
-| `detached_signature` | `pgcrypto::fuzz::parse_detached_signature`, `verify_detached` | detached-signature packet parser and verifier |
+| `verify_message` | `pgcrypto::fuzz::verify_message`, `verify_message_unified` | V4 signed-message parser/verifier (`pgp_verify`) with a fixed Ed25519 key, plus SQL 2.5 unified V4/V6 verification with fixed lifecycle times and version-matched 40/64-hex anchors |
+| `detached_signature` | `pgcrypto::fuzz::parse_detached_signature`, `verify_detached`, `verify_detached_unified` | detached-signature packet parser and V4 verifier, plus SQL 2.5 unified V4/V6 verification with fixed lifecycle times and version-matched anchors |
 | `parse_key_block` | `pgcrypto::fuzz::parse_key_block` | key-block packet/flag parser |
 | `key_status` | `pgcrypto::fuzz::key_status` | SQL 2.3 key-status introspection (lifecycle fixtures, arbitrary `at_time` and key bytes) |
 | `key_status_v6` | `pgcrypto::fuzz::key_status_v6` | internal V6 parser for unified SQL 2.4 `pgp_key_status` (generated v6 fixtures, arbitrary `at_time` and key bytes; internal target name only) |
@@ -33,7 +34,10 @@ libFuzzer has already evolved in `fuzz/corpus` (the directory is git-ignored):
 ```
 
 It uses `tests/signed/`, `tests/detached/`, `tests/keys/`, `tests/encrypted/`,
-the lifecycle fixtures and the generated v6 fixtures.
+the lifecycle fixtures and the generated v6 fixtures, including the Stage 2
+inline-signed messages (`tests/v6/generated/signed-*.msg`), detached V6
+signatures (`tests/v6/generated/detached-*.sig`), V6 key blocks and the RFC
+9580 armor vectors.
 
 Run a target locally with nightly Rust and `cargo-fuzz`. Reuse the seeded
 corpus and keep crash inputs outside the source tree or under the ignored

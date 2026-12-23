@@ -18,8 +18,8 @@ use std::{
 
 use pgp::{
     composed::{
-        ArmorOptions, KeyType, SignedKeyDetails, SignedPublicKey, SignedSecretKey,
-        SignedSecretSubKey,
+        ArmorOptions, KeyType, MessageBuilder, SignedKeyDetails, SignedPublicKey,
+        SignedSecretKey, SignedSecretSubKey, SubpacketConfig,
     },
     crypto::{aead::AeadAlgorithm, hash::HashAlgorithm, sym::SymmetricKeyAlgorithm},
     errors::Result,
@@ -410,6 +410,234 @@ fn main() {
         println!("{file_name}\tissuer_fpr={issuer}");
     }
     fs::write(out_dir.join("message.txt"), DETACHED_PAYLOAD).expect("write payload");
+
+    // Additional verification fixtures: digests, issuer matching, lifecycle
+    // boundaries and inline-signed messages. Each uses a fixed seed and
+    // explicit subpacket timestamps so the bytes stay deterministic.
+    let ed25519 = fixture(&generated, "ed25519-x25519-v6");
+    let sha384 = fixture(&generated, "ed25519-x25519-v6-sha384");
+    let ed448 = fixture(&generated, "ed448-x448-v6");
+    let signsub = fixture(&generated, "ed25519-x25519-v6-signsub");
+    let direct = fixture(&generated, "ed25519-x25519-v6-direct");
+    let no_self = fixture(&generated, "ed25519-x25519-v6-no-active-selfsig");
+    let expired_key = fixture(&generated, "ed25519-x25519-v6-expired-key");
+    let revoked_key = fixture(&generated, "ed25519-x25519-v6-revoked-key");
+    let revoked_subkey = fixture(&generated, "ed25519-x25519-v6-revoked-subkey");
+    let designated = fixture(&generated, "ed25519-x25519-v6-designated-revoker");
+    let foreign = fixture(&generated, "ed25519-x25519-v6-foreign-revocation");
+
+    let detached_cases: [(&str, u64, &packet::SecretKey, HashAlgorithm, u32, Option<u32>, IssuerMode); 13] = [
+        (
+            "detached-ed25519-sha384-v6.sig",
+            0xD37A_0004,
+            &sha384.secret.primary_key,
+            HashAlgorithm::Sha384,
+            CREATED_AT,
+            None,
+            IssuerMode::Fingerprint,
+        ),
+        (
+            "detached-ed25519-sha3-256-v6.sig",
+            0xD37A_0005,
+            &ed25519.secret.primary_key,
+            HashAlgorithm::Sha3_256,
+            CREATED_AT,
+            None,
+            IssuerMode::Fingerprint,
+        ),
+        (
+            "detached-ed25519-sha3-512-v6.sig",
+            0xD37A_0006,
+            &ed25519.secret.primary_key,
+            HashAlgorithm::Sha3_512,
+            CREATED_AT,
+            None,
+            IssuerMode::Fingerprint,
+        ),
+        (
+            "detached-ed25519-direct-v6.sig",
+            0xD37A_0007,
+            &direct.secret.primary_key,
+            HashAlgorithm::Sha256,
+            CREATED_AT,
+            None,
+            IssuerMode::Fingerprint,
+        ),
+        (
+            "detached-ed25519-nosign-v6.sig",
+            0xD37A_0008,
+            &signsub.secret.primary_key,
+            HashAlgorithm::Sha256,
+            CREATED_AT,
+            None,
+            IssuerMode::Fingerprint,
+        ),
+        (
+            "detached-ed25519-keyid-v6.sig",
+            0xD37A_0009,
+            &ed25519.secret.primary_key,
+            HashAlgorithm::Sha256,
+            CREATED_AT,
+            None,
+            IssuerMode::KeyId,
+        ),
+        (
+            "detached-ed25519-future-v6.sig",
+            0xD37A_000A,
+            &ed25519.secret.primary_key,
+            HashAlgorithm::Sha256,
+            CREATED_AT + 3_600,
+            None,
+            IssuerMode::Fingerprint,
+        ),
+        (
+            "detached-ed25519-expiring-v6.sig",
+            0xD37A_000B,
+            &ed25519.secret.primary_key,
+            HashAlgorithm::Sha256,
+            CREATED_AT,
+            Some(3_600),
+            IssuerMode::Fingerprint,
+        ),
+        (
+            "detached-ed25519-no-self-v6.sig",
+            0xD37A_000C,
+            &no_self.secret.primary_key,
+            HashAlgorithm::Sha256,
+            CREATED_AT,
+            None,
+            IssuerMode::Fingerprint,
+        ),
+        (
+            "detached-ed25519-expired-key-v6.sig",
+            0xD37A_000D,
+            &expired_key.secret.primary_key,
+            HashAlgorithm::Sha256,
+            CREATED_AT,
+            None,
+            IssuerMode::Fingerprint,
+        ),
+        (
+            "detached-ed25519-revoked-key-v6.sig",
+            0xD37A_000E,
+            &revoked_key.secret.primary_key,
+            HashAlgorithm::Sha256,
+            CREATED_AT,
+            None,
+            IssuerMode::Fingerprint,
+        ),
+        (
+            "detached-ed25519-revoked-subkey-v6.sig",
+            0xD37A_000F,
+            &revoked_subkey.secret.primary_key,
+            HashAlgorithm::Sha256,
+            CREATED_AT,
+            None,
+            IssuerMode::Fingerprint,
+        ),
+        (
+            "detached-ed25519-designated-v6.sig",
+            0xD37A_0010,
+            &designated.secret.primary_key,
+            HashAlgorithm::Sha256,
+            CREATED_AT,
+            None,
+            IssuerMode::Fingerprint,
+        ),
+    ];
+    for (file_name, seed, signer, hash, created, expires_in, issuer) in detached_cases {
+        write_detached_fixture(
+            &out_dir, file_name, seed, signer, hash, created, expires_in, issuer,
+        )
+        .expect("write detached fixture");
+    }
+    write_detached_fixture(
+        &out_dir,
+        "detached-ed25519-foreign-v6.sig",
+        0xD37A_0011,
+        &foreign.secret.primary_key,
+        HashAlgorithm::Sha256,
+        CREATED_AT,
+        None,
+        IssuerMode::Fingerprint,
+    )
+    .expect("write foreign-revocation detached fixture");
+
+    write_signed_fixture(
+        &out_dir,
+        "signed-ed25519-signsub-v6.msg",
+        0xD37A_0021,
+        &signsub.secret.secret_subkeys[0].key,
+        HashAlgorithm::Sha256,
+        CREATED_AT,
+        None,
+    )
+    .expect("write signing-subkey signed fixture");
+
+    let signed_cases: [(&str, u64, &packet::SecretKey, HashAlgorithm, u32, Option<u32>); 6] = [
+        (
+            "signed-ed25519-v6.msg",
+            0xD37A_0020,
+            &ed25519.secret.primary_key,
+            HashAlgorithm::Sha256,
+            CREATED_AT,
+            None,
+        ),
+        (
+            "signed-ed448-v6.msg",
+            0xD37A_0022,
+            &ed448.secret.primary_key,
+            HashAlgorithm::Sha512,
+            CREATED_AT,
+            None,
+        ),
+        (
+            "signed-ed25519-sha384-v6.msg",
+            0xD37A_0023,
+            &sha384.secret.primary_key,
+            HashAlgorithm::Sha384,
+            CREATED_AT,
+            None,
+        ),
+        (
+            "signed-ed25519-sha3-256-v6.msg",
+            0xD37A_0024,
+            &ed25519.secret.primary_key,
+            HashAlgorithm::Sha3_256,
+            CREATED_AT,
+            None,
+        ),
+        (
+            "signed-ed25519-future-v6.msg",
+            0xD37A_0025,
+            &ed25519.secret.primary_key,
+            HashAlgorithm::Sha256,
+            CREATED_AT + 3_600,
+            None,
+        ),
+        (
+            "signed-ed25519-expiring-v6.msg",
+            0xD37A_0026,
+            &ed25519.secret.primary_key,
+            HashAlgorithm::Sha256,
+            CREATED_AT,
+            Some(3_600),
+        ),
+    ];
+    for (file_name, seed, signer, hash, created, expires_in) in signed_cases {
+        write_signed_fixture(
+            &out_dir, file_name, seed, signer, hash, created, expires_in,
+        )
+        .expect("write signed fixture");
+    }
+}
+
+fn fixture<'a>(generated: &'a [(&'static str, Generated)], stem: &str) -> &'a Generated {
+    &generated
+        .iter()
+        .find(|(name, _)| *name == stem)
+        .expect("fixture exists")
+        .1
 }
 
 fn generate_fixture(spec: FixtureSpec) -> Result<Generated> {
@@ -764,6 +992,108 @@ fn detached_signature(
         Subpacket::regular(SubpacketData::IssuerFingerprint(signer.fingerprint()))?,
     ];
     config.sign(signer, &Password::empty(), DETACHED_PAYLOAD)
+}
+
+#[derive(Clone, Copy)]
+enum IssuerMode {
+    Fingerprint,
+    KeyId,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn detached_signature_with(
+    rng: &mut ChaCha8Rng,
+    signer: &impl SigningKey,
+    hash: HashAlgorithm,
+    created: Timestamp,
+    expires_in: Option<u32>,
+    issuer: IssuerMode,
+) -> Result<packet::Signature> {
+    let mut config = SignatureConfig::v6(rng, SignatureType::Binary, signer.algorithm(), hash)?;
+    let mut hashed = vec![Subpacket::regular(SubpacketData::SignatureCreationTime(created))?];
+    if let Some(seconds) = expires_in {
+        hashed.push(Subpacket::regular(SubpacketData::SignatureExpirationTime(
+            ExpirationDuration::from_secs(
+                NonZeroU32::new(seconds).expect("non-zero signature expiration"),
+            ),
+        ))?);
+    }
+    match issuer {
+        IssuerMode::Fingerprint => hashed.push(Subpacket::regular(
+            SubpacketData::IssuerFingerprint(signer.fingerprint()),
+        )?),
+        IssuerMode::KeyId => config.unhashed_subpackets.push(Subpacket::regular(
+            SubpacketData::IssuerKeyId(signer.legacy_key_id()),
+        )?),
+    }
+    config.hashed_subpackets = hashed;
+    config.sign(signer, &Password::empty(), DETACHED_PAYLOAD)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_detached_fixture(
+    dir: &Path,
+    file_name: &str,
+    seed: u64,
+    signer: &impl SigningKey,
+    hash: HashAlgorithm,
+    created: u32,
+    expires_in: Option<u32>,
+    issuer: IssuerMode,
+) -> Result<()> {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let signature = detached_signature_with(
+        &mut rng,
+        signer,
+        hash,
+        Timestamp::from_secs(created),
+        expires_in,
+        issuer,
+    )?;
+    let mut bytes = Vec::new();
+    signature.to_writer_with_header(&mut bytes)?;
+    fs::write(dir.join(file_name), bytes)?;
+    println!("{file_name}");
+    Ok(())
+}
+
+fn write_signed_fixture(
+    dir: &Path,
+    file_name: &str,
+    seed: u64,
+    signer: &dyn SigningKey,
+    hash: HashAlgorithm,
+    created: u32,
+    expires_in: Option<u32>,
+) -> Result<()> {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let mut hashed = vec![Subpacket::regular(SubpacketData::SignatureCreationTime(
+        Timestamp::from_secs(created),
+    ))?];
+    if let Some(seconds) = expires_in {
+        hashed.push(Subpacket::regular(SubpacketData::SignatureExpirationTime(
+            ExpirationDuration::from_secs(
+                NonZeroU32::new(seconds).expect("non-zero signature expiration"),
+            ),
+        ))?);
+    }
+    hashed.push(Subpacket::regular(SubpacketData::IssuerFingerprint(
+        signer.fingerprint(),
+    ))?);
+    let mut builder = MessageBuilder::from_bytes("", DETACHED_PAYLOAD);
+    builder.sign_with_subpackets(
+        signer,
+        Password::empty(),
+        hash,
+        SubpacketConfig::UserDefined {
+            hashed,
+            unhashed: vec![],
+        },
+    );
+    let bytes = builder.to_vec(&mut rng)?;
+    fs::write(dir.join(file_name), bytes)?;
+    println!("{file_name}");
+    Ok(())
 }
 
 fn write_key_bundle(dir: &Path, stem: &str, secret: &SignedSecretKey) -> Result<()> {

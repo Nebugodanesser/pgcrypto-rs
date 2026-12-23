@@ -1798,18 +1798,39 @@ fn parse_detached_signature(data: &[u8]) -> Result<Signature, SignError> {
     parsed.ok_or(SignError::MalformedMessage)
 }
 
-fn validate_data_signature(signature: &Signature) -> Result<(), SignError> {
+fn validate_data_signature_for_version(
+    signature: &Signature,
+    key_version: KeyPacketVersion,
+) -> Result<(), SignError> {
     let config = signature.config().ok_or(SignError::UnsupportedSignature)?;
     if !matches!(config.typ, SignatureType::Binary | SignatureType::Text) {
         return Err(SignError::UnsupportedSignature);
     }
-    if signature.version() != SignatureVersion::V4 {
+    let expected_version = match key_version {
+        KeyPacketVersion::V4 => SignatureVersion::V4,
+        KeyPacketVersion::V6 => SignatureVersion::V6,
+    };
+    if signature.version() != expected_version {
         return Err(SignError::UnsupportedSignature);
     }
-    if !matches!(
-        config.hash_alg,
-        HashAlgorithm::Sha1 | HashAlgorithm::Sha256 | HashAlgorithm::Sha384 | HashAlgorithm::Sha512
-    ) {
+    let supported_hash = match key_version {
+        KeyPacketVersion::V4 => matches!(
+            config.hash_alg,
+            HashAlgorithm::Sha1
+                | HashAlgorithm::Sha256
+                | HashAlgorithm::Sha384
+                | HashAlgorithm::Sha512
+        ),
+        KeyPacketVersion::V6 => matches!(
+            config.hash_alg,
+            HashAlgorithm::Sha256
+                | HashAlgorithm::Sha384
+                | HashAlgorithm::Sha512
+                | HashAlgorithm::Sha3_256
+                | HashAlgorithm::Sha3_512
+        ),
+    };
+    if !supported_hash {
         return Err(SignError::UnsupportedSignature);
     }
     Ok(())
@@ -1834,22 +1855,32 @@ fn find_verification_entry<'a>(
     }
 }
 
+#[derive(Clone, Copy)]
+enum TrustAnchorSet<'a> {
+    V4(&'a [[u8; 20]]),
+    V6(&'a [[u8; 32]]),
+}
+
+impl TrustAnchorSet<'_> {
+    fn contains(&self, fingerprint: &KeyFingerprint) -> bool {
+        match (self, fingerprint) {
+            (Self::V4(anchors), KeyFingerprint::V4(fingerprint)) => anchors.contains(fingerprint),
+            (Self::V6(anchors), KeyFingerprint::V6(fingerprint)) => anchors.contains(fingerprint),
+            _ => false,
+        }
+    }
+}
+
 fn enforce_verification_policy(
     entry: &VerificationEntry,
     blocks: &[RawKeyBlock],
     signature: &Signature,
     at_time: i64,
-    trust_anchors: &[[u8; 20]],
+    trust_anchors: TrustAnchorSet<'_>,
 ) -> Result<(), SignError> {
     validate_data_signature_lifecycle(signature, at_time)?;
     let block = blocks.get(entry.block_index).ok_or(SignError::CorruptKey)?;
-    let fingerprint = block
-        .primary
-        .public
-        .fingerprint
-        .as_v4()
-        .ok_or(SignError::CorruptKey)?;
-    if !trust_anchors.contains(fingerprint) {
+    if !trust_anchors.contains(&block.primary.public.fingerprint) {
         return Err(SignError::UntrustedKey);
     }
     let primary = evaluate_primary_lifecycle(block, at_time)?;
@@ -1876,7 +1907,8 @@ fn enforce_verification_policy(
 fn verify_message_inner(
     message: &[u8],
     key: &[u8],
-    policy: Option<(i64, &[[u8; 20]])>,
+    key_version: KeyPacketVersion,
+    policy: Option<(i64, TrustAnchorSet<'_>)>,
 ) -> Result<Vec<u8>, SignError> {
     let mut msg = Message::from_bytes(message).map_err(|_| SignError::MalformedMessage)?;
 
@@ -1910,7 +1942,10 @@ fn verify_message_inner(
         return Err(SignError::MultipleSignatures);
     }
 
-    let blocks = parse_verification_blocks(key)?;
+    let blocks = match key_version {
+        KeyPacketVersion::V4 => parse_verification_blocks(key)?,
+        KeyPacketVersion::V6 => parse_verification_blocks_v6(key)?,
+    };
     let entries = collect_verification_entries(&blocks)?;
     let payload = msg.as_data_vec().map_err(|_| SignError::MalformedMessage)?;
 
@@ -1926,7 +1961,7 @@ fn verify_message_inner(
             return Err(SignError::MultipleSignatures);
         }
         let signature = signatures[0].signature();
-        validate_data_signature(signature)?;
+        validate_data_signature_for_version(signature, key_version)?;
         let entry = find_verification_entry(signature, &entries)?.ok_or(SignError::WrongKey)?;
         if let Some((at_time, trust_anchors)) = policy {
             enforce_verification_policy(entry, &blocks, signature, at_time, trust_anchors)?;
@@ -1939,7 +1974,7 @@ fn verify_message_inner(
 
 /// Parse and verify a signed message, returning its payload only on success.
 pub(crate) fn verify_message(message: &[u8], key: &[u8]) -> Result<Vec<u8>, SignError> {
-    verify_message_inner(message, key, None)
+    verify_message_inner(message, key, KeyPacketVersion::V4, None)
 }
 
 /// Verify a signed message with explicit lifecycle time and trust anchors.
@@ -1949,19 +1984,67 @@ pub(crate) fn verify_message_at(
     at_time: i64,
     trust_anchors: &[[u8; 20]],
 ) -> Result<Vec<u8>, SignError> {
-    verify_message_inner(message, key, Some((at_time, trust_anchors)))
+    verify_message_inner(
+        message,
+        key,
+        KeyPacketVersion::V4,
+        Some((at_time, TrustAnchorSet::V4(trust_anchors))),
+    )
+}
+
+/// Unified SQL 2.5 `pgp_verify()`: dispatch V4 and V6 signed messages from
+/// the key packet version and validate version-matched trust anchors first.
+pub(crate) fn verify_message_unified<'a>(
+    message: &[u8],
+    key: &[u8],
+    at_time: i64,
+    trust_anchors: impl IntoIterator<Item = Option<&'a str>>,
+) -> Result<Vec<u8>, SignError> {
+    let anchors: Vec<Option<&str>> = trust_anchors.into_iter().collect();
+    match key_version_profile(key) {
+        KeyVersionProfile::V4 | KeyVersionProfile::Unknown => {
+            let parsed = parse_trust_anchors(anchors)?;
+            verify_message_inner(
+                message,
+                key,
+                KeyPacketVersion::V4,
+                Some((at_time, TrustAnchorSet::V4(&parsed))),
+            )
+        }
+        KeyVersionProfile::V6 => {
+            let parsed = parse_trust_anchors_v6(anchors)?;
+            verify_message_inner(
+                message,
+                key,
+                KeyPacketVersion::V6,
+                Some((at_time, TrustAnchorSet::V6(&parsed))),
+            )
+        }
+        KeyVersionProfile::V5 => {
+            parse_trust_anchors_either(anchors)?;
+            Err(SignError::UnsupportedKeyVersion)
+        }
+        KeyVersionProfile::MixedV4V6 => {
+            parse_trust_anchors_either(anchors)?;
+            Err(SignError::MixedKeyVersions)
+        }
+    }
 }
 
 fn verify_detached_inner(
     data: &[u8],
     signature: &[u8],
     key: &[u8],
-    policy: Option<(i64, &[[u8; 20]])>,
+    key_version: KeyPacketVersion,
+    policy: Option<(i64, TrustAnchorSet<'_>)>,
 ) -> Result<bool, SignError> {
     let signature = parse_detached_signature(signature)?;
-    let blocks = parse_verification_blocks(key)?;
+    let blocks = match key_version {
+        KeyPacketVersion::V4 => parse_verification_blocks(key)?,
+        KeyPacketVersion::V6 => parse_verification_blocks_v6(key)?,
+    };
     let entries = collect_verification_entries(&blocks)?;
-    validate_data_signature(&signature)?;
+    validate_data_signature_for_version(&signature, key_version)?;
     let Some(entry) = find_verification_entry(&signature, &entries)? else {
         return Ok(false);
     };
@@ -1987,7 +2070,7 @@ pub(crate) fn verify_detached(
     signature: &[u8],
     key: &[u8],
 ) -> Result<bool, SignError> {
-    verify_detached_inner(data, signature, key, None)
+    verify_detached_inner(data, signature, key, KeyPacketVersion::V4, None)
 }
 
 /// Verify a detached signature with explicit lifecycle time and trust anchors.
@@ -1998,7 +2081,56 @@ pub(crate) fn verify_detached_at(
     at_time: i64,
     trust_anchors: &[[u8; 20]],
 ) -> Result<bool, SignError> {
-    verify_detached_inner(data, signature, key, Some((at_time, trust_anchors)))
+    verify_detached_inner(
+        data,
+        signature,
+        key,
+        KeyPacketVersion::V4,
+        Some((at_time, TrustAnchorSet::V4(trust_anchors))),
+    )
+}
+
+/// Unified SQL 2.5 `pgp_verify_detached()`: dispatch V4 and V6 detached
+/// signatures from the key packet version and validate version-matched trust
+/// anchors first.
+pub(crate) fn verify_detached_unified<'a>(
+    data: &[u8],
+    signature: &[u8],
+    key: &[u8],
+    at_time: i64,
+    trust_anchors: impl IntoIterator<Item = Option<&'a str>>,
+) -> Result<bool, SignError> {
+    let anchors: Vec<Option<&str>> = trust_anchors.into_iter().collect();
+    match key_version_profile(key) {
+        KeyVersionProfile::V4 | KeyVersionProfile::Unknown => {
+            let parsed = parse_trust_anchors(anchors)?;
+            verify_detached_inner(
+                data,
+                signature,
+                key,
+                KeyPacketVersion::V4,
+                Some((at_time, TrustAnchorSet::V4(&parsed))),
+            )
+        }
+        KeyVersionProfile::V6 => {
+            let parsed = parse_trust_anchors_v6(anchors)?;
+            verify_detached_inner(
+                data,
+                signature,
+                key,
+                KeyPacketVersion::V6,
+                Some((at_time, TrustAnchorSet::V6(&parsed))),
+            )
+        }
+        KeyVersionProfile::V5 => {
+            parse_trust_anchors_either(anchors)?;
+            Err(SignError::UnsupportedKeyVersion)
+        }
+        KeyVersionProfile::MixedV4V6 => {
+            parse_trust_anchors_either(anchors)?;
+            Err(SignError::MixedKeyVersions)
+        }
+    }
 }
 
 #[cfg(feature = "fuzzing")]
@@ -2248,6 +2380,51 @@ mod tests {
         "FD88A33EF74C0308FCA942F6809AB36A65C9EECB3F6C8F96E3DE59FB1493F1D5";
     const V6_EXPIRES_AT: i64 = V6_T0 + 86_400;
     const V6_REVOKED_AT: i64 = V6_T0 + 7_200;
+    const V6_DETACHED_PAYLOAD: &[u8] = b"pgcrypto RFC 9580 v6 fixture\n";
+    const V6_DETACHED_SHA384: &[u8] =
+        include_bytes!("../../tests/v6/generated/detached-ed25519-sha384-v6.sig");
+    const V6_DETACHED_SHA3_256: &[u8] =
+        include_bytes!("../../tests/v6/generated/detached-ed25519-sha3-256-v6.sig");
+    const V6_DETACHED_SHA3_512: &[u8] =
+        include_bytes!("../../tests/v6/generated/detached-ed25519-sha3-512-v6.sig");
+    const V6_DETACHED_DIRECT: &[u8] =
+        include_bytes!("../../tests/v6/generated/detached-ed25519-direct-v6.sig");
+    const V6_DETACHED_NOSIGN: &[u8] =
+        include_bytes!("../../tests/v6/generated/detached-ed25519-nosign-v6.sig");
+    const V6_DETACHED_KEYID: &[u8] =
+        include_bytes!("../../tests/v6/generated/detached-ed25519-keyid-v6.sig");
+    const V6_DETACHED_FUTURE: &[u8] =
+        include_bytes!("../../tests/v6/generated/detached-ed25519-future-v6.sig");
+    const V6_DETACHED_EXPIRING: &[u8] =
+        include_bytes!("../../tests/v6/generated/detached-ed25519-expiring-v6.sig");
+    const V6_DETACHED_NO_SELF: &[u8] =
+        include_bytes!("../../tests/v6/generated/detached-ed25519-no-self-v6.sig");
+    const V6_DETACHED_EXPIRED_KEY: &[u8] =
+        include_bytes!("../../tests/v6/generated/detached-ed25519-expired-key-v6.sig");
+    const V6_DETACHED_REVOKED_KEY: &[u8] =
+        include_bytes!("../../tests/v6/generated/detached-ed25519-revoked-key-v6.sig");
+    const V6_DETACHED_REVOKED_SUBKEY: &[u8] =
+        include_bytes!("../../tests/v6/generated/detached-ed25519-revoked-subkey-v6.sig");
+    const V6_DETACHED_DESIGNATED: &[u8] =
+        include_bytes!("../../tests/v6/generated/detached-ed25519-designated-v6.sig");
+    const V6_DETACHED_FOREIGN: &[u8] =
+        include_bytes!("../../tests/v6/generated/detached-ed25519-foreign-v6.sig");
+    const V6_SIGNED_ED25519: &[u8] =
+        include_bytes!("../../tests/v6/generated/signed-ed25519-v6.msg");
+    const V6_SIGNED_SIGNSUB: &[u8] =
+        include_bytes!("../../tests/v6/generated/signed-ed25519-signsub-v6.msg");
+    const V6_SIGNED_ED448: &[u8] = include_bytes!("../../tests/v6/generated/signed-ed448-v6.msg");
+    const V6_SIGNED_SHA384: &[u8] =
+        include_bytes!("../../tests/v6/generated/signed-ed25519-sha384-v6.msg");
+    const V6_SIGNED_SHA3_256: &[u8] =
+        include_bytes!("../../tests/v6/generated/signed-ed25519-sha3-256-v6.msg");
+    const V6_SIGNED_FUTURE: &[u8] =
+        include_bytes!("../../tests/v6/generated/signed-ed25519-future-v6.msg");
+    const V6_SIGNED_EXPIRING: &[u8] =
+        include_bytes!("../../tests/v6/generated/signed-ed25519-expiring-v6.msg");
+    const V6_RFC_A7: &str = include_str!("../../tests/v6/rfc9580/rfc9580-a7-inline-signed.asc");
+    const V6_RFC_A7_PAYLOAD: &[u8] =
+        b"What we need from the grocery store:\n\n- tofu\n- vegetables\n- noodles\n";
 
     const CONTROL_FPR: &str = "295F44C997A36054D83CEF79F0834C7C7C189CF7";
     const EXPIRED_KEY_FPR: &str = "0A3E333C95EB3F3E2D6E1A29D7ACFF02F4CA3C9F";
@@ -5032,6 +5209,634 @@ mod tests {
         assert_eq!(
             key_status_v6(&corrupt, V6_T0, &anchors),
             Err(SignError::CorruptKey)
+        );
+    }
+
+    #[test]
+    fn v6_unified_detached_verification_fixtures() {
+        let payload = V6_DETACHED_PAYLOAD;
+        let ed25519_anchor = [Some(V6_ED25519_FPR)];
+        for (signature, public, anchor) in [
+            (V6_DETACHED_SHA384, V6_SHA384_PUB, [Some(V6_SHA384_FPR)]),
+            (V6_DETACHED_SHA3_256, V6_ED25519_PUB, ed25519_anchor),
+            (V6_DETACHED_SHA3_512, V6_ED25519_PUB, ed25519_anchor),
+            (V6_DETACHED_DIRECT, V6_DIRECT_PUB, [Some(V6_DIRECT_FPR)]),
+            (V6_DETACHED_KEYID, V6_ED25519_PUB, ed25519_anchor),
+        ] {
+            assert_eq!(
+                verify_detached_unified(payload, signature, public, V6_T0, anchor),
+                Ok(true)
+            );
+            assert_eq!(
+                verify_detached_unified(b"wrong payload", signature, public, V6_T0, anchor),
+                Ok(false)
+            );
+        }
+
+        let signsub_anchor = [Some(V6_SIGNSUB_FPR)];
+        assert_eq!(
+            verify_detached_unified(
+                payload,
+                include_bytes!("../../tests/v6/generated/detached-ed25519-signsub-v6.sig"),
+                V6_SIGNSUB_PUB,
+                V6_T0,
+                signsub_anchor
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            verify_detached_unified(
+                payload,
+                include_bytes!("../../tests/v6/generated/detached-ed448-v6.sig"),
+                V6_ED448_PUB,
+                V6_T0,
+                [Some(V6_ED448_FPR)]
+            ),
+            Ok(true)
+        );
+        // The primary key of the signing-subkey fixture is certify-only, so
+        // the signing-subkey fixture's primary-key signature is not signable.
+        assert_eq!(
+            verify_detached_unified(
+                payload,
+                V6_DETACHED_NOSIGN,
+                V6_SIGNSUB_PUB,
+                V6_T0,
+                signsub_anchor
+            ),
+            Err(SignError::KeyNotSigning)
+        );
+
+        // Trust anchors are primary fingerprints only; unrelated or subkey
+        // fingerprints do not establish trust, while additional valid anchors
+        // are ignored.
+        let sha384_sig = include_bytes!("../../tests/v6/generated/detached-ed25519-sha384-v6.sig");
+        assert_eq!(
+            verify_detached_unified(
+                payload,
+                sha384_sig,
+                V6_SHA384_PUB,
+                V6_T0,
+                [Some(V6_ED25519_FPR), Some(V6_SHA384_FPR)]
+            ),
+            Ok(true)
+        );
+        for anchors in [
+            vec![Some(V6_DIRECT_FPR)],
+            vec![Some(V6_SHA384_SUB_FPR)],
+            Vec::<Option<&str>>::new(),
+        ] {
+            assert_eq!(
+                verify_detached_unified(payload, sha384_sig, V6_SHA384_PUB, V6_T0, anchors),
+                Err(SignError::UntrustedKey)
+            );
+        }
+        let padded = format!("  {}  ", V6_SHA384_FPR.to_ascii_lowercase());
+        assert_eq!(
+            verify_detached_unified(
+                payload,
+                sha384_sig,
+                V6_SHA384_PUB,
+                V6_T0,
+                [Some(padded.as_str()), Some(V6_SHA384_FPR)]
+            ),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn v6_unified_message_verification_fixtures() {
+        let payload = V6_DETACHED_PAYLOAD;
+        for (message, key, anchor) in [
+            (V6_SIGNED_ED25519, V6_ED25519_PUB, V6_ED25519_FPR),
+            (V6_SIGNED_SIGNSUB, V6_SIGNSUB_PUB, V6_SIGNSUB_FPR),
+            (V6_SIGNED_ED448, V6_ED448_PUB, V6_ED448_FPR),
+            (V6_SIGNED_SHA384, V6_SHA384_PUB, V6_SHA384_FPR),
+            (V6_SIGNED_SHA3_256, V6_ED25519_PUB, V6_ED25519_FPR),
+        ] {
+            assert_eq!(
+                verify_message_unified(message, key, V6_T0, [Some(anchor)]),
+                Ok(payload.to_vec())
+            );
+        }
+        // RFC 9580 Appendix A.7 inline-signed message, verified with the A.3
+        // certificate and its 64-hex primary fingerprint.
+        let a3 = v6_dearmor(include_str!(
+            "../../tests/v6/rfc9580/rfc9580-a3-v6-cert.asc"
+        ));
+        let a7 = v6_dearmor(V6_RFC_A7);
+        assert_eq!(
+            verify_message_unified(&a7, &a3, 1_700_000_000, [Some(V6_RFC_A3_FPR)]),
+            Ok(V6_RFC_A7_PAYLOAD.to_vec())
+        );
+        assert_eq!(
+            verify_message_unified(&a7, &a3, 1_700_000_000, [Some(V6_RFC_A3_SUB_FPR)]),
+            Err(SignError::UntrustedKey)
+        );
+
+        // Tampering the inline message payload is rejected.
+        let mut tampered = V6_SIGNED_ED25519.to_vec();
+        let pos = tampered
+            .windows(payload.len())
+            .position(|window| window == payload)
+            .expect("v6 payload in message");
+        tampered[pos] ^= 1;
+        assert_eq!(
+            verify_message_unified(&tampered, V6_ED25519_PUB, V6_T0, [Some(V6_ED25519_FPR)]),
+            Err(SignError::SignatureMismatch)
+        );
+    }
+
+    #[test]
+    fn v6_unified_lifecycle_boundaries_and_unsupported_revocation() {
+        let payload = V6_DETACHED_PAYLOAD;
+        let ed25519 = [Some(V6_ED25519_FPR)];
+        let sha384 = [Some(V6_SHA384_FPR)];
+
+        // Signature creation / expiration boundaries (fixtures are created at
+        // T0, with future created at T0 + 1h and expiring at T0 + 1h).
+        for at_time in [V6_T0, V6_T0 + 3_599] {
+            assert_eq!(
+                verify_detached_unified(
+                    payload,
+                    V6_DETACHED_FUTURE,
+                    V6_ED25519_PUB,
+                    at_time,
+                    ed25519
+                ),
+                Err(SignError::SignatureNotYetValid)
+            );
+            assert_eq!(
+                verify_detached_unified(
+                    payload,
+                    V6_DETACHED_EXPIRING,
+                    V6_ED25519_PUB,
+                    at_time,
+                    ed25519
+                ),
+                Ok(true)
+            );
+        }
+        assert_eq!(
+            verify_detached_unified(
+                payload,
+                V6_DETACHED_FUTURE,
+                V6_ED25519_PUB,
+                V6_T0 + 3_600,
+                ed25519
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            verify_detached_unified(
+                payload,
+                V6_DETACHED_EXPIRING,
+                V6_ED25519_PUB,
+                V6_T0 + 3_600,
+                ed25519
+            ),
+            Err(SignError::SignatureExpired)
+        );
+        for (message, at_time, expected) in [
+            (
+                V6_SIGNED_FUTURE,
+                V6_T0,
+                Err(SignError::SignatureNotYetValid),
+            ),
+            (V6_SIGNED_FUTURE, V6_T0 + 3_600, Ok(payload.to_vec())),
+            (V6_SIGNED_EXPIRING, V6_T0, Ok(payload.to_vec())),
+            (
+                V6_SIGNED_EXPIRING,
+                V6_T0 + 3_600,
+                Err(SignError::SignatureExpired),
+            ),
+        ] {
+            assert_eq!(
+                verify_message_unified(message, V6_ED25519_PUB, at_time, ed25519),
+                expected
+            );
+        }
+
+        // A key with only a future direct-key self-signature is not valid at
+        // T0, then becomes valid when that self-signature is active.
+        assert_eq!(
+            verify_detached_unified(
+                payload,
+                V6_DETACHED_NO_SELF,
+                V6_NO_SELF_PUB,
+                V6_T0,
+                [Some(V6_NO_SELF_FPR)]
+            ),
+            Err(SignError::KeyNotValid)
+        );
+        assert_eq!(
+            verify_detached_unified(
+                payload,
+                V6_DETACHED_NO_SELF,
+                V6_NO_SELF_PUB,
+                V6_T0 + 3_600,
+                [Some(V6_NO_SELF_FPR)]
+            ),
+            Ok(true)
+        );
+
+        // Expired primary key and revoked primary key fail closed at their
+        // boundaries while the signature itself is valid.
+        assert_eq!(
+            verify_detached_unified(
+                payload,
+                V6_DETACHED_EXPIRED_KEY,
+                V6_EXPIRED_KEY_PUB,
+                V6_EXPIRES_AT - 1,
+                [Some(V6_EXPIRED_KEY_FPR)]
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            verify_detached_unified(
+                payload,
+                V6_DETACHED_EXPIRED_KEY,
+                V6_EXPIRED_KEY_PUB,
+                V6_EXPIRES_AT,
+                [Some(V6_EXPIRED_KEY_FPR)]
+            ),
+            Err(SignError::KeyExpired)
+        );
+        assert_eq!(
+            verify_detached_unified(
+                payload,
+                V6_DETACHED_REVOKED_KEY,
+                V6_REVOKED_KEY_PUB,
+                V6_REVOKED_AT - 1,
+                [Some(V6_REVOKED_KEY_FPR)]
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            verify_detached_unified(
+                payload,
+                V6_DETACHED_REVOKED_KEY,
+                V6_REVOKED_KEY_PUB,
+                V6_REVOKED_AT,
+                [Some(V6_REVOKED_KEY_FPR)]
+            ),
+            Err(SignError::KeyRevoked)
+        );
+        // The primary of the revoked-subkey fixture is unaffected by the
+        // subkey revocation and still verifies at and after the boundary.
+        for at_time in [V6_T0, V6_REVOKED_AT] {
+            assert_eq!(
+                verify_detached_unified(
+                    payload,
+                    V6_DETACHED_REVOKED_SUBKEY,
+                    V6_REVOKED_SUB_PUB,
+                    at_time,
+                    [Some(V6_REVOKED_SUB_FPR)]
+                ),
+                Ok(true)
+            );
+        }
+
+        // Unsupported revocation mechanisms fail closed even when trusted.
+        for (signature, public, primary) in [
+            (V6_DETACHED_DESIGNATED, V6_DESIGNATED_PUB, V6_DESIGNATED_FPR),
+            (V6_DETACHED_FOREIGN, V6_FOREIGN_PUB, V6_FOREIGN_FPR),
+        ] {
+            assert_eq!(
+                verify_detached_unified(payload, signature, public, V6_T0, [Some(primary)]),
+                Err(SignError::UnsupportedRevocation)
+            );
+            // Untrusted check wins over key lifecycle evaluation, preserving
+            // the 2.2 policy ordering.
+            assert_eq!(
+                verify_detached_unified(
+                    payload,
+                    signature,
+                    public,
+                    V6_T0,
+                    Vec::<Option<&str>>::new()
+                ),
+                Err(SignError::UntrustedKey)
+            );
+        }
+
+        // The SHA-384 fixture is signed at T0 with no signature expiration.
+        assert_eq!(
+            verify_detached_unified(
+                payload,
+                V6_DETACHED_SHA384,
+                V6_SHA384_PUB,
+                V6_T0 + 86_400,
+                sha384
+            ),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn v6_unified_verification_rejects_version_mismatch() {
+        // V4 key + V6 signature, and V6 key + V4 signature.
+        let v6_sig = include_bytes!("../../tests/v6/generated/detached-ed25519-v6.sig");
+        assert_eq!(
+            verify_detached_unified(
+                V6_DETACHED_PAYLOAD,
+                v6_sig,
+                ED25519_PRIMARY_PUB,
+                LIFECYCLE_SIGNED_AT,
+                [Some(CONTROL_FPR)]
+            ),
+            Err(SignError::UnsupportedSignature)
+        );
+        let v4_sig = LIFECYCLE_CONTROL_SIG;
+        assert_eq!(
+            verify_detached_unified(
+                b"lifecycle payload lifecycle-control\n",
+                v4_sig,
+                V6_ED25519_PUB,
+                V6_T0,
+                [Some(V6_ED25519_FPR)]
+            ),
+            Err(SignError::UnsupportedSignature)
+        );
+        // Inline signed messages enforce the same key/signature version
+        // matching before cryptographic verification.
+        assert_eq!(
+            verify_message_unified(
+                V6_SIGNED_ED25519,
+                ED25519_PRIMARY_PUB,
+                LIFECYCLE_SIGNED_AT,
+                [Some(CONTROL_FPR)]
+            ),
+            Err(SignError::UnsupportedSignature)
+        );
+        assert_eq!(
+            verify_message_unified(
+                LIFECYCLE_CONTROL_MESSAGE,
+                V6_ED25519_PUB,
+                V6_T0,
+                [Some(V6_ED25519_FPR)]
+            ),
+            Err(SignError::UnsupportedSignature)
+        );
+        // Frozen V4 helpers and lifecycle-blind helpers reject V6 keys.
+        assert_eq!(
+            verify_message(V6_SIGNED_ED25519, V6_ED25519_PUB),
+            Err(SignError::CorruptKey)
+        );
+        assert_eq!(
+            verify_detached(V6_DETACHED_PAYLOAD, v6_sig, V6_ED25519_PUB),
+            Err(SignError::CorruptKey)
+        );
+        assert_eq!(
+            verify_message_at(
+                V6_SIGNED_ED25519,
+                V6_ED25519_PUB,
+                V6_T0,
+                &anchors(&[CONTROL_FPR])
+            ),
+            Err(SignError::CorruptKey)
+        );
+        assert_eq!(
+            verify_detached_at(
+                V6_DETACHED_PAYLOAD,
+                v6_sig,
+                V6_ED25519_PUB,
+                V6_T0,
+                &anchors(&[CONTROL_FPR])
+            ),
+            Err(SignError::CorruptKey)
+        );
+    }
+
+    #[test]
+    fn v6_unified_verification_v4_dispatch_and_anchor_widths() {
+        let payload = b"lifecycle payload lifecycle-control\n";
+        let good = [Some(CONTROL_FPR)];
+        assert_eq!(
+            verify_detached_unified(
+                payload,
+                LIFECYCLE_CONTROL_SIG,
+                LIFECYCLE_CONTROL_PUB,
+                LIFECYCLE_SIGNED_AT,
+                good
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            verify_message_unified(
+                LIFECYCLE_CONTROL_MESSAGE,
+                LIFECYCLE_CONTROL_PUB,
+                LIFECYCLE_SIGNED_AT,
+                good
+            ),
+            Ok(payload.to_vec())
+        );
+        // V4 anchor parsing keeps strict 40-hex width and precedence.
+        assert_eq!(
+            verify_detached_unified(
+                payload,
+                LIFECYCLE_CONTROL_SIG,
+                LIFECYCLE_CONTROL_PUB,
+                LIFECYCLE_SIGNED_AT,
+                [Some(V6_ED25519_FPR)]
+            ),
+            Err(SignError::InvalidTrustAnchor(V6_ED25519_FPR.to_owned()))
+        );
+        assert_eq!(
+            verify_message_unified(
+                LIFECYCLE_CONTROL_MESSAGE,
+                LIFECYCLE_CONTROL_PUB,
+                LIFECYCLE_SIGNED_AT,
+                [Some(V6_ED25519_FPR)]
+            ),
+            Err(SignError::InvalidTrustAnchor(V6_ED25519_FPR.to_owned()))
+        );
+        assert_eq!(
+            verify_detached_unified(
+                payload,
+                LIFECYCLE_CONTROL_SIG,
+                LIFECYCLE_CONTROL_PUB,
+                LIFECYCLE_SIGNED_AT,
+                [None]
+            ),
+            Err(SignError::InvalidTrustAnchor(String::new()))
+        );
+        // V4 lifecycle parity through the unified entry point.
+        assert_eq!(
+            verify_detached_unified(
+                payload,
+                LIFECYCLE_CONTROL_SIG,
+                LIFECYCLE_CONTROL_PUB,
+                LIFECYCLE_SIGNED_AT - 1,
+                good
+            ),
+            Err(SignError::SignatureNotYetValid)
+        );
+        assert_eq!(
+            verify_detached_unified(
+                payload,
+                LIFECYCLE_CONTROL_SIG,
+                LIFECYCLE_CONTROL_PUB,
+                LIFECYCLE_SIGNED_AT,
+                Vec::<Option<&str>>::new()
+            ),
+            Err(SignError::UntrustedKey)
+        );
+    }
+
+    #[test]
+    fn unified_verification_rejects_v5_mixed_and_bad_anchor_precedence() {
+        fn minimal_v6_key(version: u8) -> Vec<u8> {
+            let mut body = vec![version];
+            body.extend_from_slice(&0u32.to_be_bytes());
+            body.push(27);
+            body.extend_from_slice(&32u32.to_be_bytes());
+            body.extend_from_slice(&[0u8; 32]);
+            let mut packet = vec![0xc0 | 6, body.len() as u8];
+            packet.extend_from_slice(&body);
+            packet
+        }
+        let v5 = minimal_v6_key(5);
+        let mut mixed = ED25519_PRIMARY_PUB.to_vec();
+        mixed.extend_from_slice(V6_ED25519_PUB);
+        let signature = include_bytes!("../../tests/v6/generated/detached-ed25519-v6.sig");
+        let v6_anchor = V6_ED25519_FPR;
+        let v4_anchor = CONTROL_FPR;
+
+        for key in [&v5, &mixed] {
+            let expected = if key == &v5 {
+                SignError::UnsupportedKeyVersion
+            } else {
+                SignError::MixedKeyVersions
+            };
+            // Malformed anchors take precedence over key-version rejection.
+            for bad in ["", "not-a-fingerprint", "0", "G000"] {
+                assert_eq!(
+                    verify_detached_unified(
+                        V6_DETACHED_PAYLOAD,
+                        signature,
+                        key,
+                        V6_T0,
+                        [Some(bad)]
+                    ),
+                    Err(SignError::InvalidTrustAnchor(bad.to_owned()))
+                );
+                assert_eq!(
+                    verify_message_unified(V6_SIGNED_ED25519, key, V6_T0, [Some(bad)]),
+                    Err(SignError::InvalidTrustAnchor(bad.to_owned()))
+                );
+            }
+            // Both 40-hex and 64-hex anchors are syntactically accepted before
+            // the explicit key-version error, even with corrupt message/signature
+            // inputs.
+            for anchor in [v4_anchor, v6_anchor] {
+                assert_eq!(
+                    verify_detached_unified(
+                        b"not a message",
+                        b"not a signature",
+                        key,
+                        V6_T0,
+                        [Some(anchor)]
+                    ),
+                    Err(expected.clone())
+                );
+                assert_eq!(
+                    verify_message_unified(b"not a message", key, V6_T0, [Some(anchor)]),
+                    Err(expected.clone())
+                );
+            }
+        }
+
+        // Anchor errors precede key, message and signature errors for V6 and
+        // V4/unknown input as well.
+        for (key, bad) in [
+            (V6_ED25519_PUB, v4_anchor),
+            (V6_ED25519_PUB, "bad"),
+            (ED25519_PRIMARY_PUB, v6_anchor),
+            (ED25519_PRIMARY_PUB, "bad"),
+            (b"not a key".as_slice(), v6_anchor),
+            (b"not a key".as_slice(), "bad"),
+        ] {
+            assert_eq!(
+                verify_detached_unified(b"not data", b"not a signature", key, V6_T0, [Some(bad)]),
+                Err(SignError::InvalidTrustAnchor(bad.to_owned()))
+            );
+            assert_eq!(
+                verify_message_unified(b"not a message", key, V6_T0, [Some(bad)]),
+                Err(SignError::InvalidTrustAnchor(bad.to_owned()))
+            );
+        }
+        // Valid anchors then surface key/message/signature errors.
+        assert_eq!(
+            verify_detached_unified(
+                V6_DETACHED_PAYLOAD,
+                signature,
+                b"not a key",
+                V6_T0,
+                [Some(v4_anchor)]
+            ),
+            Err(SignError::CorruptKey)
+        );
+        assert_eq!(
+            verify_message_unified(b"not a message", V6_ED25519_PUB, V6_T0, [Some(v6_anchor)]),
+            Err(SignError::MalformedMessage)
+        );
+        assert_eq!(
+            verify_detached_unified(
+                V6_DETACHED_PAYLOAD,
+                b"not a signature",
+                V6_ED25519_PUB,
+                V6_T0,
+                [Some(v6_anchor)]
+            ),
+            Err(SignError::MalformedMessage)
+        );
+        // Anchors ignore case and surrounding ASCII whitespace.
+        let padded = format!("  {}  ", V6_ED25519_FPR.to_ascii_lowercase());
+        assert_eq!(
+            verify_detached_unified(
+                V6_DETACHED_PAYLOAD,
+                signature,
+                V6_ED25519_PUB,
+                V6_T0,
+                [Some(padded.as_str()), Some(V6_ED25519_FPR)]
+            ),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn v6_unified_verification_handles_keyrings_and_missing_issuer() {
+        let payload = V6_DETACHED_PAYLOAD;
+        let mut keyring = V6_DIRECT_PUB.to_vec();
+        keyring.extend_from_slice(V6_ED25519_PUB);
+        let signature = include_bytes!("../../tests/v6/generated/detached-ed25519-v6.sig");
+        assert_eq!(
+            verify_detached_unified(payload, signature, &keyring, V6_T0, [Some(V6_ED25519_FPR)]),
+            Ok(true)
+        );
+        assert_eq!(
+            verify_detached_unified(
+                payload,
+                signature,
+                &keyring,
+                V6_T0,
+                Vec::<Option<&str>>::new()
+            ),
+            Err(SignError::UntrustedKey)
+        );
+        // Duplicate key blocks matching the same signature are ambiguous.
+        let mut duplicate = V6_ED25519_PUB.to_vec();
+        duplicate.extend_from_slice(V6_ED25519_PUB);
+        assert_eq!(
+            verify_detached_unified(
+                payload,
+                signature,
+                &duplicate,
+                V6_T0,
+                [Some(V6_ED25519_FPR)]
+            ),
+            Err(SignError::MultipleKeys)
         );
     }
 }

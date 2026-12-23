@@ -1,6 +1,6 @@
 # pgcrypto extension (Rust implementation)
 comment = 'cryptographic functions'
-default_version = '2.4'
+default_version = '2.5'
 module_pathname = '$libdir/pgcrypto'
 relocatable = true
 superuser = true

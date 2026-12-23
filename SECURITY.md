@@ -8,7 +8,8 @@ as its server major is.
 
 | Extension | PostgreSQL | Supported |
 | --------- | ---------- | --------- |
-| 2.4       | 15 – 19    | yes (current tree, read-only v6 key inspection) |
+| 2.5       | 15 – 19    | yes (current tree, unified V4/V6 verification) |
+| 2.4       | 15 – 19    | yes (frozen, unified v6 key inspection, V4-only verification) |
 | 2.3       | 15 – 19    | yes (release 1.3.x, frozen) |
 | 2.2       | 15 – 19    | yes (release 1.2.x, frozen) |
 | 2.1       | 15 – 19    | yes (release 1.1.x, frozen, lifecycle-blind) |
@@ -23,13 +24,16 @@ and adds the extension-only signing API while keeping the `2.0` objects
 intact; `2.2` is frozen at 61 functions, adding eight lifecycle-aware,
 explicit-time and explicit-trust overloads without changing the 2.0 or 2.1
 objects or attributes; `2.3` is frozen at 62 functions with the single
-`pgp_key_status` introspection helper; `2.4` keeps the 62-function catalogue
-and rebinds `pgp_key_id`/`pgp_key_status` to unified V4/V6 wrappers for
-read-only RFC 9580 v6 key inspection without changing any frozen 2.0, 2.1, 2.2
-or 2.3 object. Frozen V4 functions stay strict V4 with 40-hex anchors and
-reject V6 keys and 64-hex anchors; unified SQL 2.4 functions select strict
-40-hex V4 anchors or strict 64-hex V6 anchors based on the detected key
-version, and reject V5 keys and mixed V4/V6 keyrings explicitly.
+`pgp_key_status` introspection helper; `2.4` is frozen at 62 functions and
+rebinds `pgp_key_id`/`pgp_key_status` to unified V4/V6 wrappers for read-only
+RFC 9580 v6 key inspection while keeping V4-only verification; `2.5` keeps the
+62-function catalogue and rebinds the four lifecycle-aware `pgp_verify*`
+overloads to unified V4/V6 verification wrappers without changing any frozen
+2.0–2.4 object. Frozen V4 verification functions stay strict V4 with 40-hex
+anchors and reject V6 keys/signatures and 64-hex anchors; unified SQL 2.4 and
+2.5 functions select strict 40-hex V4 anchors or strict 64-hex V6 anchors based
+on the detected key version, and reject V5 keys and mixed V4/V6 keyrings
+explicitly.
 
 ## Reporting a vulnerability
 
@@ -72,8 +76,9 @@ a superuser, read the server memory or the WAL can read keys and plaintext.
   appear in query history and error reports.
 - **Signing expands the trusted code and key-handling surface.** The extension
   SQL 2.1/2.2/2.3 signing API signs and verifies OpenPGP messages and detached
-  signatures with the supplied V4 keys (SQL 2.4 adds only read-only v6 key
-  inspection). Before key selection or verification it validates
+  signatures with the supplied V4 keys (SQL 2.4 adds read-only v6 key
+  inspection and SQL 2.5 adds unified V4/V6 verification; signing remains
+  V4-only). Before key selection or verification it validates
   the supplied key block cryptographically: primary self-signatures, user-ID
   and user-attribute certifications, subkey binding signatures and
   signing-subkey back-signatures must verify, unsigned or invalid components
@@ -149,10 +154,26 @@ a superuser, read the server memory or the WAL can read keys and plaintext.
   Designated revokers, foreign revocations and unverifiable revocation targets
   fail closed as `unsupported_revocation` with all capabilities false and
   `expires_at`/`revoked_at` NULL. Invalid lifecycle times and malformed trust
-  anchors take precedence over key parsing and V5/mixed version errors. No v6
-  data signature verification, signing, encryption or protected-secret-key
-  unlocking is exposed in SQL 2.4; those remain deferred Stages 2–6 and will
-  use unified SQL names with no `_v6` suffix.
+  anchors take precedence over key parsing and V5/mixed version errors. SQL
+  2.4 exposes no v6 data signature verification, signing, encryption or
+  protected-secret-key unlocking.
+- **V6 signature verification is lifecycle-aware and version-matched in SQL
+  2.5.** SQL 2.5 rebinds the four lifecycle-aware verification overloads to
+  unified V4/V6 wrappers; there is no lifecycle-blind V6 API and frozen SQL
+  `2.0`–`2.4` verification stays V4-only with strict 40-hex anchors. The key
+  packet version selects the parser and anchor width (strict 40-hex V4
+  primary fingerprints or strict 64-hex V6 primary fingerprints); invalid
+  lifecycle times take precedence, anchors are validated before key, message
+  and signature errors, and V5 keys or mixed V4/V6 keyrings validate 40-or-
+  64-hex anchor syntax before failing with the version errors. V6 signatures
+  may be salted (RFC 9580) and are non-deterministic; verification accepts
+  V6 SHA-256/SHA-384/SHA-512 and SHA3-256/SHA3-512, requires the signature
+  version to match the key version (`Unsupported signature` on a mismatch),
+  matches 64-hex V6 issuer fingerprints and 16-hex key IDs, and applies the
+  same explicit-time lifecycle, trust-anchor and fail-closed
+  revoked/designated-revoker/foreign-revocation policy as V4. V6 signing,
+  encryption and protected-secret-key unlocking remain deferred Stages 3–6
+  and will use unified SQL names with no `_v6` suffix.
 - **SHA-1 is verification-only.** `pgp_sign*` and `pgp_sign_detached*` accept
   only `sha256`, `sha384` and `sha512`. Verification still accepts legacy
   SHA-1 signatures (and DSA keys in verify-only mode) for old OpenPGP data,
@@ -201,8 +222,9 @@ a superuser, read the server memory or the WAL can read keys and plaintext.
   upstream timing and implementation notes in its RustCrypto dependencies.
 - **Randomness** for the existing API comes from PostgreSQL's
   `pg_strong_random()`, the same source contrib uses; see the signing bullet
-  for how it is used by the 2.1/2.2/2.3 API; SQL 2.4 v6 key inspection is
-  read-only and uses no randomness.
+  for how it is used by the 2.1–2.5 API. SQL 2.4 v6 key inspection and SQL 2.5
+  verification are read-only and use no randomness (verification consumes the
+  salt carried in a V6 signature packet).
 
 ## CVE-2026-14663
 
@@ -247,12 +269,13 @@ suite and in `scripts/differential-pgp.sh`.
   constant-time guarantees cover them.
 - `fuzz/` contains `cargo-fuzz`/libFuzzer targets for the signed-message
   verification parser (`verify_message`), detached-signature parsing and
-  verification (`detached_signature`), key-block parsing
-  (`parse_key_block`), SQL 2.3 key-status evaluation (`key_status`, which
-  sweeps all lifecycle fixtures around their timestamp boundaries and fuzzes
-  arbitrary key bytes plus `at_time`), the internal SQL 2.4 V6 key-status path
-  (`key_status_v6` over generated v6 fixtures, backing the unified SQL 2.4
-  wrapper), symmetric and public-key
+  verification (`detached_signature`) — both also exercising unified SQL 2.5
+  V4/V6 verification with fixed lifecycle times and version-matched anchors —
+  key-block parsing (`parse_key_block`), SQL 2.3 key-status evaluation
+  (`key_status`, which sweeps all lifecycle fixtures around their timestamp
+  boundaries and fuzzes arbitrary key bytes plus `at_time`), the internal SQL
+  2.4 V6 key-status path (`key_status_v6` over generated v6 fixtures, backing
+  the unified SQL 2.4/2.5 wrapper), symmetric and public-key
   decryption
   (`sym_decrypt` and `pub_decrypt`, covering S2K, compression, MDC, RSA,
   ElGamal, ECDH and the option parser), and ASCII armor (`armor`), backed by
@@ -266,6 +289,8 @@ suite and in `scripts/differential-pgp.sh`.
   integer/timestamp boundaries around the lifecycle fixtures. Fuzzing is a
   defect-finding aid, not a proof of safety.
 - Brainpool curves stay unsupported until rPGP accepts them, rather than
-  pulling in a second cryptography stack. RFC 9580 v6 keys and post-quantum
-  algorithms are out of scope for 1.x; v6 is tracked as a staged additive plan
-  in [docs/rfc9580-v6.md](docs/rfc9580-v6.md).
+  pulling in a second cryptography stack. RFC 9580 v6 key inspection and
+  verification are Stages 1–2 of the staged additive plan in
+  [docs/rfc9580-v6.md](docs/rfc9580-v6.md); v6 signing, encryption and
+  protected secret-key handling remain deferred, and post-quantum algorithms
+  are out of scope.

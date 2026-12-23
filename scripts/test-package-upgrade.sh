@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install a built pgcrypto package over contrib, verify that it owns the
 # packaged files, upgrade an existing SQL 1.3 database plus direct 1.4/2.0/2.1/
-# 2.2/2.3 upgrades and fresh 2.4 installations to 2.4, and optionally test
+# 2.2/2.3/2.4 upgrades and fresh 2.5 installations to 2.5, and optionally test
 # clean removal.
 #
 # Usage:
@@ -14,9 +14,10 @@
 # entry points must remain callable on the unchanged 1.3 catalogue, the old
 # data must still decrypt and match, and the new signing and key-status APIs
 # must work after the upgrade.
-# Additional databases exercise fresh 2.4, direct 1.4, 2.0, 2.1, 2.2 and 2.3
-# upgrades to 2.4 and the frozen 2.3 intermediate step.  Every payload file in
-# the package is checked for ownership and, with --remove, for clean removal.
+# Additional databases exercise fresh 2.5, direct 1.4, 2.0, 2.1, 2.2, 2.3 and
+# 2.4 upgrades to 2.5, frozen 2.4 direct installs (V4-only verification) and
+# the frozen 2.3/2.4 intermediate steps.  Every payload file in the package is
+# checked for ownership and, with --remove, for clean removal.
 #
 # Environment:
 #   PG_CONFIG=...                 pg_config path (or --pg-config)
@@ -202,6 +203,7 @@ required_files=(
     "$pkg_ext/pgcrypto--2.1--2.2.sql"
     "$pkg_ext/pgcrypto--2.2--2.3.sql"
     "$pkg_ext/pgcrypto--2.3--2.4.sql"
+    "$pkg_ext/pgcrypto--2.4--2.5.sql"
 )
 for required in "${required_files[@]}"; do
     found=0
@@ -249,7 +251,12 @@ for fixture in \
         fail "missing test fixture $root/tests/keys/$fixture"
     cp "$root/tests/keys/$fixture" "$fixtures/$fixture"
 done
-for fixture in ed25519-x25519-v6.pub.gpg ed25519-x25519-v6.sec.gpg; do
+for fixture in \
+    ed25519-x25519-v6.pub.gpg \
+    ed25519-x25519-v6.sec.gpg \
+    signed-ed25519-v6.msg \
+    detached-ed25519-v6.sig \
+    message.txt; do
     [[ -f $root/tests/v6/generated/$fixture ]] ||
         fail "missing test fixture $root/tests/v6/generated/$fixture"
     cp "$root/tests/v6/generated/$fixture" "$fixtures/$fixture"
@@ -634,9 +641,9 @@ $check$;
 SQL
 fi
 
-echo "upgrading SQL 1.3 -> 2.4 with the packaged extension"
+echo "upgrading SQL 1.3 -> 2.5 with the packaged extension"
 psql_run -d "$db" -v fixture_root="$fixtures" <<'SQL'
-ALTER EXTENSION pgcrypto UPDATE TO '2.4';
+ALTER EXTENSION pgcrypto UPDATE TO '2.5';
 
 SELECT set_config('app.fixture_root', :'fixture_root', false);
 
@@ -652,10 +659,11 @@ DECLARE
     status text;
     can_sign boolean;
     signed bytea;
+    v6_detached boolean;
 BEGIN
     SELECT extversion INTO version FROM pg_extension WHERE extname = 'pgcrypto';
-    IF version <> '2.4' THEN
-        RAISE EXCEPTION 'expected SQL 2.4 after upgrade, got %', version;
+    IF version <> '2.5' THEN
+        RAISE EXCEPTION 'expected SQL 2.5 after upgrade, got %', version;
     END IF;
 
     SELECT count(*) INTO functions
@@ -714,6 +722,24 @@ BEGIN
         RAISE EXCEPTION 'packaged pgp_key_status returned unexpected rows';
     END IF;
 
+    verified := pgp_verify_bytea(
+        pg_read_binary_file(current_setting('app.fixture_root') || '/signed-ed25519-v6.msg'),
+        pg_read_binary_file(current_setting('app.fixture_root') || '/ed25519-x25519-v6.pub.gpg'),
+        timestamptz '2026-01-01 00:00:00+00',
+        ARRAY['D5DE8F51FE9FFD829FFA436F008FE0A8C0B0528E670FECDCB5F1C9B67BE9324D']);
+    IF verified <> pg_read_binary_file(current_setting('app.fixture_root') || '/message.txt') THEN
+        RAISE EXCEPTION 'packaged unified V6 message verification returned the wrong payload';
+    END IF;
+    v6_detached := pgp_verify_detached_bytea(
+        pg_read_binary_file(current_setting('app.fixture_root') || '/message.txt'),
+        pg_read_binary_file(current_setting('app.fixture_root') || '/detached-ed25519-v6.sig'),
+        pg_read_binary_file(current_setting('app.fixture_root') || '/ed25519-x25519-v6.pub.gpg'),
+        timestamptz '2026-01-01 00:00:00+00',
+        ARRAY['D5DE8F51FE9FFD829FFA436F008FE0A8C0B0528E670FECDCB5F1C9B67BE9324D']);
+    IF NOT v6_detached THEN
+        RAISE EXCEPTION 'packaged unified V6 detached verification failed';
+    END IF;
+
     signed := pgp_sign_bytea(
         'package smoke'::bytea,
         pg_read_binary_file(current_setting('app.fixture_root') || '/rsa2048.sec.gpg'),
@@ -764,15 +790,15 @@ $check$;
 SQL
 if [[ $contrib_default_version != 1.3 ]]; then
     psql_run -d "$default_db" <<'SQL'
-ALTER EXTENSION pgcrypto UPDATE TO '2.4';
+ALTER EXTENSION pgcrypto UPDATE TO '2.5';
 DO $check$
 DECLARE
     version text;
     old_state record;
 BEGIN
     SELECT extversion INTO version FROM pg_extension WHERE extname = 'pgcrypto';
-    IF version <> '2.4' THEN
-        RAISE EXCEPTION 'expected SQL 2.4 after contrib default upgrade, got %', version;
+    IF version <> '2.5' THEN
+        RAISE EXCEPTION 'expected SQL 2.5 after contrib default upgrade, got %', version;
     END IF;
     IF fips_mode() THEN
         RAISE EXCEPTION 'fips_mode() unexpectedly true after upgrade';
@@ -790,10 +816,10 @@ $check$;
 SQL
 fi
 
-# Exercise fresh 2.4 and direct frozen-version upgrades to 2.4 using the
-# package-installed scripts.
+# Exercise fresh 2.5, frozen 2.4 direct installs and direct upgrades through
+# the frozen 2.3/2.4 scripts using the package-installed scripts.
 psql_run -d postgres -c "CREATE DATABASE $paths_db" >/dev/null
-echo "checking fresh 2.4 and direct 1.4/2.0/2.1/2.2/2.3 -> 2.4 upgrades with the packaged extension"
+echo "checking fresh 2.5, frozen 2.4 and direct 1.4/2.0/2.1/2.2/2.3/2.4 -> 2.5 upgrades with the packaged extension"
 psql_run -d "$paths_db" -v fixture_root="$fixtures" <<'SQL'
 CREATE FUNCTION pg_temp.assert_extension(
     expected_version text, expected_functions integer, expect_key_status boolean,
@@ -807,10 +833,16 @@ DECLARE
     v6_functions integer;
     id_src text;
     status_src text;
+    verify_src text;
     expected_id text := CASE WHEN expect_unified
         THEN 'pgp_key_id_unified_wrapper' ELSE 'pgp_key_id_wrapper' END;
     expected_status text := CASE WHEN expect_unified
         THEN 'pgp_key_status_unified_wrapper' ELSE 'pgp_key_status_wrapper' END;
+    expected_verify text := CASE WHEN expected_version = '2.5'
+        THEN 'pgp_verify_bytea_unified_at_wrapper'
+        ELSE 'pgp_verify_bytea_at_wrapper' END;
+    verified bytea;
+    detached boolean;
     msg text;
     state text;
 BEGIN
@@ -850,7 +882,9 @@ BEGIN
       AND d.refclassid = 'pg_extension'::regclass
       AND d.deptype = 'e'
       AND p.pronamespace = (SELECT extnamespace FROM pg_extension WHERE extname = 'pgcrypto')
-      AND p.proname IN ('pgp_key_id_v6', 'pgp_key_status_v6');
+      AND p.proname IN ('pgp_key_id_v6', 'pgp_key_status_v6',
+                        'pgp_verify_v6', 'pgp_verify_bytea_v6',
+                        'pgp_verify_detached_v6', 'pgp_verify_detached_bytea_v6');
     IF v6_functions <> 0 THEN
         RAISE EXCEPTION 'SQL % has % unexpected _v6 functions',
             expected_version, v6_functions;
@@ -881,6 +915,22 @@ BEGIN
         IF status_src IS DISTINCT FROM expected_status THEN
             RAISE EXCEPTION 'SQL % pgp_key_status is bound to %, expected %',
                 expected_version, status_src, expected_status;
+        END IF;
+    END IF;
+
+    IF expected_version <> '2.1' THEN
+        SELECT p.prosrc INTO verify_src
+        FROM pg_proc p
+        JOIN pg_depend d ON d.objid = p.oid AND d.classid = 'pg_proc'::regclass
+        WHERE d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pgcrypto')
+          AND d.refclassid = 'pg_extension'::regclass
+          AND d.deptype = 'e'
+          AND p.pronamespace = (SELECT extnamespace FROM pg_extension WHERE extname = 'pgcrypto')
+          AND p.proname = 'pgp_verify_bytea'
+          AND p.pronargs = 4;
+        IF verify_src IS DISTINCT FROM expected_verify THEN
+            RAISE EXCEPTION 'SQL % pgp_verify_bytea(bytea, bytea, timestamptz, text[]) is bound to %, expected %',
+                expected_version, verify_src, expected_verify;
         END IF;
     END IF;
 
@@ -927,6 +977,58 @@ BEGIN
                         expected_version, state, msg;
                 END IF;
             END;
+        END IF;
+    END IF;
+
+    -- Frozen V4 verification stays in force through SQL 2.4; SQL 2.5
+    -- switches the lifecycle-aware overloads to unified V4/V6 verification.
+    IF expected_version <> '2.5' THEN
+        BEGIN
+            PERFORM pgp_verify_bytea(
+                pg_read_binary_file(current_setting('app.fixture_root') || '/signed-ed25519-v6.msg'),
+                pg_read_binary_file(current_setting('app.fixture_root') || '/ed25519-x25519-v6.pub.gpg'));
+            RAISE EXCEPTION 'frozen pgp_verify_bytea accepted a V6 key';
+        EXCEPTION WHEN OTHERS THEN
+            GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT, state = RETURNED_SQLSTATE;
+            IF state <> '39000' OR msg <> 'Corrupt key packet' THEN
+                RAISE EXCEPTION 'unexpected frozen V6 verification error at SQL %: % %',
+                    expected_version, state, msg;
+            END IF;
+        END;
+        IF expected_version <> '2.1' THEN
+            BEGIN
+                PERFORM pgp_verify_bytea(
+                    pg_read_binary_file(current_setting('app.fixture_root') || '/lifecycle-control.bin'),
+                    pg_read_binary_file(current_setting('app.fixture_root') || '/lifecycle-control.pub.gpg'),
+                    timestamptz '2025-01-01 01:00:00+00',
+                    ARRAY['D5DE8F51FE9FFD829FFA436F008FE0A8C0B0528E670FECDCB5F1C9B67BE9324D']);
+                RAISE EXCEPTION 'frozen pgp_verify_bytea accepted a 64-hex anchor';
+            EXCEPTION WHEN OTHERS THEN
+                GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT, state = RETURNED_SQLSTATE;
+                IF state <> '22023' OR
+                    msg <> 'Malformed trust anchor "D5DE8F51FE9FFD829FFA436F008FE0A8C0B0528E670FECDCB5F1C9B67BE9324D"' THEN
+                    RAISE EXCEPTION 'unexpected frozen 64-hex verification anchor error at SQL %: % %',
+                        expected_version, state, msg;
+                END IF;
+            END;
+        END IF;
+    ELSE
+        verified := pgp_verify_bytea(
+            pg_read_binary_file(current_setting('app.fixture_root') || '/signed-ed25519-v6.msg'),
+            pg_read_binary_file(current_setting('app.fixture_root') || '/ed25519-x25519-v6.pub.gpg'),
+            timestamptz '2026-01-01 00:00:00+00',
+            ARRAY['D5DE8F51FE9FFD829FFA436F008FE0A8C0B0528E670FECDCB5F1C9B67BE9324D']);
+        IF verified <> pg_read_binary_file(current_setting('app.fixture_root') || '/message.txt') THEN
+            RAISE EXCEPTION 'unified V6 message verification returned the wrong payload';
+        END IF;
+        detached := pgp_verify_detached_bytea(
+            pg_read_binary_file(current_setting('app.fixture_root') || '/message.txt'),
+            pg_read_binary_file(current_setting('app.fixture_root') || '/detached-ed25519-v6.sig'),
+            pg_read_binary_file(current_setting('app.fixture_root') || '/ed25519-x25519-v6.pub.gpg'),
+            timestamptz '2026-01-01 00:00:00+00',
+            ARRAY['D5DE8F51FE9FFD829FFA436F008FE0A8C0B0528E670FECDCB5F1C9B67BE9324D']);
+        IF NOT detached THEN
+            RAISE EXCEPTION 'unified V6 detached verification failed';
         END IF;
     END IF;
 END
@@ -1013,16 +1115,16 @@ $fn$;
 
 SELECT set_config('app.fixture_root', :'fixture_root', false);
 
--- Fresh default install (2.4).
+-- Fresh default install (2.5).
 CREATE EXTENSION pgcrypto;
-SELECT pg_temp.assert_extension('2.4', 62, true, true);
+SELECT pg_temp.assert_extension('2.5', 62, true, true);
 SELECT pg_temp.assert_signing_21();
 SELECT pg_temp.assert_lifecycle_22();
 SELECT pg_temp.assert_key_status_23();
 SELECT pg_temp.assert_unified_24();
 DROP EXTENSION pgcrypto;
 
--- Direct 2.2 -> 2.3 -> 2.4 upgrade.
+-- Direct 2.2 -> 2.3 -> 2.4 -> 2.5 upgrade.
 CREATE EXTENSION pgcrypto VERSION '2.2';
 SELECT pg_temp.assert_extension('2.2', 61, false, false);
 SELECT pg_temp.assert_lifecycle_22();
@@ -1032,18 +1134,35 @@ SELECT pg_temp.assert_key_status_23();
 ALTER EXTENSION pgcrypto UPDATE TO '2.4';
 SELECT pg_temp.assert_extension('2.4', 62, true, true);
 SELECT pg_temp.assert_unified_24();
+ALTER EXTENSION pgcrypto UPDATE TO '2.5';
+SELECT pg_temp.assert_extension('2.5', 62, true, true);
+SELECT pg_temp.assert_unified_24();
 DROP EXTENSION pgcrypto;
 
--- Direct 2.3 -> 2.4 upgrade.
+-- Direct 2.3 -> 2.4 -> 2.5 upgrade; frozen 2.4 remains V4-only after 2.5 is
+-- installed because it is bound to the old verification wrapper.
 CREATE EXTENSION pgcrypto VERSION '2.3';
 SELECT pg_temp.assert_extension('2.3', 62, true, false);
 SELECT pg_temp.assert_key_status_23();
 ALTER EXTENSION pgcrypto UPDATE TO '2.4';
 SELECT pg_temp.assert_extension('2.4', 62, true, true);
 SELECT pg_temp.assert_unified_24();
+ALTER EXTENSION pgcrypto UPDATE TO '2.5';
+SELECT pg_temp.assert_extension('2.5', 62, true, true);
+SELECT pg_temp.assert_unified_24();
 DROP EXTENSION pgcrypto;
 
--- Direct 1.4 -> 2.4 upgrade (runs 1.4 -> 2.0 -> 2.1 -> 2.2 -> 2.3 -> 2.4).
+-- Frozen 2.4 direct install: unified key inspection, V4-only verification.
+CREATE EXTENSION pgcrypto VERSION '2.4';
+SELECT pg_temp.assert_extension('2.4', 62, true, true);
+SELECT pg_temp.assert_unified_24();
+SELECT pg_temp.assert_lifecycle_22();
+ALTER EXTENSION pgcrypto UPDATE TO '2.5';
+SELECT pg_temp.assert_extension('2.5', 62, true, true);
+SELECT pg_temp.assert_unified_24();
+DROP EXTENSION pgcrypto;
+
+-- Direct 1.4 -> 2.5 upgrade (runs 1.4 -> 2.0 -> 2.1 -> 2.2 -> 2.3 -> 2.4 -> 2.5).
 CREATE EXTENSION pgcrypto VERSION '1.4';
 SELECT pg_temp.assert_extension('1.4', 37, false, false);
 DO $check$
@@ -1053,25 +1172,25 @@ BEGIN
     END IF;
 END
 $check$;
-ALTER EXTENSION pgcrypto UPDATE TO '2.4';
-SELECT pg_temp.assert_extension('2.4', 62, true, true);
+ALTER EXTENSION pgcrypto UPDATE TO '2.5';
+SELECT pg_temp.assert_extension('2.5', 62, true, true);
 SELECT pg_temp.assert_signing_21();
 SELECT pg_temp.assert_lifecycle_22();
 SELECT pg_temp.assert_key_status_23();
 SELECT pg_temp.assert_unified_24();
 DROP EXTENSION pgcrypto;
 
--- Direct 2.1 -> 2.4 upgrade (runs 2.1 -> 2.2 -> 2.3 -> 2.4).
+-- Direct 2.1 -> 2.5 upgrade (runs 2.1 -> 2.2 -> 2.3 -> 2.4 -> 2.5).
 CREATE EXTENSION pgcrypto VERSION '2.1';
 SELECT pg_temp.assert_extension('2.1', 53, false, false);
 SELECT pg_temp.assert_signing_21();
-ALTER EXTENSION pgcrypto UPDATE TO '2.4';
-SELECT pg_temp.assert_extension('2.4', 62, true, true);
+ALTER EXTENSION pgcrypto UPDATE TO '2.5';
+SELECT pg_temp.assert_extension('2.5', 62, true, true);
 SELECT pg_temp.assert_key_status_23();
 SELECT pg_temp.assert_unified_24();
 DROP EXTENSION pgcrypto;
 
--- Direct 2.0 -> 2.4 upgrade (runs 2.0 -> 2.1 -> 2.2 -> 2.3 -> 2.4).
+-- Direct 2.0 -> 2.5 upgrade (runs 2.0 -> 2.1 -> 2.2 -> 2.3 -> 2.4 -> 2.5).
 CREATE EXTENSION pgcrypto VERSION '2.0';
 SELECT pg_temp.assert_extension('2.0', 37, false, false);
 DO $check$
@@ -1083,8 +1202,8 @@ BEGIN
     END IF;
 END
 $check$;
-ALTER EXTENSION pgcrypto UPDATE TO '2.4';
-SELECT pg_temp.assert_extension('2.4', 62, true, true);
+ALTER EXTENSION pgcrypto UPDATE TO '2.5';
+SELECT pg_temp.assert_extension('2.5', 62, true, true);
 SELECT pg_temp.assert_signing_21();
 SELECT pg_temp.assert_lifecycle_22();
 SELECT pg_temp.assert_key_status_23();
@@ -1124,4 +1243,4 @@ if [[ $remove -eq 1 ]]; then
     fi
 fi
 
-echo "package upgrade verified: $package_name $package_version (contrib takeover, SQL 1.3 -> 2.4 and direct 1.4/2.0/2.1/2.2/2.3/fresh 2.4, 62 functions, old ciphertext and digest preserved$([[ $remove -eq 1 ]] && printf ', clean removal'))"
+echo "package upgrade verified: $package_name $package_version (contrib takeover, SQL 1.3 -> 2.5 and direct 1.4/2.0/2.1/2.2/2.3/2.4/fresh 2.5, 62 functions, old ciphertext and digest preserved$([[ $remove -eq 1 ]] && printf ', clean removal'))"

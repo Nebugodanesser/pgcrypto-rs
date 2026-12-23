@@ -2,13 +2,75 @@
 
 ## [Unreleased]
 
+### RFC 9580 v6 unified signature verification (SQL 2.5)
+
+- Default extension SQL version is now `2.5` with **62 functions**, the same
+  catalogue size as `2.4`. SQL `2.5` keeps the exact SQL 2.2/2.3/2.4 signatures,
+  positional unnamed inputs and `IMMUTABLE STRICT PARALLEL SAFE` attributes and
+  rebinds the four lifecycle-aware verification overloads (`pgp_verify`,
+  `pgp_verify_bytea`, `pgp_verify_detached`, `pgp_verify_detached_bytea`) in
+  place to unified V4/V6 wrappers. `sql/pgcrypto--2.4.sql` is the frozen 2.4
+  base script and `sql/pgcrypto--2.4--2.5.sql` contains only four
+  `CREATE OR REPLACE FUNCTION` rebinds, adding no functions and no `_v6` SQL
+  names.
+- Unified lifecycle-aware verification dispatches on the key packet version:
+  V4 and unknown/framing-error input keep the frozen V4 path with strict
+  40-hex anchors, while V6 key blocks/keyrings use the V6 parser with strict
+  64-hex V6 primary-fingerprint anchors. Invalid lifecycle times still take
+  precedence over everything, anchors are validated before key/message/
+  signature parsing, V5 keys and mixed V4/V6 keyrings validate 40-or-64-hex
+  anchor syntax before failing with `Only V4 and V6 key packets are supported`
+  / `Cannot mix V4 and V6 keys in one keyring` (`39000`), and malformed or
+  width-mismatched anchors raise `Malformed trust anchor "<value>"` (`22023`).
+- V6 signed-message and detached-signature verification accepts RFC 9580 V6
+  signatures including salted signatures; V4 keeps SHA-1/SHA-256/SHA-384/
+  SHA-512, V6 accepts SHA-256/SHA-384/SHA-512 and SHA3-256/SHA3-512. Key and
+  signature versions must match (a cross-version pair raises `Unsupported
+  signature`, `39000`), issuer matching handles 64-hex V6 fingerprints and
+  16-hex key IDs, and the 2.2 lifecycle, expiration, revocation, trust-anchor
+  and fail-closed unsupported-revocation rules apply identically to both
+  versions (including V6 designated revokers and foreign/unverifiable
+  revocations).
+- Frozen SQL `2.0`–`2.4` keep strict V4 verification and strict 40-hex anchors
+  even after shared-library upgrades; the lifecycle-blind SQL `2.1` verification
+  functions remain V4-only and there is no lifecycle-blind V6 API. SQL `2.4`
+  retains unified V4/V6 `pgp_key_id`/`pgp_key_status` inspection but V4-only
+  verification.
+- Added deterministic rPGP 0.22.1 Stage 2 fixtures under
+  `tests/v6/generated/`: 14 detached V6 signatures (SHA-384, SHA3-256,
+  SHA3-512, direct-key-only, no-capability primary, Key-ID issuer, future and
+  expiring signatures, no active self-signature, expired/revoked keys, revoked
+  subkey, designated revoker and foreign revocation) and 7 inline-signed
+  messages (Ed25519 primary/signing subkey, Ed448, SHA-384, SHA3-256, future and
+  expiring signatures), generated from fixed seeds with explicit subpacket
+  timestamps. V6 signatures are non-deterministic by design (random salts);
+  tests verify fixed vectors and signatures rather than comparing fresh raw
+  signature bytes.
+- Added unit and `pg_test` coverage for the SQL 2.5 catalog/bindings, V6
+  detached and message/text/bytea verification, RFC 9580 Appendix A.7,
+  SHA-256/SHA-384/SHA-512/SHA3-256/SHA3-512, Ed25519/Ed448/signing-subkey
+  fixtures, 64-hex issuer and 16-hex key-ID matching, lifecycle boundaries,
+  expiry/revocation/unsupported-revocation fail-closed behavior, version
+  mismatches, anchor widths/error precedence, keyrings/duplicates, tampered and
+  wrong-data/wrong-key cases, `STRICT` NULLs and frozen SQL 2.1–2.4 V4-only
+  behavior.
+- Extended the `verify_message` and `detached_signature` fuzz targets and seed
+  script to exercise unified SQL 2.5 V4/V6 verification alongside the V4 APIs;
+  updated install/upgrade/package/release checks for SQL 2.5 and frozen 2.4
+  (including frozen 2.4 rejecting V6 verification before 2.5 succeeds).
+- Stages 3–6 of the v6 plan (signing, encryption, protected secret-key
+  unlocking and release hardening) remain deferred; see
+  `docs/rfc9580-v6.md`. Sequoia `sq` cross-checks remain an optional follow-up
+  because `sq` is unavailable locally.
+
 ### RFC 9580 v6 read-only key inspection (SQL 2.4)
 
-- Default extension SQL version is now `2.4` with **62 functions**, the same
-  catalogue size as `2.3`. SQL `2.4` upgrades `pgp_key_id` and `pgp_key_status`
-  in place to unified V4/V6 wrappers; frozen SQL `2.3` stays at 62 functions
-  and remains installable with strict V4 behavior, and `2.0`/`2.1`/`2.2` stay
-  frozen at 37/53/61 functions. `sql/pgcrypto--2.3.sql` is the frozen 2.3 base
+- SQL `2.4` ships **62 functions**, the same catalogue size as `2.3`, and was
+  the default installation script before SQL `2.5` superseded it. SQL `2.4`
+  upgrades `pgp_key_id` and `pgp_key_status` in place to unified V4/V6
+  wrappers; frozen SQL `2.3` stays at 62 functions and remains installable
+  with strict V4 behavior, and `2.0`/`2.1`/`2.2` stay frozen at 37/53/61
+  functions. `sql/pgcrypto--2.3.sql` is the frozen 2.3 base
   script and `sql/pgcrypto--2.3--2.4.sql` contains only two
   `CREATE OR REPLACE FUNCTION` rebinds, adding no functions.
 - `pgp_key_id(bytea) -> text` automatically detects V4/V6 key packets. For V6
@@ -54,9 +116,9 @@
   extended install/upgrade/package/release checks and documentation for SQL
   2.4/62 functions while preserving frozen 2.0–2.3 checks, including rejection
   of V6 keys and 64-hex anchors.
-- Stages 2–6 of the v6 plan (signature verification, signing, encryption,
-  protected secret-key unlocking and release hardening) remain deferred; see
-  `docs/rfc9580-v6.md`.
+- Stage 2 of the v6 plan added unified V4/V6 signature verification in SQL
+  `2.5`; Stages 3–6 (signing, encryption, protected secret-key unlocking and
+  release hardening) remain deferred; see `docs/rfc9580-v6.md`.
 
 ### Testing, packages and documentation
 
@@ -70,24 +132,26 @@
   rows left untouched by an upgrade). The frozen SQL contracts are unchanged.
 - Added `scripts/test-package-upgrade.sh`, which installs a real `.deb` or
   `.rpm` over distro contrib `pgcrypto`, verifies package ownership, exercises
-  the legacy contrib C symbols on SQL `1.3` before upgrading to `2.4` while
-  preserving old ciphertext/digests, exercises fresh `2.4` and direct
-  `1.4`/`2.0`/`2.1`/`2.2`/`2.3 -> 2.4` upgrades through the packaged scripts
-  and APIs (including v6 key-inspection smoke checks), and verifies clean
-  removal with `--remove`.
+  the legacy contrib C symbols on SQL `1.3` before upgrading to `2.5` while
+  preserving old ciphertext/digests, exercises fresh `2.4`/`2.5` and direct
+  `1.4`/`2.0`/`2.1`/`2.2`/`2.3`/`2.4 -> 2.5` upgrades through the packaged
+  scripts and APIs (including v6 key-inspection and verification smoke checks
+  while frozen 2.4 rejects V6 verification), and verifies clean removal with
+  `--remove`.
 - Release workflow now stages distro contrib files and runs the package
   takeover/upgrade/removal test for both `.deb` and `.rpm` on PostgreSQL 15–19
   (on tags and manual dispatch), alongside package-content checks for
-  `2.3`/`2.4` scripts and a `.deb` throwaway-cluster smoke test covering fresh
-  `2.4`, direct `2.2 -> 2.3 -> 2.4` and `2.0 -> 2.1 -> 2.2 -> 2.3 -> 2.4`
-  paths plus v6 key inspection.
+  `2.4`/`2.5` scripts and a `.deb` throwaway-cluster smoke test covering fresh
+  `2.5`, direct `2.2 -> 2.3 -> 2.4 -> 2.5` and `2.0 -> 2.1 -> 2.2 -> 2.3 ->
+  2.4 -> 2.5` paths plus v6 key inspection and verification (with frozen 2.4
+  rejecting V6 verification before 2.5).
 - Extended `scripts/benchmark.sh` and `BENCHMARKS.md` with `pgp_key_status()`
   keyring scaling over 1, 16, 64, 256 and 1,024 concatenated
   `lifecycle-control` blocks.
-- Added `docs/lifecycle-cookbook.md` with runnable SQL 2.2/2.3/2.4 examples
-  for expiration, revocation, trust anchors, explicit-time signing,
-  `pgp_key_status()` interpretation, unified v6 key ID inspection and safe
-  authorization checks; linked it from `README.md`,
+- Added `docs/lifecycle-cookbook.md` with runnable SQL 2.2/2.3/2.4/2.5
+  examples for expiration, revocation, trust anchors, explicit-time signing,
+  `pgp_key_status()` interpretation, unified v6 key ID inspection and
+  verification and safe authorization checks; linked it from `README.md`,
   `docs/signing.md` and `CONTRIBUTING.md`.
 
 ## [1.3.0] - 2026-12-20

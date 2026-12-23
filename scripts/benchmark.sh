@@ -31,8 +31,8 @@ fi
 [[ -n ${PGUSER:-} ]] && psql+=(-U "$PGUSER")
 
 sharedir=$("${PG_CONFIG:-pg_config}" --sharedir)
-if grep -q 'FUNCTION tests\.' "$sharedir/extension/pgcrypto--2.4.sql" 2>/dev/null; then
-    echo "error: $sharedir/extension/pgcrypto--2.4.sql is a test build" >&2
+if grep -q 'FUNCTION tests\.' "$sharedir/extension/pgcrypto--2.5.sql" 2>/dev/null; then
+    echo "error: $sharedir/extension/pgcrypto--2.5.sql is a test build" >&2
     echo "       run 'scripts/install.sh --release' before this script" >&2
     exit 1
 fi

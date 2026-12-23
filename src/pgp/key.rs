@@ -108,13 +108,6 @@ impl KeyFingerprint {
             Self::V6(bytes) => bytes,
         }
     }
-
-    pub(crate) fn as_v4(&self) -> Option<&[u8; 20]> {
-        match self {
-            Self::V4(bytes) => Some(bytes),
-            Self::V6(_) => None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -632,7 +632,7 @@ fn pgp_verify_detached_bytea_at<'a>(
         .unwrap_or_else(|err| error::signing(err))
 }
 
-// SQL 2.5 binds the lifecycle-aware verification functions to these unified
+// SQL 2.4 binds the lifecycle-aware verification functions to these unified
 // V4/V6 wrappers. The frozen SQL 2.2/2.3 scripts keep the V4-only bindings
 // above. Anchor strings are passed through raw so the Rust layer can choose
 // the 40-hex V4 or 64-hex V6 width from the key packet version.
@@ -761,8 +761,8 @@ fn pgp_sign_detached_bytea_at(
         .unwrap_or_else(|err| error::signing(err))
 }
 
-// SQL 2.6 binds the lifecycle-aware signing functions to these unified V4/V6
-// wrappers. The frozen SQL 2.2-2.5 scripts keep the V4-only bindings above.
+// SQL 2.4 binds the lifecycle-aware signing functions to these unified V4/V6
+// wrappers. The frozen SQL 2.2/2.3 scripts keep the V4-only bindings above.
 #[pg_extern(name = "pgp_sign", sql = false, volatile, strict, parallel_safe)]
 fn pgp_sign_unified_at(
     data: &[u8],
@@ -1468,7 +1468,7 @@ LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
     requires = ["key_status_api"]
 );
 
-// Extension-only SQL 2.5 unified signature verification API.
+// Extension-only SQL 2.4 unified signature verification API.
 //
 // The four lifecycle-aware verification overloads added in SQL 2.2 are
 // rebound in place to V4/V6 wrappers via CREATE OR REPLACE. The 62-function
@@ -1493,15 +1493,15 @@ CREATE OR REPLACE FUNCTION pgp_verify_detached_bytea(bytea, bytea, bytea, timest
 AS 'MODULE_PATHNAME', 'pgp_verify_detached_bytea_unified_at_wrapper'
 LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
 "#,
-    name = "key_verification_api_25",
+    name = "key_verification_api_24",
     requires = ["lifecycle_api"]
 );
 
-// Extension-only SQL 2.6 unified signature generation API.
+// Extension-only SQL 2.4 unified signature generation API.
 //
 // The four lifecycle-aware signing overloads added in SQL 2.2 are rebound in
 // place to V4/V6 wrappers via CREATE OR REPLACE. The 62-function catalogue
-// stays unchanged, frozen 2.1-2.5 scripts keep binding to the V4-only signing
+// stays unchanged, frozen 2.1-2.3 scripts keep binding to the V4-only signing
 // wrappers, and the lifecycle-blind SQL 2.1 signing functions remain V4-only.
 ::pgrx::extension_sql!(
     r#"
@@ -1521,7 +1521,7 @@ CREATE OR REPLACE FUNCTION pgp_sign_detached_bytea(bytea, bytea, text, text, tim
 AS 'MODULE_PATHNAME', 'pgp_sign_detached_bytea_unified_at_wrapper'
 LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
 "#,
-    name = "key_signing_api_26",
+    name = "key_signing_api_24",
     requires = ["lifecycle_api"]
 );
 
@@ -1695,14 +1695,9 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
         );
         let key_inspection_24 = source_block("key_inspection_api_24");
         assert_eq!(
-            script("pgcrypto--2.3--2.4.sql"),
-            key_inspection_24,
-            "sql/pgcrypto--2.3--2.4.sql is stale"
-        );
-        assert_eq!(
             key_inspection_24.len(),
             2,
-            "SQL 2.4 rebinds exactly pgp_key_id and pgp_key_status"
+            "SQL 2.4 rebinds exactly pgp_key_id and pgp_key_status for key inspection"
         );
         assert!(
             key_inspection_24[0].starts_with("CREATE FUNCTION pgp_key_id(bytea)")
@@ -1716,137 +1711,106 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
                 && key_inspection_24[1].contains("LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE"),
             "SQL 2.4 pgp_key_status must bind the unified wrapper with the 2.3 signature"
         );
+        let key_verification_24 = source_block("key_verification_api_24");
+        assert_eq!(
+            key_verification_24.len(),
+            4,
+            "SQL 2.4 rebinds exactly the four lifecycle-aware verification functions"
+        );
+        assert!(
+            key_verification_24[0]
+                .starts_with("CREATE FUNCTION pgp_verify(bytea, bytea, timestamptz, text[])")
+                && key_verification_24[0].contains("'pgp_verify_unified_at_wrapper'")
+                && key_verification_24[1]
+                    .starts_with("CREATE FUNCTION pgp_verify_bytea(bytea, bytea, timestamptz, text[])")
+                && key_verification_24[1].contains("'pgp_verify_bytea_unified_at_wrapper'")
+                && key_verification_24[2].starts_with(
+                    "CREATE FUNCTION pgp_verify_detached(text, bytea, bytea, timestamptz, text[])"
+                )
+                && key_verification_24[2]
+                    .contains("'pgp_verify_detached_unified_at_wrapper'")
+                && key_verification_24[3].starts_with(
+                    "CREATE FUNCTION pgp_verify_detached_bytea(bytea, bytea, bytea, timestamptz, text[])"
+                )
+                && key_verification_24[3]
+                    .contains("'pgp_verify_detached_bytea_unified_at_wrapper'"),
+            "SQL 2.4 verification functions must bind the unified V4/V6 wrappers"
+        );
+        let key_signing_24 = source_block("key_signing_api_24");
+        assert_eq!(
+            key_signing_24.len(),
+            4,
+            "SQL 2.4 rebinds exactly the four lifecycle-aware signing functions"
+        );
+        assert!(
+            key_signing_24[0]
+                .starts_with("CREATE FUNCTION pgp_sign(text, bytea, text, text, timestamptz)")
+                && key_signing_24[0].contains("'pgp_sign_unified_at_wrapper'")
+                && key_signing_24[1].starts_with(
+                    "CREATE FUNCTION pgp_sign_bytea(bytea, bytea, text, text, timestamptz)"
+                )
+                && key_signing_24[1].contains("'pgp_sign_bytea_unified_at_wrapper'")
+                && key_signing_24[2].starts_with(
+                    "CREATE FUNCTION pgp_sign_detached(text, bytea, text, text, timestamptz)"
+                )
+                && key_signing_24[2].contains("'pgp_sign_detached_unified_at_wrapper'")
+                && key_signing_24[3].starts_with(
+                    "CREATE FUNCTION pgp_sign_detached_bytea(bytea, bytea, text, text, timestamptz)"
+                )
+                && key_signing_24[3].contains("'pgp_sign_detached_bytea_unified_at_wrapper'"),
+            "SQL 2.4 signing functions must bind the unified V4/V6 wrappers"
+        );
+        let mut unified_24 = key_inspection_24.clone();
+        unified_24.extend(key_verification_24);
+        unified_24.extend(key_signing_24);
+        assert_eq!(
+            script("pgcrypto--2.3--2.4.sql"),
+            unified_24,
+            "sql/pgcrypto--2.3--2.4.sql is stale"
+        );
+        assert_eq!(
+            unified_24.len(),
+            10,
+            "SQL 2.4 rebinds the two key-inspection, four verification and four signing functions"
+        );
         let v24_upgrade = std::fs::read_to_string(format!("{manifest}/sql/pgcrypto--2.3--2.4.sql"))
             .expect("2.3--2.4 upgrade script");
         assert_eq!(
             v24_upgrade.matches("CREATE OR REPLACE FUNCTION").count(),
-            2,
-            "2.3--2.4 must rebind both functions in place"
+            10,
+            "2.3--2.4 must rebind all ten functions in place"
         );
         assert!(
             v24_upgrade.contains("CREATE OR REPLACE FUNCTION pgp_key_id(bytea)")
                 && v24_upgrade.contains(
                     "CREATE OR REPLACE FUNCTION pgp_key_status(bytea, timestamptz, text[])"
                 )
-                && !v24_upgrade.contains("_v6"),
-            "2.3--2.4 must only rebind the two unified key-inspection functions"
+                && v24_upgrade.contains(
+                    "CREATE OR REPLACE FUNCTION pgp_verify(bytea, bytea, timestamptz, text[])"
+                )
+                && v24_upgrade.contains(
+                    "CREATE OR REPLACE FUNCTION pgp_verify_detached_bytea(bytea, bytea, bytea, timestamptz, text[])"
+                )
+                && v24_upgrade.contains(
+                    "CREATE OR REPLACE FUNCTION pgp_sign(text, bytea, text, text, timestamptz)"
+                )
+                && v24_upgrade.contains(
+                    "CREATE OR REPLACE FUNCTION pgp_sign_detached_bytea(bytea, bytea, text, text, timestamptz)"
+                )
+                && !v24_upgrade.contains("_v6")
+                && !v24_upgrade.contains("'pgp_verify_at_wrapper'")
+                && !v24_upgrade.contains("'pgp_sign_at_wrapper'"),
+            "2.3--2.4 must only rebind the unified key-inspection, verification and signing functions"
         );
         assert_eq!(
             v23_final_functions, 62,
             "SQL 2.4 keeps the 62-function catalogue by rebinding existing functions"
         );
-        let v24 = std::fs::read_to_string(format!("{manifest}/sql/pgcrypto--2.4.sql"))
-            .expect("frozen 2.4 script");
         assert!(
-            v24.contains("'pgp_key_id_unified_wrapper'")
-                && v24.contains("'pgp_key_status_unified_wrapper'")
-                && v24.contains("'pgp_verify_at_wrapper'")
-                && !v24.contains("pgp_verify_unified_at_wrapper")
-                && !v24.contains("_v6")
-                && !v24.contains("FUNCTION tests."),
-            "sql/pgcrypto--2.4.sql must be the clean frozen 2.4 key-inspection script"
-        );
-        let v24_functions = v24
-            .lines()
-            .filter(|line| {
-                line.starts_with("CREATE FUNCTION ")
-                    || line.starts_with("CREATE OR REPLACE FUNCTION ")
-            })
-            .count();
-        assert_eq!(
-            v24_functions, 62,
-            "sql/pgcrypto--2.4.sql must contain exactly the 62-function 2.4 catalogue"
-        );
-        let key_verification_25 = source_block("key_verification_api_25");
-        assert_eq!(
-            script("pgcrypto--2.4--2.5.sql"),
-            key_verification_25,
-            "sql/pgcrypto--2.4--2.5.sql is stale"
-        );
-        assert_eq!(
-            key_verification_25.len(),
-            4,
-            "SQL 2.5 rebinds exactly the four lifecycle-aware verification functions"
-        );
-        assert!(
-            key_verification_25[0]
-                .starts_with("CREATE FUNCTION pgp_verify(bytea, bytea, timestamptz, text[])")
-                && key_verification_25[0].contains("'pgp_verify_unified_at_wrapper'")
-                && key_verification_25[1]
-                    .starts_with("CREATE FUNCTION pgp_verify_bytea(bytea, bytea, timestamptz, text[])")
-                && key_verification_25[1].contains("'pgp_verify_bytea_unified_at_wrapper'")
-                && key_verification_25[2].starts_with(
-                    "CREATE FUNCTION pgp_verify_detached(text, bytea, bytea, timestamptz, text[])"
-                )
-                && key_verification_25[2]
-                    .contains("'pgp_verify_detached_unified_at_wrapper'")
-                && key_verification_25[3].starts_with(
-                    "CREATE FUNCTION pgp_verify_detached_bytea(bytea, bytea, bytea, timestamptz, text[])"
-                )
-                && key_verification_25[3]
-                    .contains("'pgp_verify_detached_bytea_unified_at_wrapper'"),
-            "SQL 2.5 verification functions must bind the unified V4/V6 wrappers"
-        );
-        let v25_upgrade = std::fs::read_to_string(format!("{manifest}/sql/pgcrypto--2.4--2.5.sql"))
-            .expect("2.4--2.5 upgrade script");
-        assert_eq!(
-            v25_upgrade.matches("CREATE OR REPLACE FUNCTION").count(),
-            4,
-            "2.4--2.5 must rebind all four verification functions in place"
-        );
-        assert!(
-            v25_upgrade.contains("CREATE OR REPLACE FUNCTION pgp_verify(bytea, bytea, timestamptz, text[])")
-                && v25_upgrade.contains(
-                    "CREATE OR REPLACE FUNCTION pgp_verify_detached_bytea(bytea, bytea, bytea, timestamptz, text[])"
-                )
-                && !v25_upgrade.contains("_v6")
-                && !v25_upgrade.contains("pgp_verify_at_wrapper"),
-            "2.4--2.5 must only rebind the four unified verification functions"
-        );
-        let key_signing_26 = source_block("key_signing_api_26");
-        assert_eq!(
-            script("pgcrypto--2.5--2.6.sql"),
-            key_signing_26,
-            "sql/pgcrypto--2.5--2.6.sql is stale"
-        );
-        assert_eq!(
-            key_signing_26.len(),
-            4,
-            "SQL 2.6 rebinds exactly the four lifecycle-aware signing functions"
-        );
-        assert!(
-            key_signing_26[0]
-                .starts_with("CREATE FUNCTION pgp_sign(text, bytea, text, text, timestamptz)")
-                && key_signing_26[0].contains("'pgp_sign_unified_at_wrapper'")
-                && key_signing_26[1].starts_with(
-                    "CREATE FUNCTION pgp_sign_bytea(bytea, bytea, text, text, timestamptz)"
-                )
-                && key_signing_26[1].contains("'pgp_sign_bytea_unified_at_wrapper'")
-                && key_signing_26[2].starts_with(
-                    "CREATE FUNCTION pgp_sign_detached(text, bytea, text, text, timestamptz)"
-                )
-                && key_signing_26[2].contains("'pgp_sign_detached_unified_at_wrapper'")
-                && key_signing_26[3].starts_with(
-                    "CREATE FUNCTION pgp_sign_detached_bytea(bytea, bytea, text, text, timestamptz)"
-                )
-                && key_signing_26[3].contains("'pgp_sign_detached_bytea_unified_at_wrapper'"),
-            "SQL 2.6 signing functions must bind the unified V4/V6 wrappers"
-        );
-        let v26_upgrade = std::fs::read_to_string(format!("{manifest}/sql/pgcrypto--2.5--2.6.sql"))
-            .expect("2.5--2.6 upgrade script");
-        assert_eq!(
-            v26_upgrade.matches("CREATE OR REPLACE FUNCTION").count(),
-            4,
-            "2.5--2.6 must rebind all four signing functions in place"
-        );
-        assert!(
-            v26_upgrade.contains(
-                "CREATE OR REPLACE FUNCTION pgp_sign(text, bytea, text, text, timestamptz)"
-            ) && v26_upgrade.contains(
-                "CREATE OR REPLACE FUNCTION pgp_sign_detached_bytea(bytea, bytea, text, text, timestamptz)"
-            ) && !v26_upgrade.contains("_v6")
-                && !v26_upgrade.contains("pgp_sign_at_wrapper"),
-            "2.5--2.6 must only rebind the four unified signing functions"
+            !std::path::Path::new(&format!("{manifest}/sql/pgcrypto--2.4--2.5.sql")).exists()
+                && !std::path::Path::new(&format!("{manifest}/sql/pgcrypto--2.5--2.6.sql"))
+                    .exists(),
+            "consolidated SQL 2.4 must not ship 2.5 or 2.6 upgrade scripts"
         );
         let v20 = std::fs::read_to_string(format!("{manifest}/sql/pgcrypto--2.0.sql"))
             .expect("frozen 2.0 script");
@@ -7153,7 +7117,7 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
         }
     }
 
-    // -- pgp_verify() unified V4/V6 overloads (SQL 2.5) ---------------------
+    // -- pgp_verify() unified V4/V6 overloads (SQL 2.4) ---------------------
 
     #[pg_test]
     fn pgp_verify_unified_catalog_bindings() {
@@ -7939,7 +7903,7 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
         }
     }
 
-    // -- pgp_sign() unified V4/V6 overloads (SQL 2.6) -----------------------
+    // -- pgp_sign() unified V4/V6 overloads (SQL 2.4) -----------------------
 
     #[pg_test]
     fn pgp_sign_unified_catalog_bindings() {
@@ -8570,7 +8534,7 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
         }
 
         // The lifecycle-blind SQL 2.1 signing functions remain V4-only and
-        // reject V6 keys even in the default 2.6 installation.
+        // reject V6 keys even in the default 2.4 installation.
         let v6_key = hex(V6_ED25519_SEC);
         let frozen_calls = [
             format!("pgp_sign('x'::text, decode('{v6_key}', 'hex'))"),

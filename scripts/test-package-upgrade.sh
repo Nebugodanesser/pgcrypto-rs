@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install a built pgcrypto package over contrib, verify that it owns the
 # packaged files, upgrade an existing SQL 1.3 database plus direct 1.4/2.0/2.1/
-# 2.2/2.3/2.4 upgrades and fresh 2.6 installations to 2.6, and optionally test
+# 2.2/2.3 upgrades and fresh 2.4 installations to 2.4, and optionally test
 # clean removal.
 #
 # Usage:
@@ -14,11 +14,10 @@
 # entry points must remain callable on the unchanged 1.3 catalogue, the old
 # data must still decrypt and match, and the new signing and key-status APIs
 # must work after the upgrade.
-# Additional databases exercise fresh 2.6, direct 1.4, 2.0, 2.1, 2.2, 2.3 and
-# 2.4 upgrades to 2.6, frozen 2.4 direct installs (V4-only verification and
-# signing), frozen 2.5 intermediate signing (V4-only) and the frozen
-# 2.3/2.4/2.5 intermediate steps.  Every payload file in the package is
-# checked for ownership and, with --remove, for clean removal.
+# Additional databases exercise fresh 2.4, direct 1.4, 2.0, 2.1, 2.2 and 2.3
+# upgrades to 2.4, including the frozen 2.3 intermediate step.  Every payload
+# file in the package is checked for ownership and, with --remove, for clean
+# removal.
 #
 # Environment:
 #   PG_CONFIG=...                 pg_config path (or --pg-config)
@@ -204,8 +203,6 @@ required_files=(
     "$pkg_ext/pgcrypto--2.1--2.2.sql"
     "$pkg_ext/pgcrypto--2.2--2.3.sql"
     "$pkg_ext/pgcrypto--2.3--2.4.sql"
-    "$pkg_ext/pgcrypto--2.4--2.5.sql"
-    "$pkg_ext/pgcrypto--2.5--2.6.sql"
 )
 for required in "${required_files[@]}"; do
     found=0
@@ -645,9 +642,9 @@ $check$;
 SQL
 fi
 
-echo "upgrading SQL 1.3 -> 2.6 with the packaged extension"
+echo "upgrading SQL 1.3 -> 2.4 with the packaged extension"
 psql_run -d "$db" -v fixture_root="$fixtures" <<'SQL'
-ALTER EXTENSION pgcrypto UPDATE TO '2.6';
+ALTER EXTENSION pgcrypto UPDATE TO '2.4';
 
 SELECT set_config('app.fixture_root', :'fixture_root', false);
 
@@ -666,8 +663,8 @@ DECLARE
     v6_detached boolean;
 BEGIN
     SELECT extversion INTO version FROM pg_extension WHERE extname = 'pgcrypto';
-    IF version <> '2.6' THEN
-        RAISE EXCEPTION 'expected SQL 2.6 after upgrade, got %', version;
+    IF version <> '2.4' THEN
+        RAISE EXCEPTION 'expected SQL 2.4 after upgrade, got %', version;
     END IF;
 
     SELECT count(*) INTO functions
@@ -823,15 +820,15 @@ $check$;
 SQL
 if [[ $contrib_default_version != 1.3 ]]; then
     psql_run -d "$default_db" <<'SQL'
-ALTER EXTENSION pgcrypto UPDATE TO '2.6';
+ALTER EXTENSION pgcrypto UPDATE TO '2.4';
 DO $check$
 DECLARE
     version text;
     old_state record;
 BEGIN
     SELECT extversion INTO version FROM pg_extension WHERE extname = 'pgcrypto';
-    IF version <> '2.6' THEN
-        RAISE EXCEPTION 'expected SQL 2.6 after contrib default upgrade, got %', version;
+    IF version <> '2.4' THEN
+        RAISE EXCEPTION 'expected SQL 2.4 after contrib default upgrade, got %', version;
     END IF;
     IF fips_mode() THEN
         RAISE EXCEPTION 'fips_mode() unexpectedly true after upgrade';
@@ -849,10 +846,10 @@ $check$;
 SQL
 fi
 
-# Exercise fresh 2.6, frozen 2.4 direct installs and direct upgrades through
-# the frozen 2.3/2.4/2.5 scripts using the package-installed scripts.
+# Exercise fresh 2.4 and direct upgrades through the frozen 2.3/2.4 scripts
+# using the package-installed scripts.
 psql_run -d postgres -c "CREATE DATABASE $paths_db" >/dev/null
-echo "checking fresh 2.6, frozen 2.4 and direct 1.4/2.0/2.1/2.2/2.3/2.4 -> 2.6 upgrades with the packaged extension"
+echo "checking fresh 2.4 and direct 1.4/2.0/2.1/2.2/2.3 -> 2.4 upgrades with the packaged extension"
 psql_run -d "$paths_db" -v fixture_root="$fixtures" <<'SQL'
 CREATE FUNCTION pg_temp.assert_extension(
     expected_version text, expected_functions integer, expect_key_status boolean,
@@ -872,10 +869,10 @@ DECLARE
         THEN 'pgp_key_id_unified_wrapper' ELSE 'pgp_key_id_wrapper' END;
     expected_status text := CASE WHEN expect_unified
         THEN 'pgp_key_status_unified_wrapper' ELSE 'pgp_key_status_wrapper' END;
-    expected_verify text := CASE WHEN expected_version IN ('2.5', '2.6')
+    expected_verify text := CASE WHEN expected_unified
         THEN 'pgp_verify_bytea_unified_at_wrapper'
         ELSE 'pgp_verify_bytea_at_wrapper' END;
-    expected_sign text := CASE WHEN expected_version = '2.6'
+    expected_sign text := CASE WHEN expected_unified
         THEN 'pgp_sign_bytea_unified_at_wrapper'
         ELSE 'pgp_sign_bytea_at_wrapper' END;
     verified bytea;
@@ -1039,9 +1036,9 @@ BEGIN
         END IF;
     END IF;
 
-    -- Frozen V4 verification stays in force through SQL 2.4; SQL 2.5
+    -- Frozen V4 verification stays in force through SQL 2.3; SQL 2.4
     -- switches the lifecycle-aware overloads to unified V4/V6 verification.
-    IF expected_version NOT IN ('2.5', '2.6') THEN
+    IF NOT expect_unified THEN
         BEGIN
             PERFORM pgp_verify_bytea(
                 pg_read_binary_file(current_setting('app.fixture_root') || '/signed-ed25519-v6.msg'),
@@ -1091,9 +1088,9 @@ BEGIN
         END IF;
     END IF;
 
-    -- Frozen V4-only signing stays in force through SQL 2.5; SQL 2.6
+    -- Frozen V4-only signing stays in force through SQL 2.3; SQL 2.4
     -- switches the four lifecycle-aware overloads to unified V4/V6 signing.
-    IF expected_version = '2.6' THEN
+    IF expect_unified THEN
         signed := pgp_sign_bytea(
             'package v6 sign'::bytea,
             pg_read_binary_file(current_setting('app.fixture_root') ||
@@ -1138,7 +1135,7 @@ BEGIN
                     expected_version, state, msg;
             END IF;
         END;
-    ELSIF expected_version IN ('2.2', '2.3', '2.4', '2.5') THEN
+    ELSIF expected_version IN ('2.2', '2.3') THEN
         BEGIN
             PERFORM pgp_sign_bytea(
                 'frozen'::bytea,
@@ -1239,16 +1236,16 @@ $fn$;
 
 SELECT set_config('app.fixture_root', :'fixture_root', false);
 
--- Fresh default install (2.6).
+-- Fresh default install (2.4).
 CREATE EXTENSION pgcrypto;
-SELECT pg_temp.assert_extension('2.6', 62, true, true);
+SELECT pg_temp.assert_extension('2.4', 62, true, true);
 SELECT pg_temp.assert_signing_21();
 SELECT pg_temp.assert_lifecycle_22();
 SELECT pg_temp.assert_key_status_23();
 SELECT pg_temp.assert_unified_24();
 DROP EXTENSION pgcrypto;
 
--- Direct 2.2 -> 2.3 -> 2.4 -> 2.5 -> 2.6 upgrade.
+-- Direct 2.2 -> 2.3 -> 2.4 upgrade.
 CREATE EXTENSION pgcrypto VERSION '2.2';
 SELECT pg_temp.assert_extension('2.2', 61, false, false);
 SELECT pg_temp.assert_lifecycle_22();
@@ -1258,46 +1255,18 @@ SELECT pg_temp.assert_key_status_23();
 ALTER EXTENSION pgcrypto UPDATE TO '2.4';
 SELECT pg_temp.assert_extension('2.4', 62, true, true);
 SELECT pg_temp.assert_unified_24();
-ALTER EXTENSION pgcrypto UPDATE TO '2.5';
-SELECT pg_temp.assert_extension('2.5', 62, true, true);
-SELECT pg_temp.assert_unified_24();
-ALTER EXTENSION pgcrypto UPDATE TO '2.6';
-SELECT pg_temp.assert_extension('2.6', 62, true, true);
-SELECT pg_temp.assert_unified_24();
 DROP EXTENSION pgcrypto;
 
--- Direct 2.3 -> 2.4 -> 2.5 -> 2.6 upgrade; frozen 2.4 remains V4-only after
--- 2.5 is installed because it is bound to the old verification wrapper.
+-- Direct 2.3 -> 2.4 upgrade.
 CREATE EXTENSION pgcrypto VERSION '2.3';
 SELECT pg_temp.assert_extension('2.3', 62, true, false);
 SELECT pg_temp.assert_key_status_23();
 ALTER EXTENSION pgcrypto UPDATE TO '2.4';
 SELECT pg_temp.assert_extension('2.4', 62, true, true);
 SELECT pg_temp.assert_unified_24();
-ALTER EXTENSION pgcrypto UPDATE TO '2.5';
-SELECT pg_temp.assert_extension('2.5', 62, true, true);
-SELECT pg_temp.assert_unified_24();
-ALTER EXTENSION pgcrypto UPDATE TO '2.6';
-SELECT pg_temp.assert_extension('2.6', 62, true, true);
-SELECT pg_temp.assert_unified_24();
 DROP EXTENSION pgcrypto;
 
--- Frozen 2.4 direct install: unified key inspection, V4-only verification and
--- signing; 2.5 upgrades verification but keeps signing V4-only; 2.6 unifies
--- both.
-CREATE EXTENSION pgcrypto VERSION '2.4';
-SELECT pg_temp.assert_extension('2.4', 62, true, true);
-SELECT pg_temp.assert_unified_24();
-SELECT pg_temp.assert_lifecycle_22();
-ALTER EXTENSION pgcrypto UPDATE TO '2.5';
-SELECT pg_temp.assert_extension('2.5', 62, true, true);
-SELECT pg_temp.assert_unified_24();
-ALTER EXTENSION pgcrypto UPDATE TO '2.6';
-SELECT pg_temp.assert_extension('2.6', 62, true, true);
-SELECT pg_temp.assert_unified_24();
-DROP EXTENSION pgcrypto;
-
--- Direct 1.4 -> 2.6 upgrade (runs 1.4 -> 2.0 -> 2.1 -> 2.2 -> 2.3 -> 2.4 -> 2.5 -> 2.6).
+-- Direct 1.4 -> 2.4 upgrade (runs 1.4 -> 2.0 -> 2.1 -> 2.2 -> 2.3 -> 2.4).
 CREATE EXTENSION pgcrypto VERSION '1.4';
 SELECT pg_temp.assert_extension('1.4', 37, false, false);
 DO $check$
@@ -1307,25 +1276,25 @@ BEGIN
     END IF;
 END
 $check$;
-ALTER EXTENSION pgcrypto UPDATE TO '2.6';
-SELECT pg_temp.assert_extension('2.6', 62, true, true);
+ALTER EXTENSION pgcrypto UPDATE TO '2.4';
+SELECT pg_temp.assert_extension('2.4', 62, true, true);
 SELECT pg_temp.assert_signing_21();
 SELECT pg_temp.assert_lifecycle_22();
 SELECT pg_temp.assert_key_status_23();
 SELECT pg_temp.assert_unified_24();
 DROP EXTENSION pgcrypto;
 
--- Direct 2.1 -> 2.6 upgrade (runs 2.1 -> 2.2 -> 2.3 -> 2.4 -> 2.5 -> 2.6).
+-- Direct 2.1 -> 2.4 upgrade (runs 2.1 -> 2.2 -> 2.3 -> 2.4).
 CREATE EXTENSION pgcrypto VERSION '2.1';
 SELECT pg_temp.assert_extension('2.1', 53, false, false);
 SELECT pg_temp.assert_signing_21();
-ALTER EXTENSION pgcrypto UPDATE TO '2.6';
-SELECT pg_temp.assert_extension('2.6', 62, true, true);
+ALTER EXTENSION pgcrypto UPDATE TO '2.4';
+SELECT pg_temp.assert_extension('2.4', 62, true, true);
 SELECT pg_temp.assert_key_status_23();
 SELECT pg_temp.assert_unified_24();
 DROP EXTENSION pgcrypto;
 
--- Direct 2.0 -> 2.6 upgrade (runs 2.0 -> 2.1 -> 2.2 -> 2.3 -> 2.4 -> 2.5 -> 2.6).
+-- Direct 2.0 -> 2.4 upgrade (runs 2.0 -> 2.1 -> 2.2 -> 2.3 -> 2.4).
 CREATE EXTENSION pgcrypto VERSION '2.0';
 SELECT pg_temp.assert_extension('2.0', 37, false, false);
 DO $check$
@@ -1337,8 +1306,8 @@ BEGIN
     END IF;
 END
 $check$;
-ALTER EXTENSION pgcrypto UPDATE TO '2.6';
-SELECT pg_temp.assert_extension('2.6', 62, true, true);
+ALTER EXTENSION pgcrypto UPDATE TO '2.4';
+SELECT pg_temp.assert_extension('2.4', 62, true, true);
 SELECT pg_temp.assert_signing_21();
 SELECT pg_temp.assert_lifecycle_22();
 SELECT pg_temp.assert_key_status_23();
@@ -1378,4 +1347,4 @@ if [[ $remove -eq 1 ]]; then
     fi
 fi
 
-echo "package upgrade verified: $package_name $package_version (contrib takeover, SQL 1.3 -> 2.6 and direct 1.4/2.0/2.1/2.2/2.3/2.4/fresh 2.6, 62 functions, old ciphertext and digest preserved$([[ $remove -eq 1 ]] && printf ', clean removal'))"
+echo "package upgrade verified: $package_name $package_version (contrib takeover, SQL 1.3 -> 2.4 and direct 1.4/2.0/2.1/2.2/2.3/fresh 2.4, 62 functions, old ciphertext and digest preserved$([[ $remove -eq 1 ]] && printf ', clean removal'))"

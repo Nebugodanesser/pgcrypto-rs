@@ -1706,7 +1706,7 @@ pub(crate) fn sign_detached_at(
     )
 }
 
-/// Unified SQL 2.6 inline signing: dispatch V4 and V6 key packets from the
+/// Unified SQL 2.4 inline signing: dispatch V4 and V6 key packets from the
 /// key version while keeping the V4-only entry points above unchanged.
 pub(crate) fn sign_message_unified_at(
     data: &[u8],
@@ -1721,7 +1721,7 @@ pub(crate) fn sign_message_unified_at(
     )
 }
 
-/// Unified SQL 2.6 detached signing: dispatch V4 and V6 key packets from the
+/// Unified SQL 2.4 detached signing: dispatch V4 and V6 key packets from the
 /// key version while keeping the V4-only entry points above unchanged.
 pub(crate) fn sign_detached_unified_at(
     data: &[u8],
@@ -2097,7 +2097,7 @@ pub(crate) fn verify_message_at(
     )
 }
 
-/// Unified SQL 2.5 `pgp_verify()`: dispatch V4 and V6 signed messages from
+/// Unified SQL 2.4 `pgp_verify()`: dispatch V4 and V6 signed messages from
 /// the key packet version and validate version-matched trust anchors first.
 pub(crate) fn verify_message_unified<'a>(
     message: &[u8],
@@ -2195,7 +2195,7 @@ pub(crate) fn verify_detached_at(
     )
 }
 
-/// Unified SQL 2.5 `pgp_verify_detached()`: dispatch V4 and V6 detached
+/// Unified SQL 2.4 `pgp_verify_detached()`: dispatch V4 and V6 detached
 /// signatures from the key packet version and validate version-matched trust
 /// anchors first.
 pub(crate) fn verify_detached_unified<'a>(

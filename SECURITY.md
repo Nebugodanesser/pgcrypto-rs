@@ -8,9 +8,7 @@ as its server major is.
 
 | Extension | PostgreSQL | Supported |
 | --------- | ---------- | --------- |
-| 2.6       | 15 – 19    | yes (current tree, unified V4/V6 signing/verification) |
-| 2.5       | 15 – 19    | yes (frozen, unified V4/V6 verification, V4-only signing) |
-| 2.4       | 15 – 19    | yes (frozen, unified v6 key inspection, V4-only verification/signing) |
+| 2.4       | 15 – 19    | yes (current tree, unified V4/V6 key inspection, verification and signing) |
 | 2.3       | 15 – 19    | yes (release 1.3.x, frozen) |
 | 2.2       | 15 – 19    | yes (release 1.2.x, frozen) |
 | 2.1       | 15 – 19    | yes (release 1.1.x, frozen, lifecycle-blind) |
@@ -25,20 +23,18 @@ and adds the extension-only signing API while keeping the `2.0` objects
 intact; `2.2` is frozen at 61 functions, adding eight lifecycle-aware,
 explicit-time and explicit-trust overloads without changing the 2.0 or 2.1
 objects or attributes; `2.3` is frozen at 62 functions with the single
-`pgp_key_status` introspection helper; `2.4` is frozen at 62 functions and
-rebinds `pgp_key_id`/`pgp_key_status` to unified V4/V6 wrappers for read-only
-RFC 9580 v6 key inspection while keeping V4-only verification and signing;
-`2.5` is frozen at 62 functions and rebinds the four lifecycle-aware
-`pgp_verify*` overloads to unified V4/V6 verification wrappers without
-changing any frozen 2.0–2.4 object, while its signing bindings stay V4-only;
-`2.6` keeps the 62-function catalogue and rebinds the four lifecycle-aware
-`pgp_sign*`/`pgp_sign_detached*` overloads to unified V4/V6 wrappers,
-including protected V6 secret-key handling for signing. Frozen V4 verification
-functions stay strict V4 with 40-hex anchors and reject V6 keys/signatures and
-64-hex anchors; unified SQL 2.4+ key inspection, SQL 2.5+ verification and SQL
-2.6 signing select strict 40-hex V4 anchors or strict 64-hex V6 anchors based
-on the detected key version, and reject V5 keys and mixed V4/V6 keyrings
-explicitly.
+`pgp_key_status` introspection helper; `2.4` keeps the 62-function catalogue
+and rebinds `pgp_key_id`/`pgp_key_status`, the four lifecycle-aware
+`pgp_verify*` overloads and the four lifecycle-aware
+`pgp_sign*`/`pgp_sign_detached*` overloads to unified V4/V6 wrappers for key
+inspection, signature verification and signing (including protected V6
+secret-key handling). No frozen `2.4` base script is shipped; `2.4` is the
+pgrx-generated default with a ten-rebind `2.3--2.4` upgrade script. Frozen SQL
+`2.0`–`2.3` functions stay strict V4 with 40-hex anchors and reject V6
+keys/signatures and 64-hex anchors; unified SQL `2.4` key inspection and
+verification select strict 40-hex V4 anchors or strict 64-hex V6 anchors based
+on the detected key version, and all unified entry points reject V5 keys and
+mixed V4/V6 keyrings explicitly.
 
 ## Reporting a vulnerability
 
@@ -80,11 +76,10 @@ a superuser, read the server memory or the WAL can read keys and plaintext.
   argument of `pgp_sign*` / `pgp_sign_detached*`; signing arguments can also
   appear in query history and error reports.
 - **Signing expands the trusted code and key-handling surface.** The extension
-  SQL 2.1–2.6 signing/verification APIs sign and verify OpenPGP messages and
-  detached signatures with the supplied keys (frozen SQL 2.1–2.5 signing is
-  V4-only; SQL 2.4 adds read-only v6 key inspection, SQL 2.5 adds unified
-  V4/V6 verification and SQL 2.6 adds unified V4/V6 signing with protected V6
-  secret-key handling). Before key selection or verification it validates
+  SQL 2.1–2.4 signing/verification APIs sign and verify OpenPGP messages and
+  detached signatures with the supplied keys (frozen SQL 2.1–2.3 signing is
+  V4-only; SQL 2.4 adds unified V4/V6 key inspection, verification and signing
+  with protected V6 secret-key handling). Before key selection or verification it validates
   the supplied key block cryptographically: primary self-signatures, user-ID
   and user-attribute certifications, subkey binding signatures and
   signing-subkey back-signatures must verify, unsigned or invalid components
@@ -101,7 +96,7 @@ a superuser, read the server memory or the WAL can read keys and plaintext.
 - **Lifecycle and trust are explicit policy in SQL 2.2.** The eight additive
   2.2 overloads take an explicit `at_time timestamptz` and, for verification,
   a non-`NULL` `trust_anchors text[]` of full 40-hex V4 primary fingerprints
-  (SQL 2.5+ unified verification uses strict 64-hex V6 anchors for V6 input
+  (SQL 2.4 unified verification uses strict 64-hex V6 anchors for V6 input
   and version-matched 40/64-hex anchors for V5/mixed validation).
   Malformed anchors and invalid times raise `22023`; an empty or non-matching
   anchor set raises `Key is not trusted` (`39000`). Trust is never inferred
@@ -163,13 +158,12 @@ a superuser, read the server memory or the WAL can read keys and plaintext.
   fail closed as `unsupported_revocation` with all capabilities false and
   `expires_at`/`revoked_at` NULL. Invalid lifecycle times and malformed trust
   anchors take precedence over key parsing and V5/mixed version errors. SQL
-  2.4 itself exposes no v6 data signature verification, signing, encryption or
-  protected-secret-key unlocking; SQL 2.5 adds verification and SQL 2.6 adds
-  signing as described below.
+  2.4 also provides unified V6 verification and signing as described below;
+  V6 encryption remains out of scope.
 - **V6 signature verification is lifecycle-aware and version-matched in SQL
-  2.5.** SQL 2.5 rebinds the four lifecycle-aware verification overloads to
+  2.4.** SQL 2.4 rebinds the four lifecycle-aware verification overloads to
   unified V4/V6 wrappers; there is no lifecycle-blind V6 API and frozen SQL
-  `2.0`–`2.4` verification stays V4-only with strict 40-hex anchors. The key
+  `2.0`–`2.3` verification stays V4-only with strict 40-hex anchors. The key
   packet version selects the parser and anchor width (strict 40-hex V4
   primary fingerprints or strict 64-hex V6 primary fingerprints); invalid
   lifecycle times take precedence, anchors are validated before key, message
@@ -181,13 +175,13 @@ a superuser, read the server memory or the WAL can read keys and plaintext.
   matches 64-hex V6 issuer fingerprints and 16-hex key IDs, and applies the
   same explicit-time lifecycle, trust-anchor and fail-closed
   revoked/designated-revoker/foreign-revocation policy as V4. V6 signing is
-  added by SQL 2.6 below; V6 encryption and the remaining protected-key
-  hardening work remain deferred Stages 4–6 and will use unified SQL names
-  with no `_v6` suffix.
+  part of the same SQL 2.4 surface below; V6 encryption and the remaining
+  protected-key hardening work remain deferred Stages 4–6 and will stay within
+  SQL 2.4 using unified SQL names with no `_v6` suffix.
 - **V6 signing is unified and lifecycle-aware, including protected keys, in SQL
-  2.6.** SQL 2.6 rebinds the four lifecycle-aware signing overloads to unified
+  2.4.** SQL 2.4 rebinds the four lifecycle-aware signing overloads to unified
   V4/V6 wrappers; there is no lifecycle-blind V6 signing API and frozen SQL
-  `2.0`–`2.5` signing stays V4-only (frozen SQL 2.5 rejects V6 keys as
+  `2.0`–`2.3` signing stays V4-only (frozen SQL 2.3 rejects V6 keys as
   `Corrupt key packet` even after the shared library is upgraded). Unified V6
   signing supports unprotected and password-protected Ed25519/Ed448 secret
   keys, direct-key-only keys and signing subkeys; validates version-matched
@@ -255,9 +249,9 @@ a superuser, read the server memory or the WAL can read keys and plaintext.
   upstream timing and implementation notes in its RustCrypto dependencies.
 - **Randomness** for the existing API comes from PostgreSQL's
   `pg_strong_random()`, the same source contrib uses; see the signing bullet
-  for how it is used by the 2.1–2.6 API. SQL 2.4 v6 key inspection and SQL 2.5
+  for how it is used by the 2.1–2.4 API. SQL 2.4 v6 key inspection and
   verification are read-only and use no randomness (verification consumes the
-  salt carried in a V6 signature packet); SQL 2.6 V6 signing draws fresh
+  salt carried in a V6 signature packet); SQL 2.4 V6 signing draws fresh
   per-signature random salts through rPGP's RNG.
 
 ## CVE-2026-14663
@@ -303,13 +297,13 @@ suite and in `scripts/differential-pgp.sh`.
   constant-time guarantees cover them.
 - `fuzz/` contains `cargo-fuzz`/libFuzzer targets for the signed-message
   verification parser (`verify_message`), detached-signature parsing and
-  verification (`detached_signature`) — both also exercising unified SQL 2.5+
+  verification (`detached_signature`) — both also exercising unified SQL 2.4
   V4/V6 verification with fixed lifecycle times and version-matched anchors —
   key-block parsing (`parse_key_block`), SQL 2.3 key-status evaluation
   (`key_status`, which sweeps all lifecycle fixtures around their timestamp
   boundaries and fuzzes arbitrary key bytes plus `at_time`), the internal SQL
   2.4 V6 key-status path (`key_status_v6` over generated v6 fixtures, backing
-  the unified SQL 2.4+ wrapper), symmetric and public-key
+  the unified SQL 2.4 wrapper), symmetric and public-key
   decryption
   (`sym_decrypt` and `pub_decrypt`, covering S2K, compression, MDC, RSA,
   ElGamal, ECDH and the option parser), and ASCII armor (`armor`), backed by
@@ -325,7 +319,8 @@ suite and in `scripts/differential-pgp.sh`.
 - Brainpool curves stay unsupported until rPGP accepts them, rather than
   pulling in a second cryptography stack. RFC 9580 v6 key inspection,
   verification and signing (including protected V6 secret-key handling for
-  signing) are Stages 1–3 of the staged additive plan in
-  [docs/rfc9580-v6.md](docs/rfc9580-v6.md); v6 encryption and the remaining
-  protected-key hardening/zeroization work remain deferred Stages 4–6, and
-  post-quantum algorithms are out of scope.
+  signing) are Stages 1–3 of the plan in
+  [docs/rfc9580-v6.md](docs/rfc9580-v6.md), consolidated into the unified SQL
+  2.4 API; v6 encryption and the remaining protected-key
+  hardening/zeroization work remain deferred Stages 4–6 and will also stay
+  within SQL 2.4, and post-quantum algorithms are out of scope.

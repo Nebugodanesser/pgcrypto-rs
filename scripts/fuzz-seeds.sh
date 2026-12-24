@@ -23,11 +23,11 @@ mkdir -p \
     "$corpus/pub_decrypt" \
     "$corpus/armor"
 
-# Signed messages accepted by pgp_verify* (V4 fixtures and SQL 2.5+ V6 ones).
+# Signed messages accepted by pgp_verify* (V4 fixtures and SQL 2.4+ V6 ones).
 cp "$root"/tests/signed/*.bin "$corpus/verify_message/"
 cp "$root"/tests/v6/generated/signed-*.msg "$corpus/verify_message/"
 
-# Detached signatures: GnuPG, deterministic lifecycle and SQL 2.5+ V6 fixtures.
+# Detached signatures: GnuPG, deterministic lifecycle and SQL 2.4+ V6 fixtures.
 cp "$root"/tests/detached/*.sig "$root"/tests/keys/lifecycle-*.sig \
     "$root"/tests/v6/generated/detached-*.sig "$corpus/detached_signature/"
 

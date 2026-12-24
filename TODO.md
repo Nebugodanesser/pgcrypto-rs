@@ -2,25 +2,24 @@
 
 Target: drop-in `pgcrypto` replacement, MIT, pure Rust where possible, pgrx 0.20.1,
 PostgreSQL 15–19, install/upgrade scripts `1.3`, `1.4`, `2.0`, `2.1`, `2.2`,
-`2.3`, `2.4`, `2.5`, `2.6` (no `2.5` base script is shipped; `2.5` is reached
-from `2.4`).
+`2.3`, `2.4` (frozen scripts through `2.3`; `2.4` is the pgrx-generated
+default and no separate frozen `2.4` base script is shipped).
 Current release: `1.3.0` uses SQL version `2.3` (62 functions), adding the
 additive `pgp_key_status` key-status/introspection helper plus lifecycle
 hardening fixtures, tests and a `key_status` fuzz target. The working tree
-completes Stages 1–3 of the RFC 9580 v6 plan: SQL `2.4` (62 functions, frozen)
-upgrades `pgp_key_id` and `pgp_key_status` in place to unified V4/V6 wrappers
-for read-only V6 key inspection, SQL `2.5` (62 functions, frozen) rebinds the
-four lifecycle-aware `pgp_verify*` overloads to unified V4/V6 verification
-wrappers for signed messages and detached signatures (salted V6 signatures,
-version matching, 64-hex/16-hex issuers and 2.2 lifecycle rules), and SQL `2.6`
-(62 functions, default) rebinds the four lifecycle-aware `pgp_sign*` /
-`pgp_sign_detached*` overloads to unified V4/V6 signing wrappers (unprotected
-and protected Ed25519/Ed448 keys, direct-key-only keys, signing subkeys,
-non-deterministic salted signatures), plus deterministic v6 verification and
-protected signing fixtures, tests, fuzz coverage and upgrade/package checks.
-SQL `2.3` stays frozen at 62 functions with strict V4 behavior, SQL `2.2`
-frozen at 61 functions, SQL `2.1` frozen at 53 lifecycle-blind functions and
-SQL `2.0` frozen at the 37-function contrib-compatible catalogue.
+consolidates Stages 1–3 of the RFC 9580 v6 plan into SQL `2.4` (62 functions,
+default): `2.3--2.4` rebinds `pgp_key_id` and `pgp_key_status` in place to
+unified V4/V6 wrappers for key inspection, rebinds the four lifecycle-aware
+`pgp_verify*` overloads to unified V4/V6 verification wrappers (salted V6
+signatures, version matching, 64-hex/16-hex issuers and 2.2 lifecycle rules),
+and rebinds the four lifecycle-aware `pgp_sign*` / `pgp_sign_detached*`
+overloads to unified V4/V6 signing wrappers (unprotected and protected
+Ed25519/Ed448 keys, direct-key-only keys, signing subkeys, non-deterministic
+salted signatures), plus deterministic v6 verification and protected signing
+fixtures, tests, fuzz coverage and upgrade/package checks. SQL `2.3` stays
+frozen at 62 functions with strict V4 behavior, SQL `2.2` frozen at 61
+functions, SQL `2.1` frozen at 53 lifecycle-blind functions and SQL `2.0`
+frozen at the 37-function contrib-compatible catalogue.
 Released `1.1.0` uses SQL version `2.1` and adds the extension-only OpenPGP
 signing API. Released `1.1.1` is a security fix on SQL `2.1` that adds
 cryptographic key-binding validation; SQL `2.1` keeps the same 53 functions
@@ -31,16 +30,16 @@ version `2.0`; see "Signing and verification — 1.1.0", "1.1.1 — key-binding
 verification", "1.2.0 — expiration, revocation and trust policy" and
 "1.3.0 — key-status introspection" below.
 
-## Resume after a reboot / power loss (updated 2026-12-20)
+## Resume after a reboot / power loss (updated 2026-12-24)
 
 `v1.3.0` is the current release line (SQL `2.3`, 62 functions); `v1.2.0` (SQL
 `2.2`, 61 functions), `v1.1.1` (SQL `2.1`, 53 functions) and the `v1.0.x`
 releases (SQL `2.0`, 37 functions) remain available and frozen. The working
-tree now completes Stage 1 (SQL `2.4` key inspection), Stage 2 (SQL `2.5`
-unified V4/V6 verification) and Stage 3 (SQL `2.6` unified V4/V6 signing,
-including protected V6 secret-key handling for signing) of the RFC 9580 v6
-plan; Stages 4–6 (encryption, remaining protected-secret-key
-hardening/zeroization and release hardening) remain deferred. The
+tree completes Stages 1–3 of the RFC 9580 v6 plan in the unified SQL `2.4`
+API (key inspection, V4/V6 verification and V4/V6 signing, including
+protected V6 secret-key handling for signing); Stages 4–6 (encryption,
+remaining protected-secret-key hardening/zeroization and release hardening)
+remain deferred and future work stays within SQL `2.4`. The
 1.3.0 working checklist is "1.3.0 — key-status introspection" below; the
 environment and historical `v1.0.1` release record are kept here for local
 work after a reboot:
@@ -780,29 +779,31 @@ post-quantum algorithms and PostgreSQL 20 remain out of scope for 1.x.
 
 ## Future plan — RFC 9580 v6 (Stages 0–3 complete; Stages 4–6 deferred)
 
-Detailed staged plan: `docs/rfc9580-v6.md`. Out of scope for frozen SQL
-`2.0`–`2.5` contracts (SQL `2.4` keeps unified key inspection but frozen V4-only
-verification/signing; SQL `2.5` keeps unified verification but frozen V4-only
-signing); any future work is additive and extension-only. rPGP 0.22.1
-already supports v6 keys/signatures, PKESK/SKESK v6, SEIPDv2/AEAD, Argon2 and
-SHA-3, but the local V4 parser, trust anchors (`[u8; 20]` / 40-hex), lifecycle
-logic and PKESK v3/CFB encryption must be extended. GnuPG follows LibrePGP v5
+Detailed staged plan: `docs/rfc9580-v6.md`. Frozen SQL `2.0`–`2.3` contracts
+stay strict V4 with 40-hex anchors and V4-only signing; SQL `2.4` is the
+unified V4/V6 API for inspection, verification and signing (62 functions).
+Any future work stays additive and extension-only within SQL `2.4` before
+release, using unified names with no `_v6` suffix. rPGP 0.22.1 already
+supports v6 keys/signatures, PKESK/SKESK v6, SEIPDv2/AEAD, Argon2 and SHA-3,
+but the local V4 parser, trust anchors (`[u8; 20]` / 40-hex), lifecycle logic
+and PKESK v3/CFB encryption must be extended. GnuPG follows LibrePGP v5
 rather than RFC 9580 v6, so v6 interop is limited to Sequoia/rPGP/OpenPGP.js.
 
 - [x] Stage 0: decided the versioned SQL contract (frozen SQL `2.0`–`2.3`
       functions stay strict V4 with 40-hex anchors and reject V6 keys and
-      64-hex anchors; SQL `2.4` uses unified no-suffix `pgp_key_id` and
-      `pgp_key_status` names that detect V4/V6 key packets, select 40/64-hex
-      anchors to match, reject V5 keys and mixed V4/V6 keyrings, and keep the
-      same six status/reason codes; future v6 stages use unified names with no
-      `_v6` suffix), fixed the Ed25519/X25519 minimum plus
-      Ed448/X448 and the stage ordering; committed deterministic rPGP 0.22.1
-      fixtures in `tests/v6/generated/` (protected, direct-key-only, signing
-      subkey, detached signatures) and RFC 9580 Appendix A vectors in
+      64-hex anchors; SQL `2.4` uses unified no-suffix `pgp_key_id`,
+      `pgp_key_status`, `pgp_verify*` and `pgp_sign*` names that detect
+      V4/V6 key packets, select 40/64-hex anchors to match, reject V5 keys
+      and mixed V4/V6 keyrings, and keep the same six status/reason codes;
+      future v6 stages stay within SQL `2.4` and use unified names with no
+      `_v6` suffix), fixed the Ed25519/X25519 minimum plus Ed448/X448 and the
+      stage ordering; committed deterministic rPGP 0.22.1 fixtures in
+      `tests/v6/generated/` (protected, direct-key-only, signing subkey,
+      detached signatures) and RFC 9580 Appendix A vectors in
       `tests/v6/rfc9580/`; documented regeneration and attribution in
       `tests/v6/README.md` (linked from `tests/keys/README.md`). `sq` was not
       installed locally, so RFC vectors provide the independent corpus and
-      Sequoia cross-checks remain in Stages 2–3. Frozen SQL scripts untouched.
+      Sequoia cross-checks remain optional. Frozen SQL scripts untouched.
 - [x] Stage 1: read-only v6 parsing and lifecycle evaluation in
       `src/pgp/key.rs`/`src/pgp/sign.rs` alongside untouched V4 paths; 32-byte
       fingerprints, high-64-bit key IDs, Ed25519/X25519 + Ed448/X448,
@@ -810,17 +811,17 @@ rather than RFC 9580 v6, so v6 interop is limited to Sequoia/rPGP/OpenPGP.js.
       direct-key self-signatures, optional UID/subkey bindings, fail-closed
       designated-revoker/foreign-revocation handling and strict 64-hex v6
       anchors. Unified SQL 2.4 `pgp_key_id`/`pgp_key_status` dispatch between
-      V4 and V6, reject V5 and mixed V4/V6 keyrings, validate anchors before
-      version rejects, and add no SQL functions: frozen `sql/pgcrypto--2.3.sql`
-      has 62 functions and generated `sql/pgcrypto--2.3--2.4.sql` contains
-      only two `CREATE OR REPLACE FUNCTION` rebinds to the unified wrappers;
-      `pgcrypto.control` defaulted to `2.4` at Stage 1 (now `2.6`). Added
-      deterministic v6 lifecycle,
+      V4 and V6, reject V5 and mixed V4/V6 keyrings, and validate anchors
+      before version rejects. Frozen `sql/pgcrypto--2.3.sql` has 62 functions
+      and generated `sql/pgcrypto--2.3--2.4.sql` rebinds the unified
+      key-inspection, verification and signing functions in place (ten
+      `CREATE OR REPLACE FUNCTION` statements, no added functions);
+      `pgcrypto.control` defaults to `2.4`. Added deterministic v6 lifecycle,
       revocation, SHA-384 and foreign-revocation fixtures, unit and `pg_test`
-      coverage, `fuzz/fuzz_targets/key_status_v6.rs` plus seeds, upgraded
+      coverage, `fuzz/fuzz_targets/key_status_v6.rs` plus seeds, and upgraded
       install/upgrade/package/release checks and docs. Frozen `2.0`–`2.3`
       contracts remain unchanged, V4-only, and reject V6 keys/64-hex anchors.
-- [x] Stage 2: unified lifecycle-aware v6 signature verification in SQL 2.5
+- [x] Stage 2: unified lifecycle-aware v6 signature verification in SQL 2.4
       through the same `pgp_verify*` names (no `_v6` suffix, no lifecycle-blind
       v6 API): V4/V6 dispatch from the key packet version, strict 40/64-hex
       version-matched trust anchors with existing error precedence, salted V6
@@ -830,13 +831,10 @@ rather than RFC 9580 v6, so v6 interop is limited to Sequoia/rPGP/OpenPGP.js.
       unsupported V6 revocations. Added deterministic rPGP fixtures (14
       detached V6 signatures and 7 inline-signed messages), RFC 9580 Appendix
       A.7 coverage, unit and `pg_test` suites, unified fuzz coverage, and SQL
-      2.5 upgrade/package/release checks. Frozen `sql/pgcrypto--2.4.sql` and
-      `pgcrypto--2.4--2.5.sql` (four `CREATE OR REPLACE` verification rebinds,
-      62 functions) preserve strict V4 verification for `2.0`–`2.4`, and
-      `pgcrypto.control` defaulted to `2.5` after Stage 2 (now `2.6`).
-      Sequoia `sq` cross-checks remain an optional follow-up because `sq` is
-      unavailable locally.
-- [x] Stage 3: unified V4/V6 signing in SQL 2.6 through the same
+      2.4 upgrade/package/release checks. Frozen `2.0`–`2.3` verification
+      remains strict V4 with 40-hex anchors. Sequoia `sq` cross-checks remain
+      an optional follow-up because `sq` is unavailable locally.
+- [x] Stage 3: unified V4/V6 signing in SQL 2.4 through the same
       lifecycle-aware `pgp_sign*` / `pgp_sign_detached*` names (no `_v6`
       suffix, no lifecycle-blind v6 API): V4/V6 dispatch from the key packet
       version, V6 binding/flag/expiry/revocation validation and fail-closed
@@ -845,26 +843,25 @@ rather than RFC 9580 v6, so v6 interop is limited to Sequoia/rPGP/OpenPGP.js.
       key-only keys and V6 signing subkeys with verified bindings/embedded
       back-signatures, SHA-256/SHA-384/SHA-512 digest rules (Ed448 requires
       SHA-512), V5/mixed-key rejection and salted non-deterministic signatures.
-      Frozen `sql/pgcrypto--2.4.sql` stays V4-only for verification/signing,
-      `pgcrypto--2.4--2.5.sql` adds only four verification rebinds, and
-      generated `pgcrypto--2.5--2.6.sql` adds only four signing rebinds (62
-      functions); `pgcrypto.control` defaults to `2.6` and no `2.5` base script
-      is shipped. Added protected Ed448 and protected signing-subkey fixtures,
-      unit and `pg_test` coverage, and updated upgrade/package/release checks
-      and docs. Sequoia `sq` cross-checks remain an optional follow-up because
-      `sq` is unavailable locally.
+      Frozen `2.0`–`2.3` signing stays V4-only and rejects V6 keys as
+      `Corrupt key packet`; the ten in-place rebinds in
+      `pgcrypto--2.3--2.4.sql` keep the catalogue at 62 functions, and
+      `pgcrypto.control` defaults to `2.4`. Added protected Ed448 and
+      protected signing-subkey fixtures, unit and `pg_test` coverage, and
+      updated upgrade/package/release checks and docs. Sequoia `sq`
+      cross-checks remain an optional follow-up because `sq` is unavailable
+      locally.
 - [ ] Stage 4: PKESK v6, SKESK v6, SEIPDv2 with AEAD/HKDF; preserve V4 and
       contrib-compatible encryption byte-for-byte; dedicated fuzz/soak tests;
-      use unified SQL names with no `_v6` suffix.
+      use unified SQL names with no `_v6` suffix within SQL 2.4.
 - [ ] Stage 5: remaining protected v6 secret-key hardening/zeroization beyond
       the signing unlock path delivered in Stage 3.
 - [ ] Stage 6: full v4 differential regression on PG 15–19, v6 vectors/interop,
-      docs, package upgrade tests and release of the additive SQL version(s).
+      docs, package upgrade tests and release readiness for SQL 2.4.
 - Priority: deferred until after PostgreSQL 20 support unless there is
-  concrete demand for v6 interop; ship read-only parsing/status before
-  verification/signing, and treat v6 encryption as a separate high-risk stage.
-  RFC 9980 post-quantum algorithms are a separate effort, not part of this
-  plan.
+  concrete demand for v6 interop; treat v6 encryption as a separate high-risk
+  stage. RFC 9980 post-quantum algorithms are a separate effort, not part of
+  this plan.
 
 ## Cross-version verification
 
@@ -892,12 +889,12 @@ rather than RFC 9580 v6, so v6 interop is limited to Sequoia/rPGP/OpenPGP.js.
 - [x] M7: SQL install/upgrade scripts (`pgcrypto--1.3`, `--1.4`, `--1.4--2.0`), docs
 - [x] M8: contrib regression parity — GUC, `debug=1` notices, RSA session-key error
 - [ ] PG20 support after pgrx adds it (expected 2027)
-- [ ] RFC 9580 v6 support: staged additive plan in `docs/rfc9580-v6.md`;
-      Stages 0–3 (SQL 2.4 read-only key inspection, SQL 2.5 unified V4/V6
-      verification and SQL 2.6 unified V4/V6 signing including protected V6
-      secret-key handling for signing) are complete; Stages 4–6 (encryption,
-      remaining protected-key hardening/zeroization and release hardening) are
-      deferred until after PG20 unless concrete v6 interop demand appears
+- [ ] RFC 9580 v6 support: staged plan in `docs/rfc9580-v6.md`;
+      Stages 0–3 (SQL 2.4 unified V4/V6 key inspection, verification and
+      signing including protected V6 secret-key handling for signing) are
+      complete; Stages 4–6 (encryption, remaining protected-key
+      hardening/zeroization and release hardening) remain deferred within
+      SQL 2.4 until after PG20 unless concrete v6 interop demand appears
 
 ## Upstream / blockers
 

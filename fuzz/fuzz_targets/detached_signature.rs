@@ -17,7 +17,7 @@ fuzz_target!(|signature: &[u8]| {
     let _ = pgcrypto::fuzz::parse_detached_signature(signature);
     pgcrypto::fuzz::verify_detached(V4_DATA, signature, ED25519_PUB);
 
-    // SQL 2.5+ unified verification over V4 and V6 keys.
+    // SQL 2.4+ unified verification over V4 and V6 keys.
     pgcrypto::fuzz::verify_detached_unified(
         V4_DATA,
         signature,

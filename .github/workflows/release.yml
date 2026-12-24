@@ -111,7 +111,8 @@ jobs:
             pgcrypto--2.1.sql pgcrypto--2.1--2.2.sql \
             pgcrypto--2.2.sql pgcrypto--2.2--2.3.sql \
             pgcrypto--2.3.sql pgcrypto--2.3--2.4.sql pgcrypto--2.4.sql \
-            pgcrypto--2.4--2.5.sql pgcrypto--2.5.sql; do
+            pgcrypto--2.4--2.5.sql pgcrypto--2.5--2.6.sql \
+            pgcrypto--2.6.sql; do
             grep -q "usr/share/postgresql/${{ matrix.pg }}/extension/$name\$" \
               "$RUNNER_TEMP/deb-files.txt"
             grep -q "/usr/pgsql-${{ matrix.pg }}/share/extension/$name\$" \
@@ -139,7 +140,7 @@ jobs:
             "$pg_bin/psql" -X -v ON_ERROR_STOP=1 -d postgres -v repo_root="$PWD" <<'SQL'
           CREATE EXTENSION pgcrypto;
 
-          SELECT (extversion = '2.5')::int AS ok
+          SELECT (extversion = '2.6')::int AS ok
           FROM pg_extension WHERE extname = 'pgcrypto' \gset
           \if :ok
           \else
@@ -243,6 +244,43 @@ jobs:
             pg_read_binary_file(:'repo_root' || '/tests/v6/generated/ed25519-x25519-v6.pub.gpg'),
             timestamptz '2026-01-01 00:00:00+00',
             ARRAY['D5DE8F51FE9FFD829FFA436F008FE0A8C0B0528E670FECDCB5F1C9B67BE9324D']) \gset
+          \if :ok
+          \else
+            SELECT 1 / 0;
+          \endif
+
+          SELECT (pgp_verify_bytea(
+            pg_read_binary_file(:'repo_root' || '/tests/v6/generated/signed-ed25519-v6.msg'),
+            pg_read_binary_file(:'repo_root' || '/tests/v6/generated/ed25519-x25519-v6.pub.gpg'),
+            timestamptz '2026-01-01 00:00:00+00',
+            ARRAY['D5DE8F51FE9FFD829FFA436F008FE0A8C0B0528E670FECDCB5F1C9B67BE9324D'])
+            = pg_read_binary_file(:'repo_root' || '/tests/v6/generated/message.txt'))::int AS ok \gset
+          \if :ok
+          \else
+            SELECT 1 / 0;
+          \endif
+
+          SELECT (pgp_verify_bytea(
+            pgp_sign_bytea('v6 smoke'::bytea,
+              pg_read_binary_file(:'repo_root' || '/tests/v6/generated/ed25519-x25519-v6.sec.gpg'),
+              '', '', timestamptz '2026-01-01 00:00:00+00'),
+            pg_read_binary_file(:'repo_root' || '/tests/v6/generated/ed25519-x25519-v6.pub.gpg'),
+            now() + interval '1 hour',
+            ARRAY['D5DE8F51FE9FFD829FFA436F008FE0A8C0B0528E670FECDCB5F1C9B67BE9324D'])
+            = 'v6 smoke'::bytea)::int AS ok \gset
+          \if :ok
+          \else
+            SELECT 1 / 0;
+          \endif
+
+          SELECT (pgp_verify_detached_bytea(
+            'protected v6 smoke'::bytea,
+            pgp_sign_detached_bytea('protected v6 smoke'::bytea,
+              pg_read_binary_file(:'repo_root' || '/tests/v6/generated/ed25519-x25519-v6-protected.sec.gpg'),
+              'secret', '', timestamptz '2026-01-01 00:00:00+00'),
+            pg_read_binary_file(:'repo_root' || '/tests/v6/generated/ed25519-x25519-v6-protected.pub.gpg'),
+            now() + interval '1 hour',
+            ARRAY['0A9448FBC447D9FABDA3914792BDC7F2E51EFD3641ABD9630809F63BB0503EBA']))::int AS ok \gset
           \if :ok
           \else
             SELECT 1 / 0;
@@ -380,6 +418,18 @@ jobs:
                 RAISE EXCEPTION 'unexpected frozen SQL 2.4 V6 verification error %: %', state, msg;
               END IF;
             END;
+            BEGIN
+              PERFORM pgp_sign_bytea(
+                'frozen 2.4'::bytea,
+                pg_read_binary_file(current_setting('app.repo_root') || '/tests/v6/generated/ed25519-x25519-v6.sec.gpg'),
+                '', '', timestamptz '2026-01-01 00:00:00+00');
+              RAISE EXCEPTION 'frozen SQL 2.4 accepted V6 signing';
+            EXCEPTION WHEN OTHERS THEN
+              GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT, state = RETURNED_SQLSTATE;
+              IF state <> '39000' OR msg <> 'Corrupt key packet' THEN
+                RAISE EXCEPTION 'unexpected frozen SQL 2.4 V6 signing error %: %', state, msg;
+              END IF;
+            END;
           END $do$;
 
           ALTER EXTENSION pgcrypto UPDATE TO '2.5';
@@ -416,6 +466,54 @@ jobs:
             timestamptz '2026-01-01 00:00:00+00',
             ARRAY['D5DE8F51FE9FFD829FFA436F008FE0A8C0B0528E670FECDCB5F1C9B67BE9324D'])
             = pg_read_binary_file(:'repo_root' || '/tests/v6/generated/message.txt'))::int AS ok \gset
+          \if :ok
+          \else
+            SELECT 1 / 0;
+          \endif
+
+          DO $do$ DECLARE msg text; state text; BEGIN
+            BEGIN
+              PERFORM pgp_sign_bytea(
+                'frozen 2.5'::bytea,
+                pg_read_binary_file(current_setting('app.repo_root') || '/tests/v6/generated/ed25519-x25519-v6.sec.gpg'),
+                '', '', timestamptz '2026-01-01 00:00:00+00');
+              RAISE EXCEPTION 'frozen SQL 2.5 accepted V6 signing';
+            EXCEPTION WHEN OTHERS THEN
+              GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT, state = RETURNED_SQLSTATE;
+              IF state <> '39000' OR msg <> 'Corrupt key packet' THEN
+                RAISE EXCEPTION 'unexpected frozen SQL 2.5 V6 signing error %: %', state, msg;
+              END IF;
+            END;
+          END $do$;
+
+          ALTER EXTENSION pgcrypto UPDATE TO '2.6';
+
+          SELECT (extversion = '2.6')::int AS ok
+          FROM pg_extension WHERE extname = 'pgcrypto' \gset
+          \if :ok
+          \else
+            SELECT 1 / 0;
+          \endif
+
+          SELECT (count(*) = 62)::int AS ok
+          FROM pg_depend d JOIN pg_proc p ON p.oid = d.objid
+          WHERE d.classid = 'pg_proc'::regclass
+            AND d.refclassid = 'pg_extension'::regclass
+            AND d.deptype = 'e'
+            AND d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pgcrypto') \gset
+          \if :ok
+          \else
+            SELECT 1 / 0;
+          \endif
+
+          SELECT (pgp_verify_bytea(
+            pgp_sign_bytea('v6 upgraded'::bytea,
+              pg_read_binary_file(:'repo_root' || '/tests/v6/generated/ed25519-x25519-v6.sec.gpg'),
+              '', '', timestamptz '2026-01-01 00:00:00+00'),
+            pg_read_binary_file(:'repo_root' || '/tests/v6/generated/ed25519-x25519-v6.pub.gpg'),
+            now() + interval '1 hour',
+            ARRAY['D5DE8F51FE9FFD829FFA436F008FE0A8C0B0528E670FECDCB5F1C9B67BE9324D'])
+            = 'v6 upgraded'::bytea)::int AS ok \gset
           \if :ok
           \else
             SELECT 1 / 0;
@@ -628,6 +726,28 @@ jobs:
             timestamptz '2026-01-01 00:00:00+00',
             ARRAY['D5DE8F51FE9FFD829FFA436F008FE0A8C0B0528E670FECDCB5F1C9B67BE9324D'])
             = pg_read_binary_file(:'repo_root' || '/tests/v6/generated/message.txt'))::int AS ok \gset
+          \if :ok
+          \else
+            SELECT 1 / 0;
+          \endif
+
+          ALTER EXTENSION pgcrypto UPDATE TO '2.6';
+
+          SELECT (extversion = '2.6')::int AS ok
+          FROM pg_extension WHERE extname = 'pgcrypto' \gset
+          \if :ok
+          \else
+            SELECT 1 / 0;
+          \endif
+
+          SELECT (pgp_verify_bytea(
+            pgp_sign_bytea('v6 from 2.0'::bytea,
+              pg_read_binary_file(:'repo_root' || '/tests/v6/generated/ed25519-x25519-v6.sec.gpg'),
+              '', '', timestamptz '2026-01-01 00:00:00+00'),
+            pg_read_binary_file(:'repo_root' || '/tests/v6/generated/ed25519-x25519-v6.pub.gpg'),
+            now() + interval '1 hour',
+            ARRAY['D5DE8F51FE9FFD829FFA436F008FE0A8C0B0528E670FECDCB5F1C9B67BE9324D'])
+            = 'v6 from 2.0'::bytea)::int AS ok \gset
           \if :ok
           \else
             SELECT 1 / 0;

@@ -2,15 +2,16 @@
 # Test the extension's install and upgrade path for the older versions.
 #
 #   * CREATE EXTENSION pgcrypto VERSION '1.3' -> ALTER EXTENSION ... UPDATE TO
-#     '2.5' (through 1.3--1.4--2.0--2.1--2.2--2.3--2.4--2.5), like a database
-#     restored from an old contrib installation
-#   * CREATE EXTENSION pgcrypto VERSION '1.4' -> update to 2.5
-#   * CREATE EXTENSION pgcrypto VERSION '2.0' -> update through 2.1/2.2/2.3/2.4 to 2.5
-#   * CREATE EXTENSION pgcrypto VERSION '2.1' -> update through 2.2/2.3/2.4 to 2.5
-#   * CREATE EXTENSION pgcrypto VERSION '2.2' -> update through 2.3/2.4 to 2.5
-#   * CREATE EXTENSION pgcrypto VERSION '2.3' -> update through 2.4 to 2.5
-#   * CREATE EXTENSION pgcrypto VERSION '2.4' (frozen V4 verification) -> update to 2.5
-#   * the catalogue after each path is identical to a fresh 2.5 install
+#     '2.6' (through 1.3--1.4--2.0--2.1--2.2--2.3--2.4--2.5--2.6), like a
+#     database restored from an old contrib installation
+#   * CREATE EXTENSION pgcrypto VERSION '1.4' -> update to 2.6
+#   * CREATE EXTENSION pgcrypto VERSION '2.0' -> update through 2.1/2.2/2.3/2.4/2.5 to 2.6
+#   * CREATE EXTENSION pgcrypto VERSION '2.1' -> update through 2.2/2.3/2.4/2.5 to 2.6
+#   * CREATE EXTENSION pgcrypto VERSION '2.2' -> update through 2.3/2.4/2.5 to 2.6
+#   * CREATE EXTENSION pgcrypto VERSION '2.3' -> update through 2.4/2.5 to 2.6
+#   * CREATE EXTENSION pgcrypto VERSION '2.4' (frozen V4 verification) -> update
+#     through 2.5 (frozen V4-only signing) to 2.6
+#   * the catalogue after each path is identical to a fresh 2.6 install
 #
 # Prerequisites:
 #   * a running PostgreSQL with the extension installed; use
@@ -79,10 +80,14 @@ catalogue() { # db
 }
 
 v6_pub_hex=$(od -An -tx1 -v "$root/tests/v6/generated/ed25519-x25519-v6.pub.gpg" | tr -d ' \n')
+v6_sec_hex=$(od -An -tx1 -v "$root/tests/v6/generated/ed25519-x25519-v6.sec.gpg" | tr -d ' \n')
+v6_protected_pub_hex=$(od -An -tx1 -v "$root/tests/v6/generated/ed25519-x25519-v6-protected.pub.gpg" | tr -d ' \n')
+v6_protected_sec_hex=$(od -An -tx1 -v "$root/tests/v6/generated/ed25519-x25519-v6-protected.sec.gpg" | tr -d ' \n')
 v6_signed_hex=$(od -An -tx1 -v "$root/tests/v6/generated/signed-ed25519-v6.msg" | tr -d ' \n')
 v6_detached_hex=$(od -An -tx1 -v "$root/tests/v6/generated/detached-ed25519-v6.sig" | tr -d ' \n')
 v6_payload_hex=$(od -An -tx1 -v "$root/tests/v6/generated/message.txt" | tr -d ' \n')
 v6_fpr=D5DE8F51FE9FFD829FFA436F008FE0A8C0B0528E670FECDCB5F1C9B67BE9324D
+v6_protected_fpr=0A9448FBC447D9FABDA3914792BDC7F2E51EFD3641ABD9630809F63BB0503EBA
 v6_t0="timestamptz '2026-01-01 00:00:00+00'"
 control_pub_hex=$(od -An -tx1 -v "$root/tests/keys/lifecycle-control.pub.gpg" | tr -d ' \n')
 lifecycle_signed_hex=$(od -An -tx1 -v "$root/tests/keys/lifecycle-control.bin" | tr -d ' \n')
@@ -164,12 +169,12 @@ SQL
 
 assert_key_bindings() { # db version
     local db=$1 version=$2 expected_id expected_status
-    if [[ $version == 2.4 || $version == 2.5 ]]; then
+    if [[ $version == 2.4 || $version == 2.5 || $version == 2.6 ]]; then
         expected_id=pgp_key_id_unified_wrapper
     else
         expected_id=pgp_key_id_wrapper
     fi
-    if [[ $version == 2.4 || $version == 2.5 ]]; then
+    if [[ $version == 2.4 || $version == 2.5 || $version == 2.6 ]]; then
         expected_status=pgp_key_status_unified_wrapper
     else
         expected_status=pgp_key_status_wrapper
@@ -182,7 +187,7 @@ assert_key_bindings() { # db version
           AND p.pronamespace = (SELECT extnamespace FROM pg_extension WHERE extname = 'pgcrypto')
           AND p.proname = 'pgp_key_id' AND p.pronargs = 1") == "$expected_id" ]] \
         || fail "$db: pgp_key_id is not bound to $expected_id at SQL $version"
-    if [[ $version == 2.3 || $version == 2.4 || $version == 2.5 ]]; then
+    if [[ $version == 2.3 || $version == 2.4 || $version == 2.5 || $version == 2.6 ]]; then
         [[ $(scalar "$db" "
             SELECT p.prosrc FROM pg_proc p
             JOIN pg_depend d ON d.objid = p.oid AND d.classid = 'pg_proc'::regclass
@@ -198,7 +203,7 @@ assert_key_bindings() { # db version
 
 assert_verify_bindings() { # db version
     local db=$1 version=$2 suffix
-    if [[ $version == 2.5 ]]; then
+    if [[ $version == 2.5 || $version == 2.6 ]]; then
         suffix=_unified_at_wrapper
     elif [[ $version == 2.2 || $version == 2.3 || $version == 2.4 ]]; then
         suffix=_at_wrapper
@@ -244,7 +249,7 @@ assert_verify_bindings() { # db version
             || fail "$db: pgp_verify_detached_bytea(..., timestamptz, text[]) is not bound to pgp_verify_detached_bytea$suffix at SQL $version"
     fi
     # The lifecycle-blind overloads stay on the V4-only wrapper in every
-    # version, including SQL 2.5 (there is no lifecycle-blind V6 API).
+    # version, including SQL 2.6 (there is no lifecycle-blind V6 API).
     [[ $(scalar "$db" "
         SELECT p.prosrc FROM pg_proc p
         JOIN pg_depend d ON d.objid = p.oid AND d.classid = 'pg_proc'::regclass
@@ -351,6 +356,186 @@ END
 SQL
 }
 
+assert_sign_bindings() { # db version (2.1-2.6)
+    local db=$1 version=$2 suffix spec proname args wrapper expected
+    if [[ $version == 2.6 ]]; then
+        suffix=_unified_at_wrapper
+    else
+        suffix=_at_wrapper
+    fi
+    for spec in \
+        "pgp_sign|text, bytea, text, text, timestamp with time zone" \
+        "pgp_sign_bytea|bytea, bytea, text, text, timestamp with time zone" \
+        "pgp_sign_detached|text, bytea, text, text, timestamp with time zone" \
+        "pgp_sign_detached_bytea|bytea, bytea, text, text, timestamp with time zone"; do
+        IFS='|' read -r proname args <<<"$spec"
+        if [[ $version != 2.1 ]]; then
+            expected="$proname$suffix"
+            [[ $(scalar "$db" "
+                SELECT p.prosrc FROM pg_proc p
+                JOIN pg_depend d ON d.objid = p.oid AND d.classid = 'pg_proc'::regclass
+                WHERE d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pgcrypto')
+                  AND d.refclassid = 'pg_extension'::regclass AND d.deptype = 'e'
+                  AND p.pronamespace = (SELECT extnamespace FROM pg_extension WHERE extname = 'pgcrypto')
+                  AND p.proname = '$proname'
+                  AND pg_get_function_identity_arguments(p.oid) = '$args'") == "$expected" ]] \
+                || fail "$db: $proname($args) is not bound to $expected at SQL $version"
+        fi
+    done
+    # The lifecycle-blind 2.1 signing overloads stay V4-only in every version,
+    # including SQL 2.6 (there is no lifecycle-blind V6 signing API).
+    for spec in \
+        "pgp_sign|text, bytea|pgp_sign_wrapper" \
+        "pgp_sign|text, bytea, text|pgp_sign_password_wrapper" \
+        "pgp_sign|text, bytea, text, text|pgp_sign_options_wrapper" \
+        "pgp_sign_bytea|bytea, bytea|pgp_sign_bytea_wrapper" \
+        "pgp_sign_bytea|bytea, bytea, text|pgp_sign_bytea_password_wrapper" \
+        "pgp_sign_bytea|bytea, bytea, text, text|pgp_sign_bytea_options_wrapper" \
+        "pgp_sign_detached|text, bytea|pgp_sign_detached_wrapper" \
+        "pgp_sign_detached|text, bytea, text|pgp_sign_detached_password_wrapper" \
+        "pgp_sign_detached|text, bytea, text, text|pgp_sign_detached_options_wrapper" \
+        "pgp_sign_detached_bytea|bytea, bytea|pgp_sign_detached_bytea_wrapper" \
+        "pgp_sign_detached_bytea|bytea, bytea, text|pgp_sign_detached_bytea_password_wrapper" \
+        "pgp_sign_detached_bytea|bytea, bytea, text, text|pgp_sign_detached_bytea_options_wrapper"; do
+        IFS='|' read -r proname args wrapper <<<"$spec"
+        [[ $(scalar "$db" "
+            SELECT p.prosrc FROM pg_proc p
+            JOIN pg_depend d ON d.objid = p.oid AND d.classid = 'pg_proc'::regclass
+            WHERE d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pgcrypto')
+              AND d.refclassid = 'pg_extension'::regclass AND d.deptype = 'e'
+              AND p.pronamespace = (SELECT extnamespace FROM pg_extension WHERE extname = 'pgcrypto')
+              AND p.proname = '$proname'
+              AND pg_get_function_identity_arguments(p.oid) = '$args'") == "$wrapper" ]] \
+            || fail "$db: lifecycle-blind $proname($args) is not bound to $wrapper at SQL $version"
+    done
+    [[ $(count_functions "$db" "AND p.proname IN ('pgp_sign_v6', 'pgp_sign_bytea_v6', 'pgp_sign_detached_v6', 'pgp_sign_detached_bytea_v6')") == 0 ]] \
+        || fail "$db: unexpected _v6 SQL signing functions at SQL $version"
+    if [[ $version == 2.6 ]]; then
+        [[ $(count_functions "$db" "AND p.proname IN ('pgp_sign', 'pgp_sign_bytea', 'pgp_sign_detached', 'pgp_sign_detached_bytea') AND p.prosrc LIKE '%_unified_at_wrapper'") == 4 ]] \
+            || fail "$db: SQL 2.6 should bind exactly four unified lifecycle-aware signing functions"
+    fi
+}
+
+assert_frozen_signing_v4_only() { # db version (2.1-2.5)
+    local db=$1 version=$2
+    "${psql[@]}" -d "$db" >/dev/null <<SQL
+DO \$check\$
+DECLARE msg text; state text;
+BEGIN
+    BEGIN
+        PERFORM pgp_sign('frozen'::text, decode('$v6_sec_hex', 'hex'));
+        RAISE EXCEPTION 'frozen lifecycle-blind pgp_sign accepted a V6 key';
+    EXCEPTION WHEN OTHERS THEN
+        GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT, state = RETURNED_SQLSTATE;
+        IF state <> '39000' OR msg <> 'Corrupt key packet' THEN
+            RAISE EXCEPTION 'unexpected frozen V6 signing error %: %', state, msg;
+        END IF;
+    END;
+END
+\$check\$;
+SQL
+    if [[ $version != 2.1 ]]; then
+        "${psql[@]}" -d "$db" >/dev/null <<SQL
+DO \$check\$
+DECLARE msg text; state text;
+BEGIN
+    BEGIN
+        PERFORM pgp_sign(
+            'frozen'::text,
+            decode('$v6_sec_hex', 'hex'),
+            ''::text,
+            ''::text,
+            $v6_t0);
+        RAISE EXCEPTION 'frozen lifecycle-aware pgp_sign accepted a V6 key';
+    EXCEPTION WHEN OTHERS THEN
+        GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT, state = RETURNED_SQLSTATE;
+        IF state <> '39000' OR msg <> 'Corrupt key packet' THEN
+            RAISE EXCEPTION 'unexpected frozen lifecycle V6 signing error %: %', state, msg;
+        END IF;
+    END;
+    BEGIN
+        PERFORM pgp_sign_detached_bytea(
+            decode('$v6_payload_hex', 'hex'),
+            decode('$v6_sec_hex', 'hex'),
+            ''::text,
+            ''::text,
+            $v6_t0);
+        RAISE EXCEPTION 'frozen lifecycle-aware pgp_sign_detached_bytea accepted a V6 key';
+    EXCEPTION WHEN OTHERS THEN
+        GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT, state = RETURNED_SQLSTATE;
+        IF state <> '39000' OR msg <> 'Corrupt key packet' THEN
+            RAISE EXCEPTION 'unexpected frozen detached V6 signing error %: %', state, msg;
+        END IF;
+    END;
+END
+\$check\$;
+SQL
+    fi
+}
+
+assert_unified_v6_signing() { # db
+    local db=$1
+    "${psql[@]}" -d "$db" >/dev/null <<SQL
+DO \$check\$
+DECLARE payload bytea := convert_to('v6 unified signing', 'UTF8');
+    message bytea;
+    detached bytea;
+    detached_again bytea;
+    verified bytea;
+    ok boolean;
+BEGIN
+    message := pgp_sign_bytea(
+        payload,
+        decode('$v6_sec_hex', 'hex'),
+        ''::text,
+        ''::text,
+        $v6_t0);
+    verified := pgp_verify_bytea(
+        message,
+        decode('$v6_pub_hex', 'hex'),
+        now() + interval '1 hour',
+        ARRAY['$v6_fpr']);
+    IF verified <> payload THEN
+        RAISE EXCEPTION 'unified V6 inline signing returned unexpected payload';
+    END IF;
+    detached := pgp_sign_detached_bytea(
+        payload,
+        decode('$v6_protected_sec_hex', 'hex'),
+        'secret'::text,
+        ''::text,
+        $v6_t0);
+    detached_again := pgp_sign_detached_bytea(
+        payload,
+        decode('$v6_protected_sec_hex', 'hex'),
+        'secret'::text,
+        ''::text,
+        $v6_t0);
+    IF detached = detached_again THEN
+        RAISE EXCEPTION 'unified V6 detached signatures must use fresh salts';
+    END IF;
+    ok := pgp_verify_detached_bytea(
+        payload,
+        detached,
+        decode('$v6_protected_pub_hex', 'hex'),
+        now() + interval '1 hour',
+        ARRAY['$v6_protected_fpr']);
+    IF NOT ok THEN
+        RAISE EXCEPTION 'unified V6 protected detached signature failed verification';
+    END IF;
+    ok := pgp_verify_detached_bytea(
+        payload,
+        detached_again,
+        decode('$v6_protected_pub_hex', 'hex'),
+        now() + interval '1 hour',
+        ARRAY['$v6_protected_fpr']);
+    IF NOT ok THEN
+        RAISE EXCEPTION 'second unified V6 protected detached signature failed verification';
+    END IF;
+END
+\$check\$;
+SQL
+}
+
 for db in pgcrypto_upgrade_13 pgcrypto_upgrade_14 pgcrypto_upgrade_20 pgcrypto_upgrade_21 pgcrypto_upgrade_22 pgcrypto_upgrade_23 pgcrypto_upgrade_24 pgcrypto_upgrade_fresh; do
     run postgres "DROP DATABASE IF EXISTS $db" 2>/dev/null
     run postgres "CREATE DATABASE $db"
@@ -367,7 +552,8 @@ assert_legacy_v4_only pgcrypto_upgrade_13
     ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad ]] \
     || fail "digest() does not work at version 1.3"
 
-# Chained upgrade 1.3 -> 1.4 -> 2.0 -> 2.1 -> 2.2 -> 2.3 -> 2.4 -> 2.5.
+# Chained upgrade 1.3 -> 1.4 -> 2.0 -> 2.1 -> 2.2 -> 2.3 -> 2.4 -> 2.5 -> 2.6.
+# First stop at frozen 2.5 to check V4-only signing, then upgrade to 2.6.
 run pgcrypto_upgrade_13 "ALTER EXTENSION pgcrypto UPDATE TO '2.5'"
 check_version pgcrypto_upgrade_13 2.5
 [[ $(count_functions pgcrypto_upgrade_13 "AND p.proname = 'fips_mode'") == 1 ]] \
@@ -376,10 +562,22 @@ check_version pgcrypto_upgrade_13 2.5
     || fail "pgp_key_status() is missing after the 1.3 -> 2.5 upgrade"
 assert_key_bindings pgcrypto_upgrade_13 2.5
 assert_verify_bindings pgcrypto_upgrade_13 2.5
+assert_sign_bindings pgcrypto_upgrade_13 2.5
 assert_unified_key_inspection pgcrypto_upgrade_13
 assert_unified_v6_verification pgcrypto_upgrade_13
+assert_frozen_signing_v4_only pgcrypto_upgrade_13 2.5
+run pgcrypto_upgrade_13 "ALTER EXTENSION pgcrypto UPDATE TO '2.6'"
+check_version pgcrypto_upgrade_13 2.6
+assert_key_bindings pgcrypto_upgrade_13 2.6
+assert_verify_bindings pgcrypto_upgrade_13 2.6
+assert_sign_bindings pgcrypto_upgrade_13 2.6
+assert_unified_key_inspection pgcrypto_upgrade_13
+assert_unified_v6_verification pgcrypto_upgrade_13
+assert_unified_v6_signing pgcrypto_upgrade_13
+[[ $(count_functions pgcrypto_upgrade_13) == 62 ]] \
+    || fail "2.6 should have exactly 62 functions after the 1.3 -> 2.6 upgrade"
 
-# 1.4 already has fips_mode(); update through 2.0, 2.1, 2.2, 2.3, 2.4 to 2.5.
+# 1.4 already has fips_mode(); update through 2.0, 2.1, 2.2, 2.3, 2.4, 2.5 to 2.6.
 run pgcrypto_upgrade_14 "CREATE EXTENSION pgcrypto VERSION '1.4'"
 check_version pgcrypto_upgrade_14 1.4
 assert_key_bindings pgcrypto_upgrade_14 1.4
@@ -390,12 +588,22 @@ run pgcrypto_upgrade_14 "ALTER EXTENSION pgcrypto UPDATE TO '2.5'"
 check_version pgcrypto_upgrade_14 2.5
 assert_key_bindings pgcrypto_upgrade_14 2.5
 assert_verify_bindings pgcrypto_upgrade_14 2.5
+assert_sign_bindings pgcrypto_upgrade_14 2.5
 assert_unified_v6_verification pgcrypto_upgrade_14
+assert_frozen_signing_v4_only pgcrypto_upgrade_14 2.5
+run pgcrypto_upgrade_14 "ALTER EXTENSION pgcrypto UPDATE TO '2.6'"
+check_version pgcrypto_upgrade_14 2.6
+assert_key_bindings pgcrypto_upgrade_14 2.6
+assert_verify_bindings pgcrypto_upgrade_14 2.6
+assert_sign_bindings pgcrypto_upgrade_14 2.6
+assert_unified_v6_verification pgcrypto_upgrade_14
+assert_unified_v6_signing pgcrypto_upgrade_14
 
 # 2.0 is frozen and can be installed directly; 2.0--2.1 adds the signing API,
 # 2.1--2.2 adds the lifecycle-aware overloads, 2.2--2.3 adds key status,
 # 2.3--2.4 rebinds pgp_key_id/pgp_key_status to the unified V4/V6 wrappers,
-# and 2.4--2.5 rebinds the four lifecycle-aware verification overloads.
+# 2.4--2.5 rebinds the four lifecycle-aware verification overloads, and
+# 2.5--2.6 rebinds the four lifecycle-aware signing overloads.
 run pgcrypto_upgrade_20 "CREATE EXTENSION pgcrypto VERSION '2.0'"
 check_version pgcrypto_upgrade_20 2.0
 assert_key_bindings pgcrypto_upgrade_20 2.0
@@ -406,7 +614,9 @@ run pgcrypto_upgrade_20 "ALTER EXTENSION pgcrypto UPDATE TO '2.1'"
 check_version pgcrypto_upgrade_20 2.1
 assert_key_bindings pgcrypto_upgrade_20 2.1
 assert_verify_bindings pgcrypto_upgrade_20 2.1
+assert_sign_bindings pgcrypto_upgrade_20 2.1
 assert_frozen_verification_v4_only pgcrypto_upgrade_20 2.1
+assert_frozen_signing_v4_only pgcrypto_upgrade_20 2.1
 [[ $(count_functions pgcrypto_upgrade_20) == 53 ]] \
     || fail "2.1 should have exactly 53 functions"
 [[ $(count_functions pgcrypto_upgrade_20 "AND p.proname LIKE 'pgp_sign%'") == 12 ]] \
@@ -415,7 +625,9 @@ run pgcrypto_upgrade_20 "ALTER EXTENSION pgcrypto UPDATE TO '2.2'"
 check_version pgcrypto_upgrade_20 2.2
 assert_key_bindings pgcrypto_upgrade_20 2.2
 assert_verify_bindings pgcrypto_upgrade_20 2.2
+assert_sign_bindings pgcrypto_upgrade_20 2.2
 assert_frozen_verification_v4_only pgcrypto_upgrade_20 2.2
+assert_frozen_signing_v4_only pgcrypto_upgrade_20 2.2
 [[ $(count_functions pgcrypto_upgrade_20) == 61 ]] \
     || fail "2.2 should have exactly 61 functions"
 [[ $(count_functions pgcrypto_upgrade_20 "AND p.proname = 'pgp_key_status'") == 0 ]] \
@@ -424,41 +636,60 @@ run pgcrypto_upgrade_20 "ALTER EXTENSION pgcrypto UPDATE TO '2.3'"
 check_version pgcrypto_upgrade_20 2.3
 assert_key_bindings pgcrypto_upgrade_20 2.3
 assert_verify_bindings pgcrypto_upgrade_20 2.3
+assert_sign_bindings pgcrypto_upgrade_20 2.3
 assert_legacy_v4_only pgcrypto_upgrade_20
 assert_legacy_status_v4_only pgcrypto_upgrade_20
 assert_frozen_verification_v4_only pgcrypto_upgrade_20 2.3
+assert_frozen_signing_v4_only pgcrypto_upgrade_20 2.3
 [[ $(count_functions pgcrypto_upgrade_20) == 62 ]] \
     || fail "2.3 should have exactly 62 functions"
 run pgcrypto_upgrade_20 "ALTER EXTENSION pgcrypto UPDATE TO '2.4'"
 check_version pgcrypto_upgrade_20 2.4
 assert_key_bindings pgcrypto_upgrade_20 2.4
 assert_verify_bindings pgcrypto_upgrade_20 2.4
+assert_sign_bindings pgcrypto_upgrade_20 2.4
 assert_unified_key_inspection pgcrypto_upgrade_20
 assert_frozen_verification_v4_only pgcrypto_upgrade_20 2.4
+assert_frozen_signing_v4_only pgcrypto_upgrade_20 2.4
 [[ $(count_functions pgcrypto_upgrade_20) == 62 ]] \
     || fail "2.4 should have exactly 62 functions after the 2.3 -> 2.4 upgrade"
 run pgcrypto_upgrade_20 "ALTER EXTENSION pgcrypto UPDATE TO '2.5'"
 check_version pgcrypto_upgrade_20 2.5
 assert_key_bindings pgcrypto_upgrade_20 2.5
 assert_verify_bindings pgcrypto_upgrade_20 2.5
+assert_sign_bindings pgcrypto_upgrade_20 2.5
 assert_unified_v6_verification pgcrypto_upgrade_20
+assert_frozen_signing_v4_only pgcrypto_upgrade_20 2.5
 [[ $(count_functions pgcrypto_upgrade_20) == 62 ]] \
     || fail "2.5 should have exactly 62 functions after the 2.4 -> 2.5 upgrade"
+run pgcrypto_upgrade_20 "ALTER EXTENSION pgcrypto UPDATE TO '2.6'"
+check_version pgcrypto_upgrade_20 2.6
+assert_key_bindings pgcrypto_upgrade_20 2.6
+assert_verify_bindings pgcrypto_upgrade_20 2.6
+assert_sign_bindings pgcrypto_upgrade_20 2.6
+assert_unified_v6_verification pgcrypto_upgrade_20
+assert_unified_v6_signing pgcrypto_upgrade_20
+[[ $(count_functions pgcrypto_upgrade_20) == 62 ]] \
+    || fail "2.6 should have exactly 62 functions after the 2.5 -> 2.6 upgrade"
 
-# 2.1 can be installed directly and upgraded through 2.2/2.3/2.4 to 2.5.
+# 2.1 can be installed directly and upgraded through 2.2/2.3/2.4/2.5 to 2.6.
 run pgcrypto_upgrade_21 "CREATE EXTENSION pgcrypto VERSION '2.1'"
 check_version pgcrypto_upgrade_21 2.1
 assert_key_bindings pgcrypto_upgrade_21 2.1
 assert_verify_bindings pgcrypto_upgrade_21 2.1
+assert_sign_bindings pgcrypto_upgrade_21 2.1
 assert_legacy_v4_only pgcrypto_upgrade_21
 assert_frozen_verification_v4_only pgcrypto_upgrade_21 2.1
+assert_frozen_signing_v4_only pgcrypto_upgrade_21 2.1
 [[ $(count_functions pgcrypto_upgrade_21) == 53 ]] \
     || fail "2.1 should have exactly 53 functions"
 run pgcrypto_upgrade_21 "ALTER EXTENSION pgcrypto UPDATE TO '2.2'"
 check_version pgcrypto_upgrade_21 2.2
 assert_key_bindings pgcrypto_upgrade_21 2.2
 assert_verify_bindings pgcrypto_upgrade_21 2.2
+assert_sign_bindings pgcrypto_upgrade_21 2.2
 assert_frozen_verification_v4_only pgcrypto_upgrade_21 2.2
+assert_frozen_signing_v4_only pgcrypto_upgrade_21 2.2
 [[ $(count_functions pgcrypto_upgrade_21) == 61 ]] \
     || fail "2.2 should have exactly 61 functions after the 2.1 -> 2.2 upgrade"
 [[ $(count_functions pgcrypto_upgrade_21 "AND p.proname LIKE 'pgp_verify%'") == 8 ]] \
@@ -467,40 +698,59 @@ run pgcrypto_upgrade_21 "ALTER EXTENSION pgcrypto UPDATE TO '2.3'"
 check_version pgcrypto_upgrade_21 2.3
 assert_key_bindings pgcrypto_upgrade_21 2.3
 assert_verify_bindings pgcrypto_upgrade_21 2.3
+assert_sign_bindings pgcrypto_upgrade_21 2.3
 assert_legacy_status_v4_only pgcrypto_upgrade_21
 assert_frozen_verification_v4_only pgcrypto_upgrade_21 2.3
+assert_frozen_signing_v4_only pgcrypto_upgrade_21 2.3
 [[ $(count_functions pgcrypto_upgrade_21) == 62 ]] \
     || fail "2.3 should have exactly 62 functions after the 2.2 -> 2.3 upgrade"
 run pgcrypto_upgrade_21 "ALTER EXTENSION pgcrypto UPDATE TO '2.4'"
 check_version pgcrypto_upgrade_21 2.4
 assert_key_bindings pgcrypto_upgrade_21 2.4
 assert_verify_bindings pgcrypto_upgrade_21 2.4
+assert_sign_bindings pgcrypto_upgrade_21 2.4
 assert_frozen_verification_v4_only pgcrypto_upgrade_21 2.4
+assert_frozen_signing_v4_only pgcrypto_upgrade_21 2.4
 [[ $(count_functions pgcrypto_upgrade_21) == 62 ]] \
     || fail "2.4 should have exactly 62 functions after the 2.3 -> 2.4 upgrade"
 run pgcrypto_upgrade_21 "ALTER EXTENSION pgcrypto UPDATE TO '2.5'"
 check_version pgcrypto_upgrade_21 2.5
 assert_key_bindings pgcrypto_upgrade_21 2.5
 assert_verify_bindings pgcrypto_upgrade_21 2.5
+assert_sign_bindings pgcrypto_upgrade_21 2.5
 assert_unified_v6_verification pgcrypto_upgrade_21
+assert_frozen_signing_v4_only pgcrypto_upgrade_21 2.5
 [[ $(count_functions pgcrypto_upgrade_21) == 62 ]] \
     || fail "2.5 should have exactly 62 functions after the 2.4 -> 2.5 upgrade"
+run pgcrypto_upgrade_21 "ALTER EXTENSION pgcrypto UPDATE TO '2.6'"
+check_version pgcrypto_upgrade_21 2.6
+assert_key_bindings pgcrypto_upgrade_21 2.6
+assert_verify_bindings pgcrypto_upgrade_21 2.6
+assert_sign_bindings pgcrypto_upgrade_21 2.6
+assert_unified_v6_verification pgcrypto_upgrade_21
+assert_unified_v6_signing pgcrypto_upgrade_21
+[[ $(count_functions pgcrypto_upgrade_21) == 62 ]] \
+    || fail "2.6 should have exactly 62 functions after the 2.5 -> 2.6 upgrade"
 
-# 2.2 can be installed directly and upgraded via 2.3/2.4 to 2.5.
+# 2.2 can be installed directly and upgraded via 2.3/2.4/2.5 to 2.6.
 run pgcrypto_upgrade_22 "CREATE EXTENSION pgcrypto VERSION '2.2'"
 check_version pgcrypto_upgrade_22 2.2
 assert_key_bindings pgcrypto_upgrade_22 2.2
 assert_verify_bindings pgcrypto_upgrade_22 2.2
+assert_sign_bindings pgcrypto_upgrade_22 2.2
 assert_legacy_v4_only pgcrypto_upgrade_22
 assert_frozen_verification_v4_only pgcrypto_upgrade_22 2.2
+assert_frozen_signing_v4_only pgcrypto_upgrade_22 2.2
 [[ $(count_functions pgcrypto_upgrade_22) == 61 ]] \
     || fail "2.2 should have exactly 61 functions"
 run pgcrypto_upgrade_22 "ALTER EXTENSION pgcrypto UPDATE TO '2.3'"
 check_version pgcrypto_upgrade_22 2.3
 assert_key_bindings pgcrypto_upgrade_22 2.3
 assert_verify_bindings pgcrypto_upgrade_22 2.3
+assert_sign_bindings pgcrypto_upgrade_22 2.3
 assert_legacy_status_v4_only pgcrypto_upgrade_22
 assert_frozen_verification_v4_only pgcrypto_upgrade_22 2.3
+assert_frozen_signing_v4_only pgcrypto_upgrade_22 2.3
 [[ $(count_functions pgcrypto_upgrade_22) == 62 ]] \
     || fail "2.3 should have exactly 62 functions after the 2.2 -> 2.3 upgrade"
 [[ $(count_functions pgcrypto_upgrade_22 "AND p.proname = 'pgp_key_status'") == 1 ]] \
@@ -509,25 +759,40 @@ run pgcrypto_upgrade_22 "ALTER EXTENSION pgcrypto UPDATE TO '2.4'"
 check_version pgcrypto_upgrade_22 2.4
 assert_key_bindings pgcrypto_upgrade_22 2.4
 assert_verify_bindings pgcrypto_upgrade_22 2.4
+assert_sign_bindings pgcrypto_upgrade_22 2.4
 assert_frozen_verification_v4_only pgcrypto_upgrade_22 2.4
+assert_frozen_signing_v4_only pgcrypto_upgrade_22 2.4
 [[ $(count_functions pgcrypto_upgrade_22) == 62 ]] \
     || fail "2.4 should have exactly 62 functions after the 2.2 -> 2.4 upgrade"
 run pgcrypto_upgrade_22 "ALTER EXTENSION pgcrypto UPDATE TO '2.5'"
 check_version pgcrypto_upgrade_22 2.5
 assert_key_bindings pgcrypto_upgrade_22 2.5
 assert_verify_bindings pgcrypto_upgrade_22 2.5
+assert_sign_bindings pgcrypto_upgrade_22 2.5
 assert_unified_v6_verification pgcrypto_upgrade_22
+assert_frozen_signing_v4_only pgcrypto_upgrade_22 2.5
 [[ $(count_functions pgcrypto_upgrade_22) == 62 ]] \
     || fail "2.5 should have exactly 62 functions after the 2.2 -> 2.5 upgrade"
+run pgcrypto_upgrade_22 "ALTER EXTENSION pgcrypto UPDATE TO '2.6'"
+check_version pgcrypto_upgrade_22 2.6
+assert_key_bindings pgcrypto_upgrade_22 2.6
+assert_verify_bindings pgcrypto_upgrade_22 2.6
+assert_sign_bindings pgcrypto_upgrade_22 2.6
+assert_unified_v6_verification pgcrypto_upgrade_22
+assert_unified_v6_signing pgcrypto_upgrade_22
+[[ $(count_functions pgcrypto_upgrade_22) == 62 ]] \
+    || fail "2.6 should have exactly 62 functions after the 2.5 -> 2.6 upgrade"
 
-# 2.3 is frozen V4 and upgrades through 2.4 to 2.5.
+# 2.3 is frozen V4 and upgrades through 2.4/2.5 to 2.6.
 run pgcrypto_upgrade_23 "CREATE EXTENSION pgcrypto VERSION '2.3'"
 check_version pgcrypto_upgrade_23 2.3
 assert_key_bindings pgcrypto_upgrade_23 2.3
 assert_verify_bindings pgcrypto_upgrade_23 2.3
+assert_sign_bindings pgcrypto_upgrade_23 2.3
 assert_legacy_v4_only pgcrypto_upgrade_23
 assert_legacy_status_v4_only pgcrypto_upgrade_23
 assert_frozen_verification_v4_only pgcrypto_upgrade_23 2.3
+assert_frozen_signing_v4_only pgcrypto_upgrade_23 2.3
 [[ $(count_functions pgcrypto_upgrade_23) == 62 ]] \
     || fail "2.3 should have exactly 62 functions"
 [[ $(count_functions pgcrypto_upgrade_23 "AND p.proname = 'pgp_key_status'") == 1 ]] \
@@ -536,7 +801,9 @@ run pgcrypto_upgrade_23 "ALTER EXTENSION pgcrypto UPDATE TO '2.4'"
 check_version pgcrypto_upgrade_23 2.4
 assert_key_bindings pgcrypto_upgrade_23 2.4
 assert_verify_bindings pgcrypto_upgrade_23 2.4
+assert_sign_bindings pgcrypto_upgrade_23 2.4
 assert_frozen_verification_v4_only pgcrypto_upgrade_23 2.4
+assert_frozen_signing_v4_only pgcrypto_upgrade_23 2.4
 [[ $(count_functions pgcrypto_upgrade_23) == 62 ]] \
     || fail "2.4 should have exactly 62 functions after the 2.3 -> 2.4 upgrade"
 [[ $(count_functions pgcrypto_upgrade_23 "AND p.proname = 'pgp_key_status'") == 1 ]] \
@@ -545,37 +812,65 @@ run pgcrypto_upgrade_23 "ALTER EXTENSION pgcrypto UPDATE TO '2.5'"
 check_version pgcrypto_upgrade_23 2.5
 assert_key_bindings pgcrypto_upgrade_23 2.5
 assert_verify_bindings pgcrypto_upgrade_23 2.5
+assert_sign_bindings pgcrypto_upgrade_23 2.5
 assert_unified_v6_verification pgcrypto_upgrade_23
+assert_frozen_signing_v4_only pgcrypto_upgrade_23 2.5
 [[ $(count_functions pgcrypto_upgrade_23) == 62 ]] \
     || fail "2.5 should have exactly 62 functions after the 2.3 -> 2.5 upgrade"
+run pgcrypto_upgrade_23 "ALTER EXTENSION pgcrypto UPDATE TO '2.6'"
+check_version pgcrypto_upgrade_23 2.6
+assert_key_bindings pgcrypto_upgrade_23 2.6
+assert_verify_bindings pgcrypto_upgrade_23 2.6
+assert_sign_bindings pgcrypto_upgrade_23 2.6
+assert_unified_v6_verification pgcrypto_upgrade_23
+assert_unified_v6_signing pgcrypto_upgrade_23
+[[ $(count_functions pgcrypto_upgrade_23) == 62 ]] \
+    || fail "2.6 should have exactly 62 functions after the 2.5 -> 2.6 upgrade"
 
 # 2.4 is the frozen Stage 1 release: unified key inspection, V4-only
-# verification. It can be installed directly and upgrades to 2.5.
+# verification and signing. It can be installed directly and upgrades to 2.5
+# (still V4-only signing) and then 2.6 (unified signing).
 run pgcrypto_upgrade_24 "CREATE EXTENSION pgcrypto VERSION '2.4'"
 check_version pgcrypto_upgrade_24 2.4
 assert_key_bindings pgcrypto_upgrade_24 2.4
 assert_verify_bindings pgcrypto_upgrade_24 2.4
+assert_sign_bindings pgcrypto_upgrade_24 2.4
 assert_unified_key_inspection pgcrypto_upgrade_24
 assert_frozen_verification_v4_only pgcrypto_upgrade_24 2.4
+assert_frozen_signing_v4_only pgcrypto_upgrade_24 2.4
 [[ $(count_functions pgcrypto_upgrade_24) == 62 ]] \
     || fail "2.4 should have exactly 62 functions"
 run pgcrypto_upgrade_24 "ALTER EXTENSION pgcrypto UPDATE TO '2.5'"
 check_version pgcrypto_upgrade_24 2.5
 assert_key_bindings pgcrypto_upgrade_24 2.5
 assert_verify_bindings pgcrypto_upgrade_24 2.5
+assert_sign_bindings pgcrypto_upgrade_24 2.5
 assert_unified_key_inspection pgcrypto_upgrade_24
 assert_unified_v6_verification pgcrypto_upgrade_24
+assert_frozen_signing_v4_only pgcrypto_upgrade_24 2.5
 [[ $(count_functions pgcrypto_upgrade_24) == 62 ]] \
     || fail "2.5 should have exactly 62 functions after the 2.4 -> 2.5 upgrade"
+run pgcrypto_upgrade_24 "ALTER EXTENSION pgcrypto UPDATE TO '2.6'"
+check_version pgcrypto_upgrade_24 2.6
+assert_key_bindings pgcrypto_upgrade_24 2.6
+assert_verify_bindings pgcrypto_upgrade_24 2.6
+assert_sign_bindings pgcrypto_upgrade_24 2.6
+assert_unified_key_inspection pgcrypto_upgrade_24
+assert_unified_v6_verification pgcrypto_upgrade_24
+assert_unified_v6_signing pgcrypto_upgrade_24
+[[ $(count_functions pgcrypto_upgrade_24) == 62 ]] \
+    || fail "2.6 should have exactly 62 functions after the 2.5 -> 2.6 upgrade"
 
 run pgcrypto_upgrade_fresh "CREATE EXTENSION pgcrypto"
-check_version pgcrypto_upgrade_fresh 2.5
-assert_key_bindings pgcrypto_upgrade_fresh 2.5
-assert_verify_bindings pgcrypto_upgrade_fresh 2.5
+check_version pgcrypto_upgrade_fresh 2.6
+assert_key_bindings pgcrypto_upgrade_fresh 2.6
+assert_verify_bindings pgcrypto_upgrade_fresh 2.6
+assert_sign_bindings pgcrypto_upgrade_fresh 2.6
 assert_unified_key_inspection pgcrypto_upgrade_fresh
 assert_unified_v6_verification pgcrypto_upgrade_fresh
+assert_unified_v6_signing pgcrypto_upgrade_fresh
 [[ $(count_functions pgcrypto_upgrade_fresh) == 62 ]] \
-    || fail "fresh 2.5 install should have exactly 62 functions"
+    || fail "fresh 2.6 install should have exactly 62 functions"
 
 catalogue pgcrypto_upgrade_fresh >"$tmp/fresh"
 catalogue pgcrypto_upgrade_13 >"$tmp/from13"
@@ -593,6 +888,6 @@ diff -u "$tmp/fresh" "$tmp/from22" || fail "catalogue differs after the 2.2 upgr
 diff -u "$tmp/fresh" "$tmp/from23" || fail "catalogue differs after the 2.3 upgrade"
 diff -u "$tmp/fresh" "$tmp/from24" || fail "catalogue differs after the 2.4 upgrade"
 [[ $(wc -l <"$tmp/fresh") == 62 ]] \
-    || fail "fresh 2.5 install has $(wc -l <"$tmp/fresh") functions, expected 62"
+    || fail "fresh 2.6 install has $(wc -l <"$tmp/fresh") functions, expected 62"
 
-echo "NOTICE:  upgrade path verified: 1.3 -> 2.5, 1.4 -> 2.5, 2.0 -> 2.5, 2.1 -> 2.5, 2.2 -> 2.5, 2.3 -> 2.5, 2.4 -> 2.5, catalogue identical ($(wc -l <"$tmp/fresh") functions)"
+echo "NOTICE:  upgrade path verified: 1.3 -> 2.6, 1.4 -> 2.6, 2.0 -> 2.6, 2.1 -> 2.6, 2.2 -> 2.6, 2.3 -> 2.6, 2.4 -> 2.6, catalogue identical ($(wc -l <"$tmp/fresh") functions)"

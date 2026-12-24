@@ -1,14 +1,16 @@
-# Lifecycle and trust cookbook (SQL 2.2, 2.3, 2.4 and 2.5)
+# Lifecycle and trust cookbook (SQL 2.2, 2.3, 2.4, 2.5 and 2.6)
 
 SQL 2.2 adds explicit-time, caller-supplied trust policy to signing and
 verification, SQL 2.3 adds `pgp_key_status()` for read-only lifecycle
 introspection, SQL 2.4 upgrades `pgp_key_id()` and `pgp_key_status()` in place
-to detect RFC 9580 v6 key blocks automatically, and SQL 2.5 upgrades the four
+to detect RFC 9580 v6 key blocks automatically, SQL 2.5 upgrades the four
 lifecycle-aware `pgp_verify*` overloads in place to verify V4 and V6 signed
-messages and detached signatures. This cookbook shows runnable examples for the
-`pgp_key_status()` workflow using the deterministic GnuPG fixtures in
-`tests/keys/`, plus the same unified functions over the fixtures in
-`tests/v6/`:
+messages and detached signatures, and SQL 2.6 upgrades the four
+lifecycle-aware `pgp_sign*` / `pgp_sign_detached*` overloads in place to sign
+with V4 and V6 keys (including protected V6 secret keys). This cookbook shows
+runnable examples for the `pgp_key_status()` workflow using the deterministic
+GnuPG fixtures in `tests/keys/`, plus the same unified functions over the
+fixtures in `tests/v6/`:
 
 - **SQL 2.2**: verify and sign with `at_time timestamptz` and
   `trust_anchors text[]`, enforce expiration and revocation boundaries, and
@@ -21,8 +23,11 @@ messages and detached signatures. This cookbook shows runnable examples for the
   apply.
 - **SQL 2.5**: verify V4 and v6 signed messages and detached signatures through
   the same lifecycle-aware `pgp_verify*` names, with explicit `at_time` and
-  version-matched (40-hex V4 or 64-hex V6) trust anchors; v6 signing remains
-  deferred.
+  version-matched (40-hex V4 or 64-hex V6) trust anchors.
+- **SQL 2.6**: sign with V4 and v6 keys through the same lifecycle-aware
+  `pgp_sign*` / `pgp_sign_detached*` names, including protected Ed25519/Ed448
+  v6 keys, direct-key-only keys and signing subkeys; v6 signatures are salted
+  and non-deterministic, and frozen SQL 2.0–2.5 signing stays V4-only.
 
 The complete API contract and error table are in
 [docs/signing.md](signing.md); the fixture generation commands and fingerprints
@@ -33,8 +38,9 @@ enforcement mechanism.
 ## Prerequisites and fixture setup
 
 The cookbook assumes PostgreSQL with the Rust `pgcrypto` extension installed at
-SQL version **2.5** (which includes all SQL 2.2 overloads, `pgp_key_status()`,
-unified V4/V6 key inspection and unified V4/V6 lifecycle-aware verification).
+SQL version **2.6** (which includes all SQL 2.2 overloads, `pgp_key_status()`,
+unified V4/V6 key inspection, unified V4/V6 lifecycle-aware verification and
+unified V4/V6 lifecycle-aware signing).
 Start `psql` in the
 repository checkout and run:
 
@@ -46,8 +52,8 @@ psql -d postgres
 \set fixture_root '/path/to/pgcrypto-rs/tests/keys'
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
--- Expected: 2.5. If an older extension is already installed, run:
--- ALTER EXTENSION pgcrypto UPDATE TO '2.5';
+-- Expected: 2.6. If an older extension is already installed, run:
+-- ALTER EXTENSION pgcrypto UPDATE TO '2.6';
 SELECT extversion FROM pg_extension WHERE extname = 'pgcrypto';
 
 CREATE TEMP TABLE cookbook_keys AS
@@ -561,9 +567,52 @@ V4 (`Malformed trust anchor "<value>"`, `Key is not trusted`, `Key has
 expired`/`revoked`, `Unsupported signature`). Because V6 signatures are salted
 and non-deterministic, verify fixed vectors rather than comparing fresh raw
 signature bytes. See [docs/rfc9580-v6.md](rfc9580-v6.md) and
-[tests/v6/README.md](../tests/v6/README.md) for fingerprints, timestamps and
-the deferred Stages 3–6 (v6 signing, encryption, protected secret keys and
-release hardening).
+[tests/v6/README.md](../tests/v6/README.md) for fingerprints and timestamps.
+
+### V6 signing (SQL 2.6)
+
+SQL 2.6 keeps the same lifecycle-aware `pgp_sign*` / `pgp_sign_detached*`
+signatures and binds those four overloads to unified V4/V6 wrappers. The key
+packet version selects the V4 or V6 parser and lifecycle/binding rules at
+`at_time`; V5 keys fail with `Only V4 and V6 key packets are supported` and
+mixed V4/V6 keyrings with `Cannot mix V4 and V6 keys in one keyring`. Frozen
+SQL 2.0–2.5 signing remains V4-only and rejects V6 keys as `Corrupt key
+packet` even after the shared library is upgraded.
+
+V6 signing supports unprotected and protected Ed25519/Ed448 secret keys,
+direct-key-only keys and signing subkeys. Protected fixtures use the passphrase
+`secret`. For example, sign with the protected Ed448 fixture and verify the
+result with SQL 2.5+ unified verification:
+
+```sql
+WITH signed AS (
+    SELECT pgp_sign(
+               'protected V6 Ed448 signing',
+               pg_read_binary_file('/path/to/pgcrypto-rs/tests/v6/generated/ed448-x448-v6-protected.sec.gpg'),
+               'secret', '', timestamptz '2026-01-01 00:00:00+00'
+           ) AS message
+)
+SELECT pgp_verify(
+           message,
+           pg_read_binary_file('/path/to/pgcrypto-rs/tests/v6/generated/ed448-x448-v6-protected.pub.gpg'),
+           now() + interval '1 minute',
+           ARRAY['59193EC14644E434B33E62D7F1CAB128B0191354CE24B6E965D0C8BE5AB15E9A']
+       ) AS verified_payload
+FROM signed;
+```
+
+The `_bytea` and detached variants have the same five-argument shape
+(`data, key, password, options, at_time`). `options` keeps the
+`digest-algo=sha256|sha384|sha512` grammar: Ed25519 defaults to SHA-256, Ed448
+defaults to SHA-512 and rejects SHA-256/SHA-384. `at_time` is a lifecycle
+selection/check time only, not a signature creation timestamp, so verify at or
+after the actual signing time. Protected keys distinguish missing passwords
+(`Need password for secret key`), wrong passwords (`Wrong password for secret
+key`), unsupported ciphers (`Unsupported cipher algorithm`) and malformed
+protection headers (`Corrupt key packet`). V6 signatures carry fresh random
+salts, so signing the same payload twice produces different bytes; verify them
+rather than comparing raw signature bytes. Stages 4–6 (v6 encryption, remaining
+protected-secret-key hardening and release hardening) remain deferred.
 
 ## 6. Safe authorization checks
 
@@ -579,7 +628,7 @@ For authorization:
    (`pgp_verify*` / `pgp_verify_detached*`) with the correct `at_time` and
    caller-supplied version-matched primary-fingerprint `trust_anchors`. They
    enforce key validity, trust, capability, and cryptographic verification
-   together, raising on failure.
+   together, raising on failure. Use SQL 2.6 for V6 signing.
 2. If you use `pgp_key_status()` to select or preflight a key, require
    `trusted AND valid AND can_sign` (or the needed capability), require the
    expected primary fingerprint, and still verify the actual data/signature
@@ -590,7 +639,7 @@ For authorization:
 4. Do not use the frozen SQL 2.1 verification functions for lifecycle-aware
    authorization: they are intentionally lifecycle-blind and V4-only. Use the
    SQL 2.2/2.5 overloads with explicit time and version-matched trust anchors
-   (SQL 2.5 is required for V6 signatures).
+   (SQL 2.5+ is required for V6 signatures).
 
 A safe preflight plus cryptographic decision for a detached signature:
 
@@ -655,6 +704,7 @@ single `trusted` or `valid` row as permission for another block's signature.
 | SQLSTATE | Message | Trigger |
 | --- | --- | --- |
 | `22023` | `Invalid lifecycle time` | `at_time` is `infinity`, `-infinity` or unrepresentable |
+| `22023` | `Digest algorithm "<digest>" is too weak for <curve>` | V6 Ed448 signing digest is SHA-256 or SHA-384 (only SHA-512 is allowed) |
 | `22023` | `Malformed trust anchor "<value>"` | anchor entry is not 40 hex characters for V4/unknown input (`2.2`/`2.3`, and V4/unknown `2.4`/`2.5`) or not 64 hex characters for V6 input (`2.4` key inspection/`2.5` verification); V5/mixed inputs still validate 40- or 64-hex anchor syntax before the key-version error (a `NULL` element reports `""`) |
 | `39000` | `Key is not trusted` | SQL 2.2 primary fingerprint is not in `trust_anchors` |
 | `39000` | `Key is not yet valid` | `at_time` is before primary or subkey creation |
@@ -666,10 +716,13 @@ single `trusted` or `valid` row as permission for another block's signature.
 | `39000` | `Signature has no creation time` | data signature has no creation-time subpacket |
 | `39000` | `Signature is not yet valid` | signature creation time is after `at_time` |
 | `39000` | `Signature has expired` | signature is at/after creation + signature expiration |
-| `39000` | `Corrupt key packet` | malformed/truncated key block or failed key-binding validation |
-| `39000` | `Unsupported signature` | unsupported signature version/type/hash, V5/mixed key input, or key/signature version mismatch in SQL 2.5 |
-| `39000` | `Only V4 and V6 key packets are supported` | V5 key block passed to unified `pgp_key_id`/`pgp_key_status` (2.4+) or unified verification (2.5) |
-| `39000` | `Cannot mix V4 and V6 keys in one keyring` | mixed V4/V6 keyring passed to unified `pgp_key_id`/`pgp_key_status` (2.4+) or unified verification (2.5) |
+| `39000` | `Corrupt key packet` | malformed/truncated key block, malformed V6 secret-key protection header in SQL 2.6 signing, or failed key-binding validation |
+| `39000` | `Need password for secret key` | SQL 2.6 protected signing key with missing or empty password |
+| `39000` | `Wrong password for secret key` | SQL 2.6 protected signing key with an incorrect password |
+| `39000` | `Unsupported cipher algorithm` | SQL 2.6 protected V6/V4 signing key with an unsupported S2K cipher/AEAD code |
+| `39000` | `Unsupported signature` | unsupported signature version/type/hash, V5/mixed key input, or key/signature version mismatch in SQL 2.5+ verification |
+| `39000` | `Only V4 and V6 key packets are supported` | V5 key block passed to unified `pgp_key_id`/`pgp_key_status` (2.4+), unified verification (2.5+) or unified signing (2.6) |
+| `39000` | `Cannot mix V4 and V6 keys in one keyring` | mixed V4/V6 keyring passed to unified `pgp_key_id`/`pgp_key_status` (2.4+), unified verification (2.5+) or unified signing (2.6) |
 
-See [docs/signing.md](signing.md#errors) for the complete 2.1/2.2/2.3/2.4/2.5
-error table, NULL handling rules and API signatures.
+See [docs/signing.md](signing.md#errors) for the complete
+2.1/2.2/2.3/2.4/2.5/2.6 error table, NULL handling rules and API signatures.

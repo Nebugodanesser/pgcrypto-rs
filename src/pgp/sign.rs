@@ -25,10 +25,10 @@ use zeroize::Zeroizing;
 
 use super::Error;
 use super::key::{
-    ALG_ECDSA, ALG_EDDSA, ALG_RSA_ENCRYPT_SIGN, ALG_RSA_SIGN, KeyFingerprint, KeyVersionProfile,
-    Material, PublicKey, TAG_MARKER, TAG_PUBLIC_KEY, TAG_PUBLIC_SUBKEY, TAG_SECRET_KEY,
-    TAG_SECRET_SUBKEY, TAG_SIGNATURE, TAG_TRUST, TAG_USER_ATTR, TAG_USER_ID, key_version_profile,
-    parse_public, parse_public_v6,
+    ALG_ECDSA, ALG_ED448, ALG_ED25519, ALG_EDDSA, ALG_RSA_ENCRYPT_SIGN, ALG_RSA_SIGN,
+    KeyFingerprint, KeyVersionProfile, Material, PublicKey, TAG_MARKER, TAG_PUBLIC_KEY,
+    TAG_PUBLIC_SUBKEY, TAG_SECRET_KEY, TAG_SECRET_SUBKEY, TAG_SIGNATURE, TAG_TRUST, TAG_USER_ATTR,
+    TAG_USER_ID, key_version_profile, parse_public, parse_public_v6,
 };
 use super::packet::parse_packets;
 
@@ -93,6 +93,7 @@ enum SigningAlgorithm {
     EcdsaP384,
     EcdsaP521,
     Ed25519,
+    Ed448,
 }
 
 impl SigningAlgorithm {
@@ -100,7 +101,7 @@ impl SigningAlgorithm {
         match self {
             Self::Rsa | Self::EcdsaP256 | Self::Ed25519 => HashAlgorithm::Sha256,
             Self::EcdsaP384 => HashAlgorithm::Sha384,
-            Self::EcdsaP521 => HashAlgorithm::Sha512,
+            Self::EcdsaP521 | Self::Ed448 => HashAlgorithm::Sha512,
         }
     }
 
@@ -111,6 +112,7 @@ impl SigningAlgorithm {
             Self::EcdsaP384 => "NIST P-384",
             Self::EcdsaP521 => "NIST P-521",
             Self::Ed25519 => "Ed25519",
+            Self::Ed448 => "Ed448",
         }
     }
 
@@ -118,6 +120,7 @@ impl SigningAlgorithm {
         match self {
             Self::EcdsaP384 => !matches!(digest, HashAlgorithm::Sha256),
             Self::EcdsaP521 => !matches!(digest, HashAlgorithm::Sha256 | HashAlgorithm::Sha384),
+            Self::Ed448 => matches!(digest, HashAlgorithm::Sha512),
             Self::Rsa | Self::EcdsaP256 | Self::Ed25519 => true,
         }
     }
@@ -1351,6 +1354,14 @@ fn signing_algorithm(public: &PublicKey) -> Result<SigningAlgorithm, SignError> 
             }
             _ => Err(SignError::UnsupportedSigningAlgorithm),
         },
+        ALG_ED25519 => match &public.material {
+            Material::Ed25519(_) => Ok(SigningAlgorithm::Ed25519),
+            _ => Err(SignError::UnsupportedSigningAlgorithm),
+        },
+        ALG_ED448 => match &public.material {
+            Material::Ed448(_) => Ok(SigningAlgorithm::Ed448),
+            _ => Err(SignError::UnsupportedSigningAlgorithm),
+        },
         _ => Err(SignError::UnsupportedSigningAlgorithm),
     }
 }
@@ -1438,6 +1449,21 @@ impl SigningKey for SignerKey {
     }
 }
 
+impl SignerKey {
+    /// Unlock a protected V6 key once up front so a wrong password is reported
+    /// as `WrongPassword` instead of a generic signing failure.
+    fn validate_unlock(&self, password: &Password) -> Result<(), SignError> {
+        let result = match self {
+            Self::Primary(key) => key.unlock(password, |_, _| Ok::<(), ::pgp::errors::Error>(())),
+            Self::Subkey(key) => key.unlock(password, |_, _| Ok::<(), ::pgp::errors::Error>(())),
+        };
+        match result {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(SignError::WrongPassword),
+        }
+    }
+}
+
 fn parse_signer_key(packet: &RawKeyPacket) -> Result<SignerKey, SignError> {
     let len = u32::try_from(packet.body.len()).map_err(|_| SignError::CorruptKey)?;
     match packet.tag {
@@ -1492,14 +1518,17 @@ fn select_signing_key_at(block: &RawKeyBlock, at_time: i64) -> Result<&RawKeyPac
     }
 }
 
-fn prepare_signer_with_time(
+fn prepare_signer_version(
     key: &[u8],
     password: Option<&[u8]>,
-    options: Option<&[u8]>,
+    options: &ParsedOptions,
     at_time: Option<i64>,
+    version: KeyPacketVersion,
 ) -> Result<PreparedSigner, SignError> {
-    let options = parse_signing_options(options)?;
-    let blocks = parse_key_blocks(key)?;
+    let blocks = match version {
+        KeyPacketVersion::V4 => parse_key_blocks(key)?,
+        KeyPacketVersion::V6 => parse_key_blocks_v6(key)?,
+    };
     if blocks.len() != 1 {
         return Err(SignError::MultipleKeys);
     }
@@ -1528,22 +1557,68 @@ fn prepare_signer_with_time(
     // Algorithm support is checked before password validation so that an
     // unsupported key always reports that error, even for a protected key.
     let algorithm = signing_algorithm(&selected.public)?;
-    let digest = effective_digest(algorithm, &options)?;
+    let digest = effective_digest(algorithm, options)?;
 
     if !matches!(selected.tag, TAG_SECRET_KEY | TAG_SECRET_SUBKEY) {
         return Err(SignError::ExpectSecretKey);
     }
 
     let password = password.filter(|pw| !pw.is_empty());
-    super::key::validate_secret(&selected.body, password).map_err(map_secret_error)?;
+    let protected = match version {
+        KeyPacketVersion::V4 => {
+            super::key::validate_secret(&selected.body, password).map_err(map_secret_error)?;
+            false
+        }
+        KeyPacketVersion::V6 => {
+            let protection =
+                super::key::validate_v6_secret_header(&selected.body, selected.public.public_len)
+                    .map_err(map_secret_error)?;
+            if protection.is_encrypted() && password.is_none() {
+                return Err(SignError::NeedSecretPassword);
+            }
+            protection.is_encrypted()
+        }
+    };
 
     let signer = parse_signer_key(selected)?;
     let key_password = Password::from(password.unwrap_or(&[]));
+    if protected {
+        signer.validate_unlock(&key_password)?;
+    }
     Ok(PreparedSigner {
         signer,
         password: key_password,
         digest,
     })
+}
+
+fn prepare_signer_with_time(
+    key: &[u8],
+    password: Option<&[u8]>,
+    options: Option<&[u8]>,
+    at_time: Option<i64>,
+) -> Result<PreparedSigner, SignError> {
+    let options = parse_signing_options(options)?;
+    prepare_signer_version(key, password, &options, at_time, KeyPacketVersion::V4)
+}
+
+fn prepare_signer_unified_with_time(
+    key: &[u8],
+    password: Option<&[u8]>,
+    options: Option<&[u8]>,
+    at_time: Option<i64>,
+) -> Result<PreparedSigner, SignError> {
+    let options = parse_signing_options(options)?;
+    match key_version_profile(key) {
+        KeyVersionProfile::V5 => Err(SignError::UnsupportedKeyVersion),
+        KeyVersionProfile::MixedV4V6 => Err(SignError::MixedKeyVersions),
+        KeyVersionProfile::V6 => {
+            prepare_signer_version(key, password, &options, at_time, KeyPacketVersion::V6)
+        }
+        KeyVersionProfile::V4 | KeyVersionProfile::Unknown => {
+            prepare_signer_version(key, password, &options, at_time, KeyPacketVersion::V4)
+        }
+    }
 }
 
 fn prepare_signer(
@@ -1628,6 +1703,36 @@ pub(crate) fn sign_detached_at(
     produce_detached_signature(
         data,
         prepare_signer_with_time(key, password, options, Some(at_time))?,
+    )
+}
+
+/// Unified SQL 2.6 inline signing: dispatch V4 and V6 key packets from the
+/// key version while keeping the V4-only entry points above unchanged.
+pub(crate) fn sign_message_unified_at(
+    data: &[u8],
+    key: &[u8],
+    password: Option<&[u8]>,
+    options: Option<&[u8]>,
+    at_time: i64,
+) -> Result<Vec<u8>, SignError> {
+    produce_signed_message(
+        data,
+        prepare_signer_unified_with_time(key, password, options, Some(at_time))?,
+    )
+}
+
+/// Unified SQL 2.6 detached signing: dispatch V4 and V6 key packets from the
+/// key version while keeping the V4-only entry points above unchanged.
+pub(crate) fn sign_detached_unified_at(
+    data: &[u8],
+    key: &[u8],
+    password: Option<&[u8]>,
+    options: Option<&[u8]>,
+    at_time: i64,
+) -> Result<Vec<u8>, SignError> {
+    produce_detached_signature(
+        data,
+        prepare_signer_unified_with_time(key, password, options, Some(at_time))?,
     )
 }
 
@@ -2155,7 +2260,9 @@ pub(crate) fn fuzz_key_status_v6(key: &[u8], at_time: i64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::packet::write_packet;
     use super::*;
+    use ::pgp::packet::SignatureVersionSpecific;
 
     const ED25519_PRIMARY_PUB: &[u8] = include_bytes!("../../tests/keys/cv25519.pub.gpg");
     const ED25519_PROT_SEC: &[u8] = include_bytes!("../../tests/keys/ed25519-prot.sec.gpg");
@@ -2296,6 +2403,14 @@ mod tests {
         include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-signsub.sec.gpg");
     const V6_ED448_PUB: &[u8] = include_bytes!("../../tests/v6/generated/ed448-x448-v6.pub.gpg");
     const V6_ED448_SEC: &[u8] = include_bytes!("../../tests/v6/generated/ed448-x448-v6.sec.gpg");
+    const V6_PROTECTED_ED448_PUB: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed448-x448-v6-protected.pub.gpg");
+    const V6_PROTECTED_ED448_SEC: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed448-x448-v6-protected.sec.gpg");
+    const V6_SIGNSUB_PROTECTED_PUB: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-signsub-protected.pub.gpg");
+    const V6_SIGNSUB_PROTECTED_SEC: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-signsub-protected.sec.gpg");
     const V6_SHA384_PUB: &[u8] =
         include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-sha384.pub.gpg");
     const V6_SHA384_SEC: &[u8] =
@@ -2346,6 +2461,12 @@ mod tests {
     const V6_ED448_FPR: &str = "7E28DE22CCEABE90999CF636A93E9D2DE2E4E62ADDA7B58B1F4E670A2B2CC314";
     const V6_ED448_SUB_FPR: &str =
         "14679FF4B0E95EFCAC65B1110A042DD230B1410AAFC5FF9C288B814DD5D5059E";
+    const V6_PROTECTED_ED448_FPR: &str =
+        "59193EC14644E434B33E62D7F1CAB128B0191354CE24B6E965D0C8BE5AB15E9A";
+    const V6_SIGNSUB_PROTECTED_FPR: &str =
+        "BE09CFBA4AFFDD1CBE0BC6D0C370C2DCFB9A7418E32078AEEA7CA0D32ECF981C";
+    const V6_SIGNSUB_PROTECTED_SIGN_FPR: &str =
+        "AB86ED6330E7C7D81CDB2F07C6B7DDAB3D08323672FBD3A697FCB5C6468BB00E";
     const V6_RFC_A3_FPR: &str = "CB186C4F0609A697E4D52DFA6C722B0C1F1E27C18A56708F6525EC27BAD9ACC9";
     const V6_RFC_A3_SUB_FPR: &str =
         "12C83F1E706F6308FE151A417743A1F033790E93E9978488D1DB378DA9930885";
@@ -5838,5 +5959,652 @@ mod tests {
             ),
             Err(SignError::MultipleKeys)
         );
+    }
+
+    fn v6_now_plus(seconds: u64) -> i64 {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after Unix epoch")
+            .as_secs() as i64;
+        now + seconds as i64
+    }
+
+    fn signed_signature_config(message: &[u8]) -> ::pgp::packet::SignatureConfig {
+        let packets = parse_packets(message).expect("signed message packets");
+        let signature = packets
+            .iter()
+            .find(|packet| packet.tag == TAG_SIGNATURE)
+            .expect("signature packet");
+        parse_signature(&signature.body)
+            .expect("signature")
+            .config()
+            .expect("signature config")
+            .clone()
+    }
+
+    fn config_salt(config: &::pgp::packet::SignatureConfig) -> Vec<u8> {
+        match &config.version_specific {
+            SignatureVersionSpecific::V6 { salt } => salt.clone(),
+            other => panic!("expected a V6 signature, got {other:?}"),
+        }
+    }
+
+    fn config_issuer_fingerprint(config: &::pgp::packet::SignatureConfig) -> String {
+        let fingerprints = config.issuer_fingerprint();
+        assert_eq!(fingerprints.len(), 1, "one Issuer Fingerprint subpacket");
+        fingerprints[0].to_string().to_ascii_uppercase()
+    }
+
+    fn minimal_key_packet(version: u8) -> Vec<u8> {
+        let mut body = vec![version];
+        body.extend_from_slice(&0u32.to_be_bytes());
+        body.push(27);
+        body.extend_from_slice(&32u32.to_be_bytes());
+        body.extend_from_slice(&[0u8; 32]);
+        let mut packet = vec![0xc0 | 6, body.len() as u8];
+        packet.extend_from_slice(&body);
+        packet
+    }
+
+    fn rewrite_first_v6_secret(key: &[u8], mutate: impl FnOnce(&mut [u8], usize)) -> Vec<u8> {
+        let packets = parse_packets(key).expect("key packets");
+        let mut out = Vec::new();
+        let mut mutate = Some(mutate);
+        for packet in packets {
+            let mut body = packet.body.to_vec();
+            if matches!(packet.tag, TAG_SECRET_KEY | TAG_SECRET_SUBKEY)
+                && let Some(mutate) = mutate.take()
+            {
+                let public = parse_public_v6(&body).expect("v6 public part");
+                mutate(&mut body, public.public_len);
+            }
+            write_packet(&mut out, packet.tag, &body);
+        }
+        assert!(mutate.is_none(), "key has a secret packet");
+        out
+    }
+
+    #[test]
+    fn v6_unified_signing_round_trips_and_uses_salted_v6_packets() {
+        type Case<'a> = (
+            &'a str,
+            &'a [u8],
+            &'a [u8],
+            Option<&'a [u8]>,
+            &'a str,
+            &'a str,
+            HashAlgorithm,
+        );
+        let verify_at = v6_now_plus(60);
+        let cases: &[Case<'_>] = &[
+            (
+                "ed25519",
+                V6_ED25519_SEC,
+                V6_ED25519_PUB,
+                None,
+                V6_ED25519_FPR,
+                V6_ED25519_FPR,
+                HashAlgorithm::Sha256,
+            ),
+            (
+                "protected-ed25519",
+                V6_PROTECTED_SEC,
+                V6_PROTECTED_PUB,
+                Some(b"secret"),
+                V6_PROTECTED_FPR,
+                V6_PROTECTED_FPR,
+                HashAlgorithm::Sha256,
+            ),
+            (
+                "direct",
+                V6_DIRECT_SEC,
+                V6_DIRECT_PUB,
+                None,
+                V6_DIRECT_FPR,
+                V6_DIRECT_FPR,
+                HashAlgorithm::Sha256,
+            ),
+            (
+                "signsub",
+                V6_SIGNSUB_SEC,
+                V6_SIGNSUB_PUB,
+                None,
+                V6_SIGNSUB_SIGN_FPR,
+                V6_SIGNSUB_FPR,
+                HashAlgorithm::Sha256,
+            ),
+            (
+                "ed448",
+                V6_ED448_SEC,
+                V6_ED448_PUB,
+                None,
+                V6_ED448_FPR,
+                V6_ED448_FPR,
+                HashAlgorithm::Sha512,
+            ),
+            (
+                "protected-ed448",
+                V6_PROTECTED_ED448_SEC,
+                V6_PROTECTED_ED448_PUB,
+                Some(b"secret"),
+                V6_PROTECTED_ED448_FPR,
+                V6_PROTECTED_ED448_FPR,
+                HashAlgorithm::Sha512,
+            ),
+            (
+                "protected-signsub",
+                V6_SIGNSUB_PROTECTED_SEC,
+                V6_SIGNSUB_PROTECTED_PUB,
+                Some(b"secret"),
+                V6_SIGNSUB_PROTECTED_SIGN_FPR,
+                V6_SIGNSUB_PROTECTED_FPR,
+                HashAlgorithm::Sha256,
+            ),
+        ];
+
+        for (label, secret, public, password, issuer_fpr, anchor_fpr, digest) in cases {
+            let data = format!("pgcrypto unified v6 signing {label}").into_bytes();
+            let message = sign_message_unified_at(&data, secret, *password, None, V6_T0)
+                .unwrap_or_else(|err| panic!("{label} inline sign: {err:?}"));
+            let detached = sign_detached_unified_at(&data, secret, *password, None, V6_T0)
+                .unwrap_or_else(|err| panic!("{label} detached sign: {err:?}"));
+
+            let inline_config = signed_signature_config(&message);
+            assert_eq!(inline_config.version(), SignatureVersion::V6, "{label}");
+            assert_eq!(inline_config.hash_alg, *digest, "{label}");
+            assert!(!config_salt(&inline_config).is_empty(), "{label}");
+            assert_eq!(
+                config_issuer_fingerprint(&inline_config),
+                *issuer_fpr,
+                "{label}"
+            );
+            assert!(
+                inline_config.issuer_key_id().is_empty(),
+                "{label}: V6 signatures omit the legacy issuer key ID"
+            );
+
+            let detached_sig_config = detached_config(&detached);
+            assert_eq!(detached_sig_config.typ, SignatureType::Binary, "{label}");
+            assert_eq!(
+                detached_sig_config.version(),
+                SignatureVersion::V6,
+                "{label}"
+            );
+            assert_eq!(detached_sig_config.hash_alg, *digest, "{label}");
+            assert!(!config_salt(&detached_sig_config).is_empty(), "{label}");
+            assert_eq!(
+                config_issuer_fingerprint(&detached_sig_config),
+                *issuer_fpr,
+                "{label}"
+            );
+            assert!(
+                detached_sig_config.issuer_key_id().is_empty(),
+                "{label}: V6 signatures omit the legacy issuer key ID"
+            );
+
+            assert_eq!(
+                verify_message_unified(&message, public, verify_at, [Some(*anchor_fpr)])
+                    .unwrap_or_else(|err| panic!("{label} inline verify: {err:?}")),
+                data,
+                "{label}"
+            );
+            assert!(
+                verify_detached_unified(&data, &detached, public, verify_at, [Some(*anchor_fpr)])
+                    .unwrap_or_else(|err| panic!("{label} detached verify: {err:?}")),
+                "{label}"
+            );
+            assert_eq!(
+                verify_detached_unified(
+                    b"different data",
+                    &detached,
+                    public,
+                    verify_at,
+                    [Some(*anchor_fpr)]
+                ),
+                Ok(false),
+                "{label}"
+            );
+
+            // V6 signatures carry a random salt and are non-deterministic, so
+            // each signature has a fresh salt and verifies independently.
+            let detached_again = sign_detached_unified_at(&data, secret, *password, None, V6_T0)
+                .unwrap_or_else(|err| panic!("{label} second detached sign: {err:?}"));
+            let salt_again = config_salt(&detached_config(&detached_again));
+            assert_ne!(config_salt(&detached_sig_config), salt_again, "{label}");
+            assert_ne!(detached, detached_again, "{label}");
+            assert_eq!(
+                verify_detached_unified(
+                    &data,
+                    &detached_again,
+                    public,
+                    verify_at,
+                    [Some(*anchor_fpr)]
+                ),
+                Ok(true),
+                "{label} second detached verify"
+            );
+        }
+    }
+
+    #[test]
+    fn v6_unified_signing_digest_selection_and_ed448_rules() {
+        let verify_at = v6_now_plus(60);
+        for (options, digest) in [
+            ("digest-algo=sha256", HashAlgorithm::Sha256),
+            ("digest-algo=sha384", HashAlgorithm::Sha384),
+            ("digest-algo=sha512", HashAlgorithm::Sha512),
+        ] {
+            let message = sign_message_unified_at(
+                b"ed25519 digest",
+                V6_ED25519_SEC,
+                None,
+                Some(options.as_bytes()),
+                V6_T0,
+            )
+            .expect("ed25519 inline digest");
+            assert_eq!(signed_signature_config(&message).hash_alg, digest);
+            let detached = sign_detached_unified_at(
+                b"ed25519 digest",
+                V6_ED25519_SEC,
+                None,
+                Some(options.as_bytes()),
+                V6_T0,
+            )
+            .expect("ed25519 detached digest");
+            assert_eq!(detached_config(&detached).hash_alg, digest);
+            assert_eq!(
+                verify_detached_unified(
+                    b"ed25519 digest",
+                    &detached,
+                    V6_ED25519_PUB,
+                    verify_at,
+                    [Some(V6_ED25519_FPR)]
+                ),
+                Ok(true),
+                "{options}"
+            );
+        }
+
+        // Ed448 signs only with SHA-512; the default and explicit SHA-512
+        // succeed, while SHA-256 and SHA-384 are rejected before signing.
+        let ed448_default =
+            sign_detached_unified_at(b"ed448 default", V6_ED448_SEC, None, None, V6_T0)
+                .expect("ed448 default digest");
+        assert_eq!(
+            detached_config(&ed448_default).hash_alg,
+            HashAlgorithm::Sha512
+        );
+        let ed448_sha512 = sign_message_unified_at(
+            b"ed448 sha512",
+            V6_ED448_SEC,
+            None,
+            Some(b"digest-algo=sha512"),
+            V6_T0,
+        )
+        .expect("ed448 explicit sha512");
+        assert_eq!(
+            signed_signature_config(&ed448_sha512).hash_alg,
+            HashAlgorithm::Sha512
+        );
+        assert_eq!(
+            verify_message_unified(&ed448_sha512, V6_ED448_PUB, verify_at, [Some(V6_ED448_FPR)])
+                .expect("ed448 sha512 verify"),
+            b"ed448 sha512"
+        );
+        for digest in ["sha256", "sha384"] {
+            let options = format!("digest-algo={digest}");
+            let expected = Err(SignError::DigestTooWeak {
+                digest,
+                curve: "Ed448",
+            });
+            assert_eq!(
+                sign_message_unified_at(
+                    b"ed448 weak",
+                    V6_ED448_SEC,
+                    None,
+                    Some(options.as_bytes()),
+                    V6_T0,
+                ),
+                expected.clone(),
+                "{digest} inline"
+            );
+            assert_eq!(
+                sign_detached_unified_at(
+                    b"ed448 weak",
+                    V6_ED448_SEC,
+                    None,
+                    Some(options.as_bytes()),
+                    V6_T0,
+                ),
+                expected,
+                "{digest} detached"
+            );
+        }
+
+        for (options, expected) in [
+            (
+                "text-mode=1",
+                SignError::UnknownOption("text-mode".to_owned()),
+            ),
+            (
+                "digest-algo=sha1",
+                SignError::UnsupportedDigest("sha1".to_owned()),
+            ),
+            ("digest-algo", SignError::MalformedOptions),
+        ] {
+            assert_eq!(
+                sign_message_unified_at(
+                    b"options",
+                    V6_ED25519_SEC,
+                    None,
+                    Some(options.as_bytes()),
+                    V6_T0,
+                ),
+                Err(expected.clone()),
+                "{options} inline"
+            );
+            assert_eq!(
+                sign_detached_unified_at(
+                    b"options",
+                    V6_ED25519_SEC,
+                    None,
+                    Some(options.as_bytes()),
+                    V6_T0,
+                ),
+                Err(expected),
+                "{options} detached"
+            );
+        }
+    }
+
+    #[test]
+    fn v6_unified_signing_lifecycle_boundaries_and_signing_subkeys() {
+        let data = b"v6 signing lifecycle";
+        let verify_at = v6_now_plus(60);
+
+        // Creation time itself is valid; one second before is not.
+        assert!(sign_message_unified_at(data, V6_ED25519_SEC, None, None, V6_T0).is_ok());
+        assert_eq!(
+            sign_message_unified_at(data, V6_ED25519_SEC, None, None, V6_T0 - 1),
+            Err(SignError::KeyNotYetValid)
+        );
+        assert_eq!(
+            sign_detached_unified_at(data, V6_ED25519_SEC, None, None, V6_T0 - 1),
+            Err(SignError::KeyNotYetValid)
+        );
+
+        // Expiry is checked at the supplied lifecycle time, independent of
+        // the signature creation timestamp stamped by rPGP.
+        let before_expiry = V6_T0 + 3_600;
+        let expired_message =
+            sign_message_unified_at(data, V6_EXPIRED_KEY_SEC, None, None, before_expiry)
+                .expect("sign before expiry");
+        assert_eq!(
+            verify_message_inner(
+                &expired_message,
+                V6_EXPIRED_KEY_PUB,
+                KeyPacketVersion::V6,
+                None
+            )
+            .expect("verify cryptographic signature"),
+            data
+        );
+        let expired_detached =
+            sign_detached_unified_at(data, V6_EXPIRED_KEY_SEC, None, None, before_expiry)
+                .expect("detached sign before expiry");
+        assert_eq!(
+            verify_detached_inner(
+                data,
+                &expired_detached,
+                V6_EXPIRED_KEY_PUB,
+                KeyPacketVersion::V6,
+                None
+            ),
+            Ok(true)
+        );
+        for at_time in [V6_T0 + 86_400, V6_T0 + 86_401] {
+            assert_eq!(
+                sign_message_unified_at(data, V6_EXPIRED_KEY_SEC, None, None, at_time),
+                Err(SignError::KeyExpired),
+                "{at_time}"
+            );
+            assert_eq!(
+                sign_detached_unified_at(data, V6_EXPIRED_KEY_SEC, None, None, at_time),
+                Err(SignError::KeyExpired),
+                "{at_time}"
+            );
+        }
+
+        // Revocation takes effect at its exact creation time.
+        assert!(
+            sign_message_unified_at(data, V6_REVOKED_KEY_SEC, None, None, V6_REVOKED_AT - 1)
+                .is_ok()
+        );
+        assert_eq!(
+            sign_message_unified_at(data, V6_REVOKED_KEY_SEC, None, None, V6_REVOKED_AT),
+            Err(SignError::KeyRevoked)
+        );
+        assert_eq!(
+            sign_detached_unified_at(data, V6_REVOKED_KEY_SEC, None, None, V6_REVOKED_AT),
+            Err(SignError::KeyRevoked)
+        );
+
+        // No active self-signature at T0 and unsupported revocations fail
+        // closed.
+        assert_eq!(
+            sign_message_unified_at(data, V6_NO_SELF_SEC, None, None, V6_T0),
+            Err(SignError::KeyNotValid)
+        );
+        for secret in [V6_DESIGNATED_SEC, V6_FOREIGN_SEC] {
+            assert_eq!(
+                sign_message_unified_at(data, secret, None, None, V6_T0),
+                Err(SignError::UnsupportedRevocation)
+            );
+            assert_eq!(
+                sign_detached_unified_at(data, secret, None, None, V6_T0),
+                Err(SignError::UnsupportedRevocation)
+            );
+        }
+
+        // A cert-only primary with one signing subkey selects that subkey;
+        // the issuer fingerprint identifies the subkey, not the primary.
+        for (secret, public, primary_fpr, signer_fpr, password) in [
+            (
+                V6_SIGNSUB_SEC,
+                V6_SIGNSUB_PUB,
+                V6_SIGNSUB_FPR,
+                V6_SIGNSUB_SIGN_FPR,
+                None,
+            ),
+            (
+                V6_SIGNSUB_PROTECTED_SEC,
+                V6_SIGNSUB_PROTECTED_PUB,
+                V6_SIGNSUB_PROTECTED_FPR,
+                V6_SIGNSUB_PROTECTED_SIGN_FPR,
+                Some(b"secret".as_slice()),
+            ),
+        ] {
+            let message = sign_message_unified_at(data, secret, password, None, V6_T0)
+                .expect("signing-subkey inline sign");
+            let inline_fpr = config_issuer_fingerprint(&signed_signature_config(&message));
+            assert_eq!(inline_fpr, signer_fpr);
+            assert_ne!(inline_fpr, primary_fpr);
+            assert_eq!(
+                verify_message_unified(&message, public, verify_at, [Some(primary_fpr)])
+                    .expect("signing-subkey inline verify"),
+                data
+            );
+
+            let detached = sign_detached_unified_at(data, secret, password, None, V6_T0)
+                .expect("signing-subkey detached sign");
+            let detached_fpr = config_issuer_fingerprint(&detached_config(&detached));
+            assert_eq!(detached_fpr, signer_fpr);
+            assert_ne!(detached_fpr, primary_fpr);
+            assert_eq!(
+                verify_detached_unified(data, &detached, public, verify_at, [Some(primary_fpr)]),
+                Ok(true)
+            );
+        }
+    }
+
+    #[test]
+    fn v6_unified_signing_password_protection_and_version_errors() {
+        let data = b"v6 protected signing";
+        let verify_at = v6_now_plus(60);
+        let protected = [
+            (
+                "ed25519-protected",
+                V6_PROTECTED_SEC,
+                V6_PROTECTED_PUB,
+                V6_PROTECTED_FPR,
+            ),
+            (
+                "ed448-protected",
+                V6_PROTECTED_ED448_SEC,
+                V6_PROTECTED_ED448_PUB,
+                V6_PROTECTED_ED448_FPR,
+            ),
+            (
+                "signsub-protected",
+                V6_SIGNSUB_PROTECTED_SEC,
+                V6_SIGNSUB_PROTECTED_PUB,
+                V6_SIGNSUB_PROTECTED_FPR,
+            ),
+        ];
+        for (label, secret, public, anchor) in protected {
+            for password in [None, Some(b"".as_slice())] {
+                assert_eq!(
+                    sign_message_unified_at(data, secret, password, None, V6_T0),
+                    Err(SignError::NeedSecretPassword),
+                    "{label} inline {password:?}"
+                );
+                assert_eq!(
+                    sign_detached_unified_at(data, secret, password, None, V6_T0),
+                    Err(SignError::NeedSecretPassword),
+                    "{label} detached {password:?}"
+                );
+            }
+            assert_eq!(
+                sign_message_unified_at(data, secret, Some(b"wrong"), None, V6_T0),
+                Err(SignError::WrongPassword),
+                "{label} inline wrong password"
+            );
+            assert_eq!(
+                sign_detached_unified_at(data, secret, Some(b"wrong"), None, V6_T0),
+                Err(SignError::WrongPassword),
+                "{label} detached wrong password"
+            );
+
+            let message = sign_message_unified_at(data, secret, Some(b"secret"), None, V6_T0)
+                .unwrap_or_else(|err| panic!("{label} inline sign: {err:?}"));
+            assert_eq!(
+                verify_message_unified(&message, public, verify_at, [Some(anchor)])
+                    .unwrap_or_else(|err| panic!("{label} inline verify: {err:?}")),
+                data
+            );
+            let detached = sign_detached_unified_at(data, secret, Some(b"secret"), None, V6_T0)
+                .unwrap_or_else(|err| panic!("{label} detached sign: {err:?}"));
+            assert!(
+                verify_detached_unified(data, &detached, public, verify_at, [Some(anchor)])
+                    .unwrap_or_else(|err| panic!("{label} detached verify: {err:?}"))
+            );
+        }
+
+        // Public V6 keys cannot sign.
+        assert_eq!(
+            sign_message_unified_at(data, V6_ED25519_PUB, None, None, V6_T0),
+            Err(SignError::ExpectSecretKey)
+        );
+        assert_eq!(
+            sign_detached_unified_at(data, V6_ED25519_PUB, None, None, V6_T0),
+            Err(SignError::ExpectSecretKey)
+        );
+
+        // Multiple key blocks are rejected before password or signing.
+        let mut multiple = V6_ED25519_SEC.to_vec();
+        multiple.extend_from_slice(V6_PROTECTED_SEC);
+        assert_eq!(
+            sign_message_unified_at(data, &multiple, Some(b"secret"), None, V6_T0),
+            Err(SignError::MultipleKeys)
+        );
+        assert_eq!(
+            sign_detached_unified_at(data, &multiple, Some(b"secret"), None, V6_T0),
+            Err(SignError::MultipleKeys)
+        );
+
+        // V5 keys and mixed V4/V6 keyrings are rejected explicitly, after
+        // option parsing.
+        let v5 = minimal_key_packet(5);
+        let mut mixed = ED25519_SUB_SEC.to_vec();
+        mixed.extend_from_slice(V6_ED25519_SEC);
+        for (key, expected) in [
+            (&v5, SignError::UnsupportedKeyVersion),
+            (&mixed, SignError::MixedKeyVersions),
+        ] {
+            assert_eq!(
+                sign_message_unified_at(data, key, None, None, V6_T0),
+                Err(expected.clone())
+            );
+            assert_eq!(
+                sign_detached_unified_at(data, key, None, None, V6_T0),
+                Err(expected.clone())
+            );
+            assert_eq!(
+                sign_message_unified_at(data, key, None, Some(b"digest-algo=sha1"), V6_T0),
+                Err(SignError::UnsupportedDigest("sha1".to_owned()))
+            );
+            assert_eq!(
+                sign_detached_unified_at(data, key, None, Some(b"text-mode=1"), V6_T0),
+                Err(SignError::UnknownOption("text-mode".to_owned()))
+            );
+        }
+
+        // Header validation maps an invalid cipher/AEAD to UnsupportedCipher
+        // and an inconsistent/truncated protection header to CorruptKey before
+        // the password is checked.
+        let bad_cipher = rewrite_first_v6_secret(V6_PROTECTED_SEC, |body, public_len| {
+            assert_eq!(body[public_len], 0xfd);
+            body[public_len + 2] = 6;
+        });
+        let bad_aead = rewrite_first_v6_secret(V6_PROTECTED_SEC, |body, public_len| {
+            body[public_len + 3] = 99;
+        });
+        let bad_outer_len = rewrite_first_v6_secret(V6_PROTECTED_SEC, |body, public_len| {
+            body[public_len + 1] -= 1;
+        });
+        for (key, expected) in [
+            (&bad_cipher, SignError::UnsupportedCipher),
+            (&bad_aead, SignError::UnsupportedCipher),
+            (&bad_outer_len, SignError::CorruptKey),
+        ] {
+            assert_eq!(
+                sign_message_unified_at(data, key, Some(b"secret"), None, V6_T0),
+                Err(expected.clone())
+            );
+            assert_eq!(
+                sign_detached_unified_at(data, key, Some(b"secret"), None, V6_T0),
+                Err(expected.clone())
+            );
+        }
+
+        // An unprotected V6 key ignores a supplied password and still signs.
+        let message = sign_message_unified_at(data, V6_ED25519_SEC, Some(b"unused"), None, V6_T0)
+            .expect("unprotected key ignores password");
+        assert_eq!(
+            verify_message_unified(&message, V6_ED25519_PUB, verify_at, [Some(V6_ED25519_FPR)])
+                .expect("unprotected verify"),
+            data
+        );
+
+        // The frozen V4-only signing entry points stay V4-only and reject V6
+        // keys even though the unified entry points accept both versions.
+        for result in [
+            sign_message(data, V6_ED25519_SEC, None, None),
+            sign_message_at(data, V6_ED25519_SEC, None, None, V6_T0),
+            sign_detached(data, V6_ED25519_SEC, None, None),
+            sign_detached_at(data, V6_ED25519_SEC, None, None, V6_T0),
+        ] {
+            assert_eq!(result, Err(SignError::CorruptKey));
+        }
     }
 }

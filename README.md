@@ -10,7 +10,7 @@ The extension is deliberately named **`pgcrypto`**: `CREATE EXTENSION pgcrypto`,
 contrib module uses. The long-term goal is a superset of the contrib API,
 including modern hash names and elliptic curves.
 
-> **Extension-only SQL 2.1/2.2/2.3/2.4/2.5 API — not compatible with contrib.**
+> **Extension-only SQL 2.1/2.2/2.3/2.4/2.5/2.6 API — not compatible with contrib.**
 > Release 1.1.0 added OpenPGP signing and verification (`pgp_sign*` /
 > `pgp_verify*`) as extension SQL version **2.1**: Ed25519, RSA
 > (2048/3072/4096) and ECDSA (NIST P-256/P-384/P-521) signed messages and
@@ -24,34 +24,40 @@ including modern hash names and elliptic curves.
 > V6 fingerprints and matching 64-hex trust anchors), and SQL version **2.5**
 > upgrades the four lifecycle-aware `pgp_verify*` overloads in place to verify
 > V4 and V6 signed messages and detached signatures (including salted V6
-> signatures; no lifecycle-blind V6 API). These functions do not exist in
-> contrib `pgcrypto`. A database that uses
+> signatures; no lifecycle-blind V6 API), and SQL version **2.6** upgrades the
+> four lifecycle-aware `pgp_sign*` / `pgp_sign_detached*` overloads in place to
+> sign with V4 and V6 keys (including protected V6 secret keys, direct-key-only
+> keys and signing subkeys; no lifecycle-blind V6 API). These functions do not
+> exist in contrib `pgcrypto`. A database that uses
 > them cannot be downgraded or restored against contrib. The existing `2.0`
 > surface stays frozen and contrib-compatible (37 functions); see
 > [docs/signing.md](docs/signing.md) for the API contract and links to the
 > official PostgreSQL `pgcrypto` documentation, and
 > [docs/rfc9580-v6.md](docs/rfc9580-v6.md) for the staged v6 contract. The
 > [lifecycle and trust cookbook](docs/lifecycle-cookbook.md) has runnable SQL
-> 2.2/2.3/2.4/2.5 examples for expiration, revocation, trust anchors, v6
-> inspection/verification and safe authorization checks.
+> 2.2/2.3/2.4/2.5/2.6 examples for expiration, revocation, trust anchors, v6
+> inspection/verification/signing and safe authorization checks.
 
 ## Status
 
 Current package release: **1.3.0**. The default extension SQL version in
-this tree is **2.5** (the contrib-compatible `2.0` surface, the frozen 2.1
+this tree is **2.6** (the contrib-compatible `2.0` surface, the frozen 2.1
 OpenPGP signing API, the frozen 2.2 lifecycle-aware overloads with explicit
 time and trust anchors, the frozen 2.3 key-status introspection helper, the
-frozen 2.4 `pgp_key_id`/`pgp_key_status` key inspection API, and unified 2.5
-`pgp_verify*` V4/V6 signature verification, 62 functions in total). SQL `2.5`
-adds no functions over `2.4`; it rebinds the four existing lifecycle-aware
-verification overloads to unified V4/V6 wrappers while frozen `2.4` stays
-strict-V4 for verification (its key inspection stays unified). Database `2.0`
+frozen 2.4 `pgp_key_id`/`pgp_key_status` key inspection API, unified 2.5
+`pgp_verify*` V4/V6 signature verification and unified 2.6 `pgp_sign*` /
+`pgp_sign_detached*` V4/V6 signing, 62 functions in total). SQL `2.6` adds no
+functions over `2.4`/`2.5`; it rebinds the four existing lifecycle-aware
+signing overloads to unified V4/V6 wrappers while frozen `2.5` keeps unified
+verification but V4-only signing, and frozen `2.4` stays strict-V4 for
+verification and signing (its key inspection stays unified). Database `2.0`
 remains frozen at the 37-function contrib 1.4 catalogue, `2.1` remains frozen
 at 53 lifecycle-blind functions, `2.2` at 61 functions, `2.3` at 62 functions
 and `2.4` at 62 functions; all are still installable with
 `CREATE EXTENSION pgcrypto VERSION '2.0'` / `'2.1'` / `'2.2'` / `'2.3'` /
-`'2.4'`, and databases created with previous releases upgrade to `2.5` in
-place. See [CHANGELOG.md](CHANGELOG.md) for the release summary.
+`'2.4'`, and databases created with previous releases upgrade to `2.6` in
+place (`2.5` is reached as an intermediate update from `2.4`; no `2.5` base
+script is shipped). See [CHANGELOG.md](CHANGELOG.md) for the release summary.
 
 Milestone M1 is complete:
 
@@ -145,7 +151,7 @@ the PKESK to end after the second MPI. The secret key's checksum/SHA-1
 protection is verified locally with the same failures as contrib. Contrib's
 `pgcrypto` exposes no signature functions, so signing and verification are not
 part of the contrib compatibility surface; they are the extension-only SQL
-2.1/2.2/2.3/2.4/2.5 API described below.
+2.1/2.2/2.3/2.4/2.5/2.6 API described below.
 
 ### OpenPGP signing and verification (SQL 2.1, extension-only)
 
@@ -197,8 +203,9 @@ over NIST P-256/P-384/P-521, with SHA-256/SHA-384/SHA-512 subject to the curve
 minimums. DSA keys and SHA-1 signatures are accepted on **verification only**
 for legacy OpenPGP data; signing rejects them. Brainpool curves and post-quantum
 algorithms are out of scope for 1.x. RFC 9580 v6 keys get read-only inspection
-in SQL 2.4 and lifecycle-aware signature verification in SQL 2.5 below; v6
-signing and encryption remain deferred.
+in SQL 2.4, lifecycle-aware signature verification in SQL 2.5 and
+lifecycle-aware signing in SQL 2.6 below; v6 encryption and the remaining
+protected-key hardening/zeroization work remain deferred.
 
 Signing key selection prefers a signing-capable primary key and otherwise uses
 the single signing subkey; public-only keys, keys with no signing capability,
@@ -254,10 +261,10 @@ options; `NULL` returns `NULL` via `STRICT`). Verification overloads are
 Lifecycle and trust rules:
 
 - **Trust anchors are caller policy.** For V4/unknown input (all of frozen SQL
-  2.2–2.4 verification, and V4/unknown SQL 2.5 verification), `trust_anchors`
+  2.2–2.4 verification, and V4/unknown SQL 2.5+ verification), `trust_anchors`
   must be a non-`NULL` array of full 40-hex V4 primary fingerprints
   (case-insensitive, ASCII whitespace trimmed around entries). SQL 2.4 key
-  inspection and SQL 2.5 verification require strict 64-hex V6 primary
+  inspection and SQL 2.5+ verification require strict 64-hex V6 primary
   fingerprints for V6 input instead; a malformed or mismatched-width entry
   raises `Malformed trust anchor "<value>"` (`22023`), and an empty array or a
   primary fingerprint not in the list raises `Key is not trusted` (`39000`).
@@ -363,7 +370,9 @@ SQL `2.3` itself is frozen and remains strict V4 with 40-hex anchors. SQL
 `2.4` rebinds `pgp_key_id` and `pgp_key_status` to unified V4/V6 wrappers
 without adding any SQL functions. SQL `2.5` rebinds the four lifecycle-aware
 `pgp_verify*` overloads to unified V4/V6 verification wrappers and keeps the
-lifecycle-blind SQL 2.1 functions V4-only.
+lifecycle-blind SQL 2.1 functions V4-only. SQL `2.6` rebinds the four
+lifecycle-aware signing overloads to unified V4/V6 signing wrappers while
+frozen SQL `2.2`–`2.5` signing stays V4-only.
 
 The complete column, status and error contract is in
 [docs/signing.md](docs/signing.md); the
@@ -409,7 +418,7 @@ verification when rPGP validates the signature.
 Frozen SQL `2.0`–`2.3` scripts, functions and catalogs keep strict V4 parsing
 and strict 40-hex anchors; they reject V6 keys and 64-hex anchors even after
 shared-library upgrades. SQL `2.4` is the frozen base script for that stage
-and keeps V4-only verification (its key inspection stays unified). See
+and keeps V4-only verification and signing (its key inspection stays unified). See
 [docs/rfc9580-v6.md](docs/rfc9580-v6.md) for the full staged v6 contract and
 [tests/v6/README.md](tests/v6/README.md) for the deterministic rPGP fixtures
 and RFC 9580 Appendix A vectors.
@@ -441,11 +450,58 @@ matching parser, trust-anchor width and signature rules:
   after a shared-library upgrade, and the lifecycle-blind SQL 2.1 functions
   stay V4-only; there is no lifecycle-blind V6 API. V6 signature bytes are
   non-deterministic (random salts), so tests verify fixed vectors and
-  signatures rather than comparing fresh raw signature bytes. V6 signing,
-  encryption and protected secret-key handling remain deferred Stages 3–6.
-  Deterministic Stage 2 fixtures add 14 detached V6 signatures and 7
-  inline-signed messages under `tests/v6/generated/`, alongside the RFC 9580
-  Appendix A.7 vector; see [tests/v6/README.md](tests/v6/README.md).
+  signatures rather than comparing fresh raw signature bytes. SQL 2.6 adds
+  unified V6 signing (including protected V6 secret-key handling for signing);
+  V6 encryption and the remaining protected-key hardening/zeroization work
+  remain deferred Stages 4–6. Deterministic Stage 2 fixtures add 14 detached
+  V6 signatures and 7 inline-signed messages under `tests/v6/generated/`,
+  alongside the RFC 9580 Appendix A.7 vector; see
+  [tests/v6/README.md](tests/v6/README.md).
+
+### RFC 9580 v6 signing (SQL 2.6, extension-only)
+
+SQL 2.6 adds no functions and keeps the 62-function catalogue. It rebinds
+`pgp_sign`, `pgp_sign_bytea`, `pgp_sign_detached` and
+`pgp_sign_detached_bytea` (the lifecycle-aware overloads introduced in SQL
+2.2) to unified wrappers that detect V4 or V6 key packets and dispatch to the
+matching parser, signing-key selection and lifecycle rules:
+
+- V4 and unknown/framing-error input keep the frozen V4 path; V6 key blocks
+  use the V6 parser and lifecycle/binding rules at `at_time`, including
+  direct-key-only keys and V6 signing subkeys with verified bindings and
+  embedded back-signatures. V5 keys fail with `Only V4 and V6 key packets are
+  supported` and mixed V4/V6 keyrings with `Cannot mix V4 and V6 keys in one
+  keyring` (`39000`).
+- V6 signing supports unprotected and password-protected Ed25519 (27) and
+  Ed448 (28) secret keys. Ed25519 defaults to SHA-256; Ed448 defaults to
+  SHA-512 and rejects SHA-256/SHA-384 with
+  `Digest algorithm "<digest>" is too weak for Ed448` (`22023`). The options
+  grammar remains `digest-algo=sha256|sha384|sha512`. `at_time` is a lifecycle
+  selection/check time only, not a signature creation timestamp, and V6
+  signatures carry random salts and are non-deterministic.
+- Protected V6 keys validate the RFC 9580 secret-key protection header before
+  unlocking: usage `0` (unprotected), `253` (AEAD with AES-128/192/256 and
+  EAX/OCB/GCM nonces plus Argon2 or IteratedAndSalted S2K) or `254` (CFB
+  ciphers 1–4/7–13 with Salted or IteratedAndSalted S2K), SHA-2/SHA-3 S2K
+  hashes, exact cumulative parameter length and rPGP Argon2 bounds. Missing
+  passwords raise `Need password for secret key`, wrong passwords raise
+  `Wrong password for secret key`, unsupported cipher/AEAD codes raise
+  `Unsupported cipher algorithm`, and malformed protection headers raise
+  `Corrupt key packet`. The protected V6 fixtures use Argon2 + AES-256-OCB
+  with passphrase `secret`.
+- Frozen SQL `2.0`–`2.5` signing bindings remain V4-only even after a
+  shared-library upgrade: SQL 2.2–2.5 keep the `*_at_wrapper` signing symbols
+  and the lifecycle-blind SQL 2.1 signing functions stay V4-only; V6 keys
+  passed to frozen signing wrappers fail as `Corrupt key packet` (`39000`).
+  There is no lifecycle-blind V6 API and no `_v6` SQL family.
+- Deterministic Stage 3 fixtures add protected Ed448
+  (`ed448-x448-v6-protected`) and protected signing-subkey
+  (`ed25519-x25519-v6-signsub-protected`) key bundles under
+  `tests/v6/generated/`; SQL 2.6 tests cover inline/detached round trips across
+  all four overloads, text/bytea, protected/unprotected/direct-key-only/signing
+  subkey/Ed448 fixtures, signature non-determinism, digest and lifecycle
+  errors, protection error precedence and frozen SQL 2.1–2.5 V4-only signing
+  rejection. See [tests/v6/README.md](tests/v6/README.md).
 
 Milestone M7 is complete — install and upgrade scripts:
 
@@ -473,6 +529,11 @@ Milestone M7 is complete — install and upgrade scripts:
   `pgcrypto--2.4--2.5.sql` rebinds the four lifecycle-aware `pgp_verify*`
   overloads to the unified V4/V6 wrappers without adding functions (62
   functions in total) and without touching 2.0–2.4
+- `pgcrypto--2.5--2.6.sql` rebinds the four lifecycle-aware signing overloads
+  (`pgp_sign*` / `pgp_sign_detached*`) to the unified V4/V6 wrappers without
+  adding functions (62 functions in total) and without touching 2.0–2.5; the
+  default `2.6` base script is generated by pgrx, and no `2.5` base script is
+  shipped (`2.5` is reached via `2.4 -> 2.5`)
 - the legacy scripts and upgrade scripts are generated from the catalogue and
   API blocks in `src/lib.rs` by `scripts/gen-legacy-sql.py`, and tests fail if
   the scripts or the frozen 2.0/2.1/2.2/2.3/2.4 catalogues drift
@@ -665,23 +726,24 @@ differential script.
 ## Compatibility
 
 - PostgreSQL 15, 16, 17, 18 and 19.
-- Extension version `2.5` by default in this tree (`1.3.0` packages shipped
+- Extension version `2.6` by default in this tree (`1.3.0` packages shipped
   `2.3`), with the frozen `2.0`, `2.1`, `2.2`, `2.3` and `2.4` scripts still
   installable and upgrade paths from the contrib versions `1.3` and `1.4` as
-  well as from `2.0`, `2.1`, `2.2`, `2.3` and `2.4`.
+  well as from `2.0`, `2.1`, `2.2`, `2.3` and `2.4` (and the frozen `2.5`
+  step from `2.4`).
 - Function catalog attributes (volatility, strictness, parallel safety) follow
   contrib unless a difference is documented.
 - `pgcrypto.builtin_crypto_enabled` (`on`/`off`/`fips`, `SUSET`) is present
   with contrib's semantics; without OpenSSL, `fips` is equivalent to `on`.
 - The implementation does not link OpenSSL. `fips_mode()` therefore always
   returns `false`; this is intentional and documented.
-- The SQL `2.1`, `2.2`, `2.3`, `2.4` and `2.5` APIs (`pgp_sign*` /
+- The SQL `2.1`, `2.2`, `2.3`, `2.4`, `2.5` and `2.6` APIs (`pgp_sign*` /
   `pgp_verify*`, including detached signatures, explicit-time and trust-anchor
-  overloads, unified V4/V6 key inspection in 2.4 and verification in 2.5, and
-  `pgp_key_status`) are extension-only APIs that do not exist in contrib.
-  They are a one-way superset: keep portable schemas on the `2.0` surface,
-  because a database using `2.1`/`2.2`/`2.3`/`2.4`/`2.5` functions cannot run
-  on contrib `pgcrypto`.
+  overloads, unified V4/V6 key inspection in 2.4, verification in 2.5, signing
+  in 2.6 and `pgp_key_status`) are extension-only APIs that do not exist in
+  contrib. They are a one-way superset: keep portable schemas on the `2.0`
+  surface, because a database using `2.1`/`2.2`/`2.3`/`2.4`/`2.5`/`2.6`
+  functions cannot run on contrib `pgcrypto`.
 
 Because the extension occupies the same files as contrib `pgcrypto`, the two
 cannot be installed side by side. On Debian/Ubuntu, use `dpkg-divert` for
@@ -747,15 +809,18 @@ supported target.
 - **RFC 9580 v6 keys** (X25519, X448, Ed25519, Ed448), Brainpool curves and
   post-quantum algorithms: the SQL 2.1–2.3 signing API operates on V4 keys and
   NIST/Ed25519 curves. SQL 2.4 upgrades `pgp_key_id` and `pgp_key_status` in
-  place for read-only v6 key inspection and SQL 2.5 upgrades the lifecycle-aware
+  place for read-only v6 key inspection, SQL 2.5 upgrades the lifecycle-aware
   `pgp_verify*` overloads to verify V4/V6 signed messages and detached
-  signatures as Stages 1 and 2 of the additive, extension-only plan in
+  signatures, and SQL 2.6 upgrades the lifecycle-aware `pgp_sign*` /
+  `pgp_sign_detached*` overloads to sign with V4/V6 keys (including protected
+  V6 secret keys, direct-key-only keys and signing subkeys) as Stages 1–3 of
+  the additive, extension-only plan in
   [docs/rfc9580-v6.md](docs/rfc9580-v6.md) without changing any frozen SQL
-  contract. Stages 3–6 (v6 signing, encryption, protected secret-key handling
-  and release hardening) remain deferred; deterministic fixtures and RFC 9580
-  Appendix A vectors live in [tests/v6/](tests/v6/README.md). GnuPG follows
-  LibrePGP v5 rather than RFC 9580 v6, so v6 interop is limited to
-  Sequoia/rPGP/OpenPGP.js.
+  contract. Stages 4–6 (v6 encryption, remaining protected-key
+  hardening/zeroization and release hardening) remain deferred; deterministic
+  fixtures and RFC 9580 Appendix A vectors live in
+  [tests/v6/](tests/v6/README.md). GnuPG follows LibrePGP v5 rather than RFC
+  9580 v6, so v6 interop is limited to Sequoia/rPGP/OpenPGP.js.
 - **FIPS mode**: impossible by design without OpenSSL. `fips_mode()` returns
   `false` and the `fips` GUC setting behaves like `on`; this is documented
   behaviour rather than a bug.
@@ -776,8 +841,9 @@ cargo pgrx init --pg19 "$(command -v pg_config)"
 cargo pgrx test pg19
 # `test` leaves a test-only SQL script installed; reinstall cleanly afterwards.
 # Unlike plain `cargo pgrx install`, this also installs the 1.3, 1.4, 2.0 and
-# frozen 2.1/2.2/2.3/2.4 base scripts (pgrx only writes 2.5 and the upgrade
-# scripts from sql/). Add `--release` before `--pg-config` for an optimised
+# frozen 2.1/2.2/2.3/2.4 base scripts (pgrx only writes the 2.6 base script and
+# the upgrade scripts from sql/; no 2.5 base script is shipped).
+# Add `--release` before `--pg-config` for an optimised
 # build (benchmarks).
 scripts/install.sh --pg-config "$(command -v pg_config)"
 ```
@@ -810,9 +876,10 @@ The `v1.3.0` GitHub release ships a `.deb` and an `.rpm` for **every**
 supported major version (PostgreSQL 15, 16, 17, 18 and 19), built on
 Ubuntu 22.04 x86_64 against the PGDG server headers, plus `SHA256SUMS`.
 Packages built from this tree contain the PostgreSQL extension SQL version
-`2.5` together with the frozen `2.4`, `2.3`, `2.2`, `2.1`, `2.0`, `1.4` and
-`1.3` scripts and all upgrade scripts through `2.4 -> 2.5`; the published `v1.3.0`
-packages contained SQL version `2.3`. The `v1.2.0` release added the SQL `2.2`
+`2.6` together with the frozen `2.4`, `2.3`, `2.2`, `2.1`, `2.0`, `1.4` and
+`1.3` scripts and all upgrade scripts through `2.4 -> 2.5 -> 2.6`; the
+published `v1.3.0` packages contained SQL version `2.3`. No `2.5` base script
+is shipped (`2.5` is reached by upgrading from `2.4`). The `v1.2.0` release added the SQL `2.2`
 lifecycle/trust API, `v1.1.1` was a key-binding security fix for SQL `2.1`,
 `v1.1.0` introduced the SQL `2.1` signing API, and `v1.0.1` contains SQL
 version `2.0`. For another
@@ -825,17 +892,19 @@ manual dispatch) it builds the `.deb` and `.rpm` for PostgreSQL 15–19, stages
 the distro contrib files, and runs `scripts/test-package-upgrade.sh --remove`
 for both formats. That test installs the real package over contrib, verifies
 file ownership and packaged APIs, upgrades an existing SQL `1.3` database to
-`2.5` while preserving old ciphertext/digest, exercises fresh `2.5` and direct
-`1.4`/`2.0`/`2.1`/`2.2`/`2.3`/`2.4 -> 2.5` upgrades, and checks clean
-removal. The workflow then checks that both package formats contain every base
-and upgrade SQL script, reinstalls the `.deb` on a throwaway cluster and
-smoke-tests a fresh `CREATE EXTENSION` at `2.5` (including signing/verification,
-the lifecycle/trust API, `pgp_key_status`, unified V6 `pgp_key_id`,
-`pgp_key_status` and signed-message/detached-signature verification), a direct
-`2.2` install upgraded through `2.3`/`2.4` to `2.5`, and a `2.0 -> 2.1 -> 2.2
--> 2.3 -> 2.4 -> 2.5` upgrade with lifecycle verification and v6
-inspection/verification checks (including frozen `2.4` rejecting V6
-verification before `2.5` succeeds), writes `dist/SHA256SUMS`, and uploads all ten
+`2.6` while preserving old ciphertext/digest, exercises fresh `2.6`, frozen
+`2.4`/`2.5` intermediate steps and direct `1.4`/`2.0`/`2.1`/`2.2`/`2.3`/`2.4 ->
+2.6` upgrades, and checks clean removal. The workflow then checks that both
+package formats contain every base and upgrade SQL script, reinstalls the
+`.deb` on a throwaway cluster and smoke-tests a fresh `CREATE EXTENSION` at
+`2.6` (including V4/V6 signing/verification, the lifecycle/trust API,
+`pgp_key_status`, unified V6 `pgp_key_id`, `pgp_key_status` and
+signed-message/detached-signature verification), a direct `2.2` install
+upgraded through `2.3`/`2.4`/`2.5` to `2.6`, and a `2.0 -> 2.1 -> 2.2 -> 2.3
+-> 2.4 -> 2.5 -> 2.6` upgrade with lifecycle verification and v6
+inspection/verification/signing checks (including frozen `2.4` rejecting V6
+verification before `2.5`, and frozen `2.5` rejecting V6 signing before `2.6`
+succeeds), writes `dist/SHA256SUMS`, and uploads all ten
 packages and the checksum file to the GitHub release (creating it with
 generated notes if the tag has none yet). The `v1.0.1`, `v1.1.0`, `v1.1.1`, `v1.2.0` and
 `v1.3.0` assets were built and published by this workflow. The
@@ -869,9 +938,9 @@ in `Cargo.toml`:
 - Debian/Ubuntu layout: `postgresql-<major>-pgcrypto`, depending on
   `postgresql-<major>`, installing `/usr/lib/postgresql/<major>/lib/pgcrypto.so`
   and the extension SQL scripts under `/usr/share/postgresql/<major>/extension/`
-  (including the generated 2.5 base script, `2.4 -> 2.5` and earlier upgrade
-  scripts, plus the base 1.3, 1.4 and frozen 2.0/2.1/2.2/2.3/2.4 scripts, which
-  pgrx does not copy by itself).
+  (including the generated 2.6 base script, `2.5 -> 2.6`, `2.4 -> 2.5` and
+  earlier upgrade scripts, plus the base 1.3, 1.4 and frozen 2.0/2.1/2.2/2.3/2.4
+  scripts, which pgrx does not copy by itself; no 2.5 base script is shipped).
   `Replaces: postgresql-<major>` lets the package take over the contrib
   `pgcrypto` files from the server package; other contrib extensions are not
   touched.
@@ -881,14 +950,17 @@ in `Cargo.toml`:
   installed it owns the same `pgcrypto` files; remove it or install with
   `rpm --replacefiles` when switching that one extension.
 
-Release `1.3.0` is the project / package version; the extension SQL version in
-packages built from this tree is `2.5`, which upgrades the four lifecycle-aware
-`pgp_verify*` overloads in place for unified V4/V6 signed-message and
-detached-signature verification (still 62 functions) on top of SQL `2.4`'s
-unified `pgp_key_id`/`pgp_key_status` key inspection in the extension-only
-OpenPGP signing/status API. Published `1.3.0` packages contained SQL `2.3`
-with strict-V4 `pgp_key_status`; the frozen 2.4, 2.3, 2.2, 2.1 and 2.0 APIs
-remain available via `VERSION '2.4'` / `'2.3'` / `'2.2'` / `'2.1'` / `'2.0'`; 2.2 packages were
+Release `1.3.0` is the project / package version (no new release has been
+made for SQL `2.5`/`2.6` yet); the extension SQL version in packages built
+from this tree is `2.6`, which upgrades the four lifecycle-aware `pgp_sign*` /
+`pgp_sign_detached*` overloads in place for unified V4/V6 signing (including
+protected V6 secret-key handling for signing; still 62 functions) on top of
+SQL `2.5`'s unified `pgp_verify*` verification and SQL `2.4`'s unified
+`pgp_key_id`/`pgp_key_status` key inspection in the extension-only OpenPGP
+API. Published `1.3.0` packages contained SQL `2.3` with strict-V4
+`pgp_key_status`; the frozen 2.4, 2.3, 2.2, 2.1 and 2.0 APIs remain available
+via `VERSION '2.4'` / `'2.3'` / `'2.2'` / `'2.1'` / `'2.0'` (and `2.5` via
+`2.4 -> 2.5`); 2.2 packages were
 released as 1.2.x, 2.0 packages as 1.0.x and 2.1 packages as 1.1.x. Packages are unsigned
 and are built for the host's architecture and libc, so for a distribution
 release run `scripts/package.sh` on the target distribution (or a matching
@@ -896,26 +968,30 @@ container). The RPM layout follows the PGDG `/usr/pgsql-<major>` convention.
 
 ### Versions and upgrades
 
-The extension installs as version `2.5` by default. Version `2.0`
+The extension installs as version `2.6` by default. Version `2.0`
 is frozen with the exact contrib 1.4 catalogue (all 37 functions, same
 signatures and attributes); 2.1 is frozen at 53 functions (the sixteen
 extension-only signed-message and detached-signature overloads); 2.2 is frozen
 at 61 functions (adding eight lifecycle-aware signing/verification overloads);
 2.3 is frozen at 62 functions (adding the key-status introspection helper); 2.4
 is frozen at 62 functions (rebinding `pgp_key_id` and `pgp_key_status` to
-unified V4/V6 wrappers for read-only v6 inspection while verification stays
-V4-only); 2.5 keeps the 62-function catalogue and rebinds the four
-lifecycle-aware verification overloads to unified V4/V6 wrappers. The legacy
-scripts let a database pin the old version and upgrade in place:
+unified V4/V6 wrappers for read-only v6 inspection while verification and
+signing stay V4-only); 2.5 is frozen at 62 functions (rebinding the four
+lifecycle-aware verification overloads to unified V4/V6 wrappers while signing
+stays V4-only); 2.6 keeps the 62-function catalogue and rebinds the four
+lifecycle-aware signing overloads to unified V4/V6 wrappers (including
+protected V6 secret keys for signing). The legacy scripts let a database pin
+the old version and upgrade in place:
 
 ```sh
 psql -c "CREATE EXTENSION pgcrypto VERSION '1.3'"   # like contrib before 1.4
-psql -c "ALTER EXTENSION pgcrypto UPDATE TO '2.5'"  # runs 1.3->1.4->2.0->2.1->2.2->2.3->2.4->2.5
+psql -c "ALTER EXTENSION pgcrypto UPDATE TO '2.6'"  # runs 1.3->1.4->2.0->2.1->2.2->2.3->2.4->2.5->2.6
 psql -c "CREATE EXTENSION pgcrypto VERSION '2.0'"   # frozen 2.0 surface
 psql -c "CREATE EXTENSION pgcrypto VERSION '2.1'"   # frozen 2.1 signing API
 psql -c "CREATE EXTENSION pgcrypto VERSION '2.2'"   # frozen 2.2 lifecycle API
 psql -c "CREATE EXTENSION pgcrypto VERSION '2.3'"   # frozen 2.3 key status
-psql -c "CREATE EXTENSION pgcrypto VERSION '2.4'"   # frozen 2.4 key inspection, V4 verification
+psql -c "CREATE EXTENSION pgcrypto VERSION '2.4'"   # frozen 2.4 key inspection, V4 verification/signing
+psql -c "CREATE EXTENSION pgcrypto VERSION '2.4'; ALTER EXTENSION pgcrypto UPDATE TO '2.5'"  # frozen 2.5 verification, V4 signing
 ```
 
 `sql/pgcrypto--1.4--2.0.sql` only records the version change: the Rust
@@ -926,30 +1002,34 @@ the sixteen extension-only signed-message and detached-signature functions;
 explicit-trust-anchor overloads; `sql/pgcrypto--2.2--2.3.sql` adds
 `pgp_key_status`; `sql/pgcrypto--2.3--2.4.sql` contains two
 `CREATE OR REPLACE FUNCTION` statements that rebind `pgp_key_id` and
-`pgp_key_status` to the unified V4/V6 wrappers without adding functions; and
+`pgp_key_status` to the unified V4/V6 wrappers without adding functions;
 `sql/pgcrypto--2.4--2.5.sql` contains four `CREATE OR REPLACE FUNCTION`
 statements rebinding the lifecycle-aware `pgp_verify*` overloads to the
-unified V4/V6 verification wrappers.
+unified V4/V6 verification wrappers; and `sql/pgcrypto--2.5--2.6.sql` contains
+four `CREATE OR REPLACE FUNCTION` statements rebinding the lifecycle-aware
+`pgp_sign*` / `pgp_sign_detached*` overloads to the unified V4/V6 signing
+wrappers.
 `sql/pgcrypto--1.3--1.4.sql` adds `fips_mode()` exactly
 like contrib's script. `sql/pgcrypto--2.0.sql`, `sql/pgcrypto--2.1.sql`,
 `sql/pgcrypto--2.2.sql`, `sql/pgcrypto--2.3.sql` and
 `sql/pgcrypto--2.4.sql` are the frozen base scripts (2.0 is generated by pgrx
 with the `contrib_catalog_parity` block applied; 2.1, 2.2, 2.3 and 2.4 are
-frozen pgrx-generated copies).
+frozen pgrx-generated copies; no 2.5 base script is shipped).
 
 `scripts/gen-legacy-sql.py` derives the 1.3 and 1.4 install scripts and the
 upgrade scripts from the `contrib_catalog_parity`, `signing_api`,
-`lifecycle_api`, `key_status_api`, `key_inspection_api_24` and
-`key_verification_api_25` blocks, and the
+`lifecycle_api`, `key_status_api`, `key_inspection_api_24`,
+`key_verification_api_25` and `key_signing_api_26` blocks, and the
 `sql_scripts_match_the_catalog_parity_block` test fails when a checked-in
 script and the Rust definitions drift apart. `scripts/test-upgrade.sh` creates
-a database at 1.3 and upgrades it through 1.4, 2.0, 2.1, 2.2, 2.3 and 2.4 to
-2.5, checks the direct 1.4 -> 2.5, `2.0 -> ... -> 2.5`, `2.1 -> ... -> 2.5`,
-`2.2 -> ... -> 2.5`, `2.3 -> ... -> 2.5` and `2.4 -> 2.5` paths, verifies
-frozen versions still bind the V4-only wrappers and reject V6 verification,
-V6 keys and 64-hex anchors, verifies 2.0 at 37, 2.1 at 53, 2.2 at 61 and
-2.3/2.4/2.5 at 62 functions, checks V6 verification succeeds only at 2.5, and
-compares every catalogue with a fresh 2.5 install (62 functions):
+a database at 1.3 and upgrades it through 1.4, 2.0, 2.1, 2.2, 2.3, 2.4 and 2.5
+to 2.6, checks the direct 1.4 -> 2.6, `2.0 -> ... -> 2.6`, `2.1 -> ... -> 2.6`,
+`2.2 -> ... -> 2.6`, `2.3 -> ... -> 2.6`, `2.4 -> 2.5 -> 2.6` and
+`2.5 -> 2.6` paths, verifies frozen versions still bind the V4-only wrappers
+and reject V6 verification/signing, V6 keys and 64-hex anchors, verifies 2.0
+at 37, 2.1 at 53, 2.2 at 61 and 2.3/2.4/2.5/2.6 at 62 functions, checks V6
+verification succeeds only at 2.5+ and V6 signing only at 2.6, and compares
+every catalogue with a fresh 2.6 install (62 functions):
 
 ```sh
 PGHOST=/tmp/pglegacy/sock PGPORT=5498 PGUSER=user scripts/test-upgrade.sh
@@ -1116,20 +1196,27 @@ signed fixtures and RFC 9580 Appendix A.7, SHA-384/SHA3-256/SHA3-512, Ed448,
 signing subkeys, 64-hex fingerprint/16-hex key-ID issuer matching, lifecycle
 boundaries and fail-closed revocations, version-mismatch rejection, anchor
 widths and error precedence, keyrings/duplicates, `STRICT` NULLs and frozen
-2.1–2.4 V4-only behavior.
+2.1–2.4 V4-only behavior. The SQL 2.6 tests cover the four rebound signing
+wrappers and catalog attributes, unified V6 inline/detached round trips across
+all four overloads and text/bytea variants, unprotected/protected/direct-key-
+only/signing-subkey/Ed448 fixtures, signature non-determinism, digest and
+Ed448 minimum errors, lifecycle and V5/mixed version errors, protected
+password/header/cipher error precedence, and frozen SQL 2.1–2.5 V4-only signing
+rejection.
 `scripts/interop-pgp-sign.sh` checks both directions live against GnuPG for
 Ed25519, RSA and ECDSA, including `gpg --detach-sign`, `gpg --verify sig
 data`, deterministic `--faked-system-time` lifecycle fixtures, explicit
 time/trust-anchor API behavior, and `pgp_key_status` rows (and runs in CI on
-PostgreSQL 15–19); V6 verification uses the pinned rPGP fixtures and RFC 9580
-vectors instead because GnuPG follows LibrePGP v5 rather than RFC 9580 v6. The deterministic soak tests also exercise
+PostgreSQL 15–19); V6 verification and signing use the pinned rPGP fixtures
+and RFC 9580 vectors instead because GnuPG follows LibrePGP v5 rather than RFC
+9580 v6. The deterministic soak tests also exercise
 `pgp_key_status` over repeated multi-block keyrings, every truncated prefix and
 sampled byte mutations of the lifecycle fixtures, and timestamp boundaries
 from `i64::MIN` to `i64::MAX`. `.github/workflows/fuzz.yml` runs eight
 `fuzz/` libFuzzer targets nightly (or on manual dispatch) — V4/V6 unified
-signing verification, V4/V6 key status, symmetric/public-key decryption and
-ASCII armor — restoring and saving each target's evolved corpus between runs;
-see [fuzz/README.md](fuzz/README.md).
+signature/message verification, V4/V6 key status, symmetric/public-key
+decryption and ASCII armor — restoring and saving each target's evolved corpus
+between runs; see [fuzz/README.md](fuzz/README.md).
 
 The full matrix covers all raw cipher and mode combinations, all OpenPGP
 symmetric ciphers, RSA and ElGamal in both directions against contrib, and every
@@ -1138,19 +1225,21 @@ dependency: rPGP rejects them, so the parser refuses them too rather than
 silently accepting a key it cannot use.
 
 `scripts/test-upgrade.sh` installs the extension at 1.3, upgrades it through
-1.4, 2.0, 2.1, 2.2, 2.3 and 2.4 to 2.5, repeats the direct `1.4 -> 2.5`,
-`2.0 -> ... -> 2.5`, `2.1 -> ... -> 2.5`, `2.2 -> ... -> 2.5`,
-`2.3 -> ... -> 2.5`, `2.4 -> 2.5` and fresh 2.2/2.3/2.4 paths, and compares
-every catalogue with a fresh 2.5 install (62 functions). The
-`sql_scripts_match_the_catalog_parity_block` test keeps the checked-in legacy
-and upgrade scripts in sync with the Rust definitions and checks that the
-frozen 2.0 script contains exactly the 37 contrib functions, the 2.1 script
-stays lifecycle-blind, the 2.2 script is clean/frozen without the helper, the
-2.3 script is clean/frozen at 62 functions with the V4-only wrappers, the 2.4
-script is clean/frozen at 62 functions with unified key inspection and V4-only
-verification wrappers, the 2.3--2.4 upgrade contains only the two unified
-key-inspection rebinds, and the 2.4--2.5 upgrade contains only the four
-lifecycle-aware verification rebinds, with no new functions. At the package level,
+1.4, 2.0, 2.1, 2.2, 2.3, 2.4 and 2.5 to 2.6, repeats the direct `1.4 -> 2.6`,
+`2.0 -> ... -> 2.6`, `2.1 -> ... -> 2.6`, `2.2 -> ... -> 2.6`,
+`2.3 -> ... -> 2.6`, `2.4 -> 2.5 -> 2.6`, `2.5 -> 2.6` and fresh
+2.2/2.3/2.4/2.6 paths, and compares every catalogue with a fresh 2.6 install
+(62 functions). The `sql_scripts_match_the_catalog_parity_block` test keeps the
+checked-in legacy and upgrade scripts in sync with the Rust definitions and
+checks that the frozen 2.0 script contains exactly the 37 contrib functions,
+the 2.1 script stays lifecycle-blind, the 2.2 script is clean/frozen without
+the helper, the 2.3 script is clean/frozen at 62 functions with the V4-only
+wrappers, the 2.4 script is clean/frozen at 62 functions with unified key
+inspection and V4-only verification/signing wrappers, the 2.3--2.4 upgrade
+contains only the two unified key-inspection rebinds, the 2.4--2.5 upgrade
+contains only the four lifecycle-aware verification rebinds, and the
+2.5--2.6 upgrade contains only the four lifecycle-aware signing rebinds, with
+no new functions. At the package level,
 `scripts/test-package-upgrade.sh` runs in the release workflow against the real
 `.deb` and `.rpm`; the runnable lifecycle/trust examples in
 [docs/lifecycle-cookbook.md](docs/lifecycle-cookbook.md) are kept aligned with

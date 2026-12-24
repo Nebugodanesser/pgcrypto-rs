@@ -11,10 +11,13 @@ The protected keys use the passphrase `secret`.
 RFC 9580 v6 fixtures (deterministic rPGP keys, detached signatures and
 inline-signed messages, plus extracted Appendix A vectors) live in
 [`tests/v6/`](../v6/README.md); they are additive fixtures for the unified SQL
-2.4 V4/V6 key inspection (`pgp_key_id` and `pgp_key_status` detect V6 keys)
-and SQL 2.5 V4/V6 lifecycle-aware verification (`pgp_verify*` verifies V6
-signed messages and detached signatures; frozen SQL 2.0–2.4 verification stays
-strict V4 and rejects V6 input) and do not affect the V4 fixtures below.
+2.4 V4/V6 key inspection (`pgp_key_id` and `pgp_key_status` detect V6 keys),
+SQL 2.5 V4/V6 lifecycle-aware verification (`pgp_verify*` verifies V6 signed
+messages and detached signatures) and SQL 2.6 unified V4/V6 signing
+(`pgp_sign*` / `pgp_sign_detached*` sign with unprotected/protected V6 keys,
+including protected Ed448 and signing-subkey fixtures). Frozen SQL 2.0–2.5
+signing and frozen 2.0–2.4 verification stay strict V4 and reject V6 input;
+these fixtures do not affect the V4 fixtures below.
 
 ## Encryption and key-parsing corpus
 

@@ -761,6 +761,72 @@ fn pgp_sign_detached_bytea_at(
         .unwrap_or_else(|err| error::signing(err))
 }
 
+// SQL 2.6 binds the lifecycle-aware signing functions to these unified V4/V6
+// wrappers. The frozen SQL 2.2-2.5 scripts keep the V4-only bindings above.
+#[pg_extern(name = "pgp_sign", sql = false, volatile, strict, parallel_safe)]
+fn pgp_sign_unified_at(
+    data: &[u8],
+    key: &[u8],
+    password: &[u8],
+    options: &[u8],
+    at_time: pgrx::datum::TimestampWithTimeZone,
+) -> Vec<u8> {
+    let at_time = timestamptz_to_unix_seconds(at_time);
+    pgp::sign_message_unified_at(data, key, Some(password), Some(options), at_time)
+        .unwrap_or_else(|err| error::signing(err))
+}
+
+#[pg_extern(name = "pgp_sign_bytea", sql = false, volatile, strict, parallel_safe)]
+fn pgp_sign_bytea_unified_at(
+    data: &[u8],
+    key: &[u8],
+    password: &[u8],
+    options: &[u8],
+    at_time: pgrx::datum::TimestampWithTimeZone,
+) -> Vec<u8> {
+    let at_time = timestamptz_to_unix_seconds(at_time);
+    pgp::sign_message_unified_at(data, key, Some(password), Some(options), at_time)
+        .unwrap_or_else(|err| error::signing(err))
+}
+
+#[pg_extern(
+    name = "pgp_sign_detached",
+    sql = false,
+    volatile,
+    strict,
+    parallel_safe
+)]
+fn pgp_sign_detached_unified_at(
+    data: &[u8],
+    key: &[u8],
+    password: &[u8],
+    options: &[u8],
+    at_time: pgrx::datum::TimestampWithTimeZone,
+) -> Vec<u8> {
+    let at_time = timestamptz_to_unix_seconds(at_time);
+    pgp::sign_detached_unified_at(data, key, Some(password), Some(options), at_time)
+        .unwrap_or_else(|err| error::signing(err))
+}
+
+#[pg_extern(
+    name = "pgp_sign_detached_bytea",
+    sql = false,
+    volatile,
+    strict,
+    parallel_safe
+)]
+fn pgp_sign_detached_bytea_unified_at(
+    data: &[u8],
+    key: &[u8],
+    password: &[u8],
+    options: &[u8],
+    at_time: pgrx::datum::TimestampWithTimeZone,
+) -> Vec<u8> {
+    let at_time = timestamptz_to_unix_seconds(at_time);
+    pgp::sign_detached_unified_at(data, key, Some(password), Some(options), at_time)
+        .unwrap_or_else(|err| error::signing(err))
+}
+
 // -- PGP key-status introspection (extension-only SQL 2.3) ------------------
 
 fn unix_seconds_to_timestamptz(seconds: i64) -> pgrx::datum::TimestampWithTimeZone {
@@ -1431,6 +1497,34 @@ LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
     requires = ["lifecycle_api"]
 );
 
+// Extension-only SQL 2.6 unified signature generation API.
+//
+// The four lifecycle-aware signing overloads added in SQL 2.2 are rebound in
+// place to V4/V6 wrappers via CREATE OR REPLACE. The 62-function catalogue
+// stays unchanged, frozen 2.1-2.5 scripts keep binding to the V4-only signing
+// wrappers, and the lifecycle-blind SQL 2.1 signing functions remain V4-only.
+::pgrx::extension_sql!(
+    r#"
+CREATE OR REPLACE FUNCTION pgp_sign(text, bytea, text, text, timestamptz) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sign_unified_at_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION pgp_sign_bytea(bytea, bytea, text, text, timestamptz) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sign_bytea_unified_at_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION pgp_sign_detached(text, bytea, text, text, timestamptz) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sign_detached_unified_at_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION pgp_sign_detached_bytea(bytea, bytea, text, text, timestamptz) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sign_detached_bytea_unified_at_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+"#,
+    name = "key_signing_api_26",
+    requires = ["lifecycle_api"]
+);
+
 #[cfg(any(test, feature = "pg_test"))]
 #[pg_schema]
 mod tests {
@@ -1708,6 +1802,51 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
                 && !v25_upgrade.contains("_v6")
                 && !v25_upgrade.contains("pgp_verify_at_wrapper"),
             "2.4--2.5 must only rebind the four unified verification functions"
+        );
+        let key_signing_26 = source_block("key_signing_api_26");
+        assert_eq!(
+            script("pgcrypto--2.5--2.6.sql"),
+            key_signing_26,
+            "sql/pgcrypto--2.5--2.6.sql is stale"
+        );
+        assert_eq!(
+            key_signing_26.len(),
+            4,
+            "SQL 2.6 rebinds exactly the four lifecycle-aware signing functions"
+        );
+        assert!(
+            key_signing_26[0]
+                .starts_with("CREATE FUNCTION pgp_sign(text, bytea, text, text, timestamptz)")
+                && key_signing_26[0].contains("'pgp_sign_unified_at_wrapper'")
+                && key_signing_26[1].starts_with(
+                    "CREATE FUNCTION pgp_sign_bytea(bytea, bytea, text, text, timestamptz)"
+                )
+                && key_signing_26[1].contains("'pgp_sign_bytea_unified_at_wrapper'")
+                && key_signing_26[2].starts_with(
+                    "CREATE FUNCTION pgp_sign_detached(text, bytea, text, text, timestamptz)"
+                )
+                && key_signing_26[2].contains("'pgp_sign_detached_unified_at_wrapper'")
+                && key_signing_26[3].starts_with(
+                    "CREATE FUNCTION pgp_sign_detached_bytea(bytea, bytea, text, text, timestamptz)"
+                )
+                && key_signing_26[3].contains("'pgp_sign_detached_bytea_unified_at_wrapper'"),
+            "SQL 2.6 signing functions must bind the unified V4/V6 wrappers"
+        );
+        let v26_upgrade = std::fs::read_to_string(format!("{manifest}/sql/pgcrypto--2.5--2.6.sql"))
+            .expect("2.5--2.6 upgrade script");
+        assert_eq!(
+            v26_upgrade.matches("CREATE OR REPLACE FUNCTION").count(),
+            4,
+            "2.5--2.6 must rebind all four signing functions in place"
+        );
+        assert!(
+            v26_upgrade.contains(
+                "CREATE OR REPLACE FUNCTION pgp_sign(text, bytea, text, text, timestamptz)"
+            ) && v26_upgrade.contains(
+                "CREATE OR REPLACE FUNCTION pgp_sign_detached_bytea(bytea, bytea, text, text, timestamptz)"
+            ) && !v26_upgrade.contains("_v6")
+                && !v26_upgrade.contains("pgp_sign_at_wrapper"),
+            "2.5--2.6 must only rebind the four unified signing functions"
         );
         let v20 = std::fs::read_to_string(format!("{manifest}/sql/pgcrypto--2.0.sql"))
             .expect("frozen 2.0 script");
@@ -4107,6 +4246,14 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
         include_bytes!("../tests/v6/generated/ed25519-x25519-v6-signsub.sec.gpg");
     const V6_ED448_PUB: &[u8] = include_bytes!("../tests/v6/generated/ed448-x448-v6.pub.gpg");
     const V6_ED448_SEC: &[u8] = include_bytes!("../tests/v6/generated/ed448-x448-v6.sec.gpg");
+    const V6_PROTECTED_ED448_PUB: &[u8] =
+        include_bytes!("../tests/v6/generated/ed448-x448-v6-protected.pub.gpg");
+    const V6_PROTECTED_ED448_SEC: &[u8] =
+        include_bytes!("../tests/v6/generated/ed448-x448-v6-protected.sec.gpg");
+    const V6_SIGNSUB_PROTECTED_PUB: &[u8] =
+        include_bytes!("../tests/v6/generated/ed25519-x25519-v6-signsub-protected.pub.gpg");
+    const V6_SIGNSUB_PROTECTED_SEC: &[u8] =
+        include_bytes!("../tests/v6/generated/ed25519-x25519-v6-signsub-protected.sec.gpg");
     const V6_SHA384_PUB: &[u8] =
         include_bytes!("../tests/v6/generated/ed25519-x25519-v6-sha384.pub.gpg");
     const V6_SHA384_SEC: &[u8] =
@@ -4217,6 +4364,10 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
     const V6_ED448_FPR: &str = "7E28DE22CCEABE90999CF636A93E9D2DE2E4E62ADDA7B58B1F4E670A2B2CC314";
     const V6_ED448_SUB_FPR: &str =
         "14679FF4B0E95EFCAC65B1110A042DD230B1410AAFC5FF9C288B814DD5D5059E";
+    const V6_PROTECTED_ED448_FPR: &str =
+        "59193EC14644E434B33E62D7F1CAB128B0191354CE24B6E965D0C8BE5AB15E9A";
+    const V6_SIGNSUB_PROTECTED_FPR: &str =
+        "BE09CFBA4AFFDD1CBE0BC6D0C370C2DCFB9A7418E32078AEEA7CA0D32ECF981C";
     const V6_RFC_A3_FPR: &str = "CB186C4F0609A697E4D52DFA6C722B0C1F1E27C18A56708F6525EC27BAD9ACC9";
     const V6_RFC_A3_SUB_FPR: &str =
         "12C83F1E706F6308FE151A417743A1F033790E93E9978488D1DB378DA9930885";
@@ -6204,6 +6355,83 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
         packet
     }
 
+    fn rewrite_first_v6_secret_packet(
+        key: &[u8],
+        mutate: impl FnOnce(&mut [u8], usize),
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(key.len());
+        let mut pos = 0usize;
+        let mut pending = Some(mutate);
+        while pos < key.len() {
+            let header_start = pos;
+            let first = key[pos];
+            pos += 1;
+            let (tag, len) = if first & 0x40 != 0 {
+                let tag = first & 0x3f;
+                let len = match key[pos] {
+                    b if b < 192 => {
+                        pos += 1;
+                        b as usize
+                    }
+                    b if b <= 223 => {
+                        let b2 = key[pos + 1] as usize;
+                        pos += 2;
+                        (((b as usize) - 192) << 8) + b2 + 192
+                    }
+                    255 => {
+                        let value = u32::from_be_bytes(
+                            key[pos + 1..pos + 5].try_into().expect("packet length"),
+                        ) as usize;
+                        pos += 5;
+                        value
+                    }
+                    _ => panic!("partial packet length in V6 key fixture"),
+                };
+                (tag, len)
+            } else {
+                let tag = (first >> 2) & 0x0f;
+                let len = match first & 0x03 {
+                    0 => {
+                        let value = key[pos] as usize;
+                        pos += 1;
+                        value
+                    }
+                    1 => {
+                        let value = u16::from_be_bytes(
+                            key[pos..pos + 2].try_into().expect("packet length"),
+                        ) as usize;
+                        pos += 2;
+                        value
+                    }
+                    2 => {
+                        let value = u32::from_be_bytes(
+                            key[pos..pos + 4].try_into().expect("packet length"),
+                        ) as usize;
+                        pos += 4;
+                        value
+                    }
+                    _ => panic!("indeterminate packet length in V6 key fixture"),
+                };
+                (tag, len)
+            };
+            let body_start = pos;
+            let body_end = body_start + len;
+            let mut body = key[body_start..body_end].to_vec();
+            if matches!(tag, 5 | 7) && pending.is_some() {
+                let material_len =
+                    u32::from_be_bytes(body[6..10].try_into().expect("key material length"))
+                        as usize;
+                let public_len = 10 + material_len;
+                pending.take().expect("pending mutation")(&mut body, public_len);
+            }
+            out.extend_from_slice(&key[header_start..body_start]);
+            out.extend_from_slice(&body);
+            pos = body_end;
+        }
+        assert!(pending.is_none(), "key has a V6 secret packet");
+        out
+    }
+
     fn status_rows_v6_sql(key: &[u8], at_time: &str, anchors: &str) -> String {
         format!(
             "SELECT coalesce(string_agg(row_text, E'\\n' ORDER BY rn), '') FROM ( \
@@ -7705,6 +7933,696 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
             format!(
                 "SELECT pgp_verify_detached_bytea(decode('{payload}', 'hex'), \
                  NULL::bytea, decode('{key}', 'hex'), {V6_T0}, {ed25519}) IS NULL"
+            ),
+        ] {
+            assert!(query_bool(&statement), "{statement}");
+        }
+    }
+
+    // -- pgp_sign() unified V4/V6 overloads (SQL 2.6) -----------------------
+
+    #[pg_test]
+    fn pgp_sign_unified_catalog_bindings() {
+        for (proname, arguments, expected) in [
+            (
+                "pgp_sign",
+                "text, bytea, text, text, timestamp with time zone",
+                "pgp_sign_unified_at_wrapper",
+            ),
+            (
+                "pgp_sign_bytea",
+                "bytea, bytea, text, text, timestamp with time zone",
+                "pgp_sign_bytea_unified_at_wrapper",
+            ),
+            (
+                "pgp_sign_detached",
+                "text, bytea, text, text, timestamp with time zone",
+                "pgp_sign_detached_unified_at_wrapper",
+            ),
+            (
+                "pgp_sign_detached_bytea",
+                "bytea, bytea, text, text, timestamp with time zone",
+                "pgp_sign_detached_bytea_unified_at_wrapper",
+            ),
+        ] {
+            assert_eq!(
+                query_text(&format!(
+                    "SELECT prosrc FROM pg_proc \
+                     WHERE pronamespace = 'public'::regnamespace \
+                       AND proname = '{proname}' \
+                       AND pg_get_function_identity_arguments(oid) = '{arguments}'"
+                )),
+                expected,
+                "{proname}({arguments}) must bind the unified V4/V6 wrapper"
+            );
+        }
+        // The lifecycle-blind SQL 2.1 signing functions stay V4-only; there
+        // is no lifecycle-blind V6 signing API and no parallel _v6 family.
+        for (proname, arguments, expected) in [
+            ("pgp_sign", "text, bytea", "pgp_sign_wrapper"),
+            ("pgp_sign", "text, bytea, text", "pgp_sign_password_wrapper"),
+            (
+                "pgp_sign",
+                "text, bytea, text, text",
+                "pgp_sign_options_wrapper",
+            ),
+            ("pgp_sign_bytea", "bytea, bytea", "pgp_sign_bytea_wrapper"),
+            (
+                "pgp_sign_bytea",
+                "bytea, bytea, text",
+                "pgp_sign_bytea_password_wrapper",
+            ),
+            (
+                "pgp_sign_bytea",
+                "bytea, bytea, text, text",
+                "pgp_sign_bytea_options_wrapper",
+            ),
+            (
+                "pgp_sign_detached",
+                "text, bytea",
+                "pgp_sign_detached_wrapper",
+            ),
+            (
+                "pgp_sign_detached",
+                "text, bytea, text",
+                "pgp_sign_detached_password_wrapper",
+            ),
+            (
+                "pgp_sign_detached",
+                "text, bytea, text, text",
+                "pgp_sign_detached_options_wrapper",
+            ),
+            (
+                "pgp_sign_detached_bytea",
+                "bytea, bytea",
+                "pgp_sign_detached_bytea_wrapper",
+            ),
+            (
+                "pgp_sign_detached_bytea",
+                "bytea, bytea, text",
+                "pgp_sign_detached_bytea_password_wrapper",
+            ),
+            (
+                "pgp_sign_detached_bytea",
+                "bytea, bytea, text, text",
+                "pgp_sign_detached_bytea_options_wrapper",
+            ),
+        ] {
+            assert_eq!(
+                query_text(&format!(
+                    "SELECT prosrc FROM pg_proc \
+                     WHERE pronamespace = 'public'::regnamespace \
+                       AND proname = '{proname}' \
+                       AND pg_get_function_identity_arguments(oid) = '{arguments}'"
+                )),
+                expected,
+                "{proname}({arguments}) must stay V4-only"
+            );
+        }
+        assert!(query_bool(
+            "SELECT count(*) = 0 FROM pg_proc \
+             WHERE pronamespace = 'public'::regnamespace \
+               AND proname LIKE 'pgp\\_sign%' \
+               AND (prosrc LIKE '%unified%' OR prosrc LIKE '%_v6%') \
+               AND proname NOT IN ('pgp_sign', 'pgp_sign_bytea', \
+                                   'pgp_sign_detached', 'pgp_sign_detached_bytea')"
+        ));
+        assert!(query_bool(
+            "SELECT count(*) = 4 FROM pg_proc \
+             WHERE pronamespace = 'public'::regnamespace \
+               AND proname IN ('pgp_sign', 'pgp_sign_bytea', \
+                               'pgp_sign_detached', 'pgp_sign_detached_bytea') \
+               AND prosrc LIKE '%_unified_at_wrapper'"
+        ));
+        assert!(query_bool(
+            "SELECT bool_and(proargnames IS NULL AND provolatile = 'v' \
+                             AND proisstrict AND proparallel = 's') \
+             FROM pg_proc \
+             WHERE pronamespace = 'public'::regnamespace \
+               AND proname IN ('pgp_sign', 'pgp_sign_bytea', \
+                               'pgp_sign_detached', 'pgp_sign_detached_bytea')"
+        ));
+    }
+
+    #[pg_test]
+    fn pgp_sign_unified_v6_inline_and_detached_round_trips() {
+        let payload = "v6 unified signing payload";
+        let payload_hex = hex(payload.as_bytes());
+        let verify_at = "(now() + interval '1 hour')";
+        type Case<'a> = (&'a str, &'a [u8], &'a [u8], &'a str, &'a str, &'a str);
+        let cases: &[Case<'_>] = &[
+            (
+                "ed25519",
+                V6_ED25519_SEC,
+                V6_ED25519_PUB,
+                "",
+                "",
+                V6_ED25519_FPR,
+            ),
+            (
+                "protected-ed25519",
+                V6_PROTECTED_SEC,
+                V6_PROTECTED_PUB,
+                "secret",
+                "",
+                V6_PROTECTED_FPR,
+            ),
+            (
+                "direct",
+                V6_DIRECT_SEC,
+                V6_DIRECT_PUB,
+                "",
+                "",
+                V6_DIRECT_FPR,
+            ),
+            (
+                "signsub",
+                V6_SIGNSUB_SEC,
+                V6_SIGNSUB_PUB,
+                "",
+                "",
+                V6_SIGNSUB_FPR,
+            ),
+            ("ed448", V6_ED448_SEC, V6_ED448_PUB, "", "", V6_ED448_FPR),
+            (
+                "protected-ed448",
+                V6_PROTECTED_ED448_SEC,
+                V6_PROTECTED_ED448_PUB,
+                "secret",
+                "",
+                V6_PROTECTED_ED448_FPR,
+            ),
+            (
+                "protected-signsub",
+                V6_SIGNSUB_PROTECTED_SEC,
+                V6_SIGNSUB_PROTECTED_PUB,
+                "secret",
+                "",
+                V6_SIGNSUB_PROTECTED_FPR,
+            ),
+        ];
+
+        for (label, secret, public, password, options, anchor) in cases {
+            let key = hex(secret);
+            let pub_key = hex(public);
+            let anchors = format!("ARRAY['{anchor}']");
+
+            assert!(
+                query_bool(&format!(
+                    "SELECT pgp_verify(pgp_sign('{payload}'::text, decode('{key}', 'hex'), \
+                       '{password}', '{options}', {V6_T0}), decode('{pub_key}', 'hex'), \
+                       {verify_at}, {anchors}) = '{payload}'::text"
+                )),
+                "{label}: inline text signing/verification failed"
+            );
+            assert!(
+                query_bool(&format!(
+                    "SELECT pgp_verify_bytea(pgp_sign_bytea(decode('{payload_hex}', 'hex'), \
+                       decode('{key}', 'hex'), '{password}', '{options}', {V6_T0}), \
+                       decode('{pub_key}', 'hex'), {verify_at}, {anchors}) = \
+                       decode('{payload_hex}', 'hex')"
+                )),
+                "{label}: inline bytea signing/verification failed"
+            );
+
+            // V6 signatures are salted and therefore non-deterministic; both
+            // fresh signatures must verify independently.
+            assert!(
+                query_bool(&format!(
+                    "WITH s AS ( \
+                       SELECT pgp_sign_detached('{payload}'::text, decode('{key}', 'hex'), \
+                                '{password}', '{options}', {V6_T0}) AS a, \
+                              pgp_sign_detached('{payload}'::text, decode('{key}', 'hex'), \
+                                '{password}', '{options}', {V6_T0}) AS b) \
+                     SELECT a <> b \
+                        AND pgp_verify_detached('{payload}'::text, a, decode('{pub_key}', 'hex'), \
+                              {verify_at}, {anchors}) \
+                        AND pgp_verify_detached('{payload}'::text, b, decode('{pub_key}', 'hex'), \
+                              {verify_at}, {anchors}) FROM s"
+                )),
+                "{label}: detached text signing/verification failed"
+            );
+            assert!(
+                query_bool(&format!(
+                    "WITH s AS ( \
+                       SELECT pgp_sign_detached_bytea(decode('{payload_hex}', 'hex'), \
+                                decode('{key}', 'hex'), '{password}', '{options}', {V6_T0}) AS a, \
+                              pgp_sign_detached_bytea(decode('{payload_hex}', 'hex'), \
+                                decode('{key}', 'hex'), '{password}', '{options}', {V6_T0}) AS b) \
+                     SELECT a <> b \
+                        AND pgp_verify_detached_bytea(decode('{payload_hex}', 'hex'), a, \
+                              decode('{pub_key}', 'hex'), {verify_at}, {anchors}) \
+                        AND pgp_verify_detached_bytea(decode('{payload_hex}', 'hex'), b, \
+                              decode('{pub_key}', 'hex'), {verify_at}, {anchors}) FROM s"
+                )),
+                "{label}: detached bytea signing/verification failed"
+            );
+        }
+    }
+
+    #[pg_test]
+    fn pgp_sign_unified_v6_options_and_ed448_digests() {
+        let payload = "v6 digest selection";
+        let payload_hex = hex(payload.as_bytes());
+        let verify_at = "(now() + interval '1 hour')";
+        let ed25519_key = hex(V6_ED25519_SEC);
+        let ed25519_pub = hex(V6_ED25519_PUB);
+        let ed448_key = hex(V6_ED448_SEC);
+        let ed448_pub = hex(V6_ED448_PUB);
+        let ed25519_anchors = format!("ARRAY['{V6_ED25519_FPR}']");
+        let ed448_anchors = format!("ARRAY['{V6_ED448_FPR}']");
+
+        for options in [
+            "digest-algo=sha256",
+            "digest-algo=sha384",
+            "digest-algo=sha512",
+        ] {
+            assert!(
+                query_bool(&format!(
+                    "SELECT pgp_verify(pgp_sign('{payload}'::text, decode('{ed25519_key}', 'hex'), \
+                       '', '{options}', {V6_T0}), decode('{ed25519_pub}', 'hex'), \
+                       {verify_at}, {ed25519_anchors}) = '{payload}'::text"
+                )),
+                "inline {options}"
+            );
+            assert!(
+                query_bool(&format!(
+                    "SELECT pgp_verify_detached_bytea(decode('{payload_hex}', 'hex'), \
+                       pgp_sign_detached_bytea(decode('{payload_hex}', 'hex'), \
+                         decode('{ed25519_key}', 'hex'), '', '{options}', {V6_T0}), \
+                       decode('{ed25519_pub}', 'hex'), {verify_at}, {ed25519_anchors})"
+                )),
+                "detached {options}"
+            );
+        }
+
+        for options in ["", "digest-algo=sha512"] {
+            assert!(
+                query_bool(&format!(
+                    "SELECT pgp_verify(pgp_sign('{payload}'::text, decode('{ed448_key}', 'hex'), \
+                       '', '{options}', {V6_T0}), decode('{ed448_pub}', 'hex'), \
+                       {verify_at}, {ed448_anchors}) = '{payload}'::text"
+                )),
+                "Ed448 inline options '{options}'"
+            );
+            assert!(
+                query_bool(&format!(
+                    "SELECT pgp_verify_detached('{payload}'::text, \
+                       pgp_sign_detached('{payload}'::text, \
+                         decode('{ed448_key}', 'hex'), '', '{options}', {V6_T0}), \
+                       decode('{ed448_pub}', 'hex'), {verify_at}, {ed448_anchors})"
+                )),
+                "Ed448 detached options '{options}'"
+            );
+        }
+
+        for digest in ["sha256", "sha384"] {
+            let options = format!("digest-algo={digest}");
+            let message = format!("Digest algorithm \"{digest}\" is too weak for Ed448");
+            for statement in [
+                format!(
+                    "SELECT pgp_sign('{payload}'::text, decode('{ed448_key}', 'hex'), \
+                     '', '{options}', {V6_T0})"
+                ),
+                format!(
+                    "SELECT pgp_sign_bytea(decode('{payload_hex}', 'hex'), \
+                     decode('{ed448_key}', 'hex'), '', '{options}', {V6_T0})"
+                ),
+                format!(
+                    "SELECT pgp_sign_detached('{payload}'::text, decode('{ed448_key}', 'hex'), \
+                     '', '{options}', {V6_T0})"
+                ),
+                format!(
+                    "SELECT pgp_sign_detached_bytea(decode('{payload_hex}', 'hex'), \
+                     decode('{ed448_key}', 'hex'), '', '{options}', {V6_T0})"
+                ),
+            ] {
+                expect_sql_error(&statement, "22023", &message);
+            }
+        }
+
+        for (options, code, message) in [
+            (
+                "text-mode=1",
+                "22023",
+                "Unknown signing option \"text-mode\"",
+            ),
+            (
+                "digest-algo=sha1",
+                "22023",
+                "Unsupported digest algorithm \"sha1\"",
+            ),
+            ("digest-algo", "22023", "Malformed signing options"),
+        ] {
+            for statement in [
+                format!(
+                    "SELECT pgp_sign('{payload}'::text, decode('{ed25519_key}', 'hex'), \
+                     '', '{options}', {V6_T0})"
+                ),
+                format!(
+                    "SELECT pgp_sign_detached_bytea(decode('{payload_hex}', 'hex'), \
+                     decode('{ed25519_key}', 'hex'), '', '{options}', {V6_T0})"
+                ),
+            ] {
+                expect_sql_error(&statement, code, message);
+            }
+        }
+
+        for statement in [
+            format!(
+                "SELECT pgp_sign('x'::text, decode('{ed25519_key}', 'hex'), '', '', \
+                 timestamptz 'infinity')"
+            ),
+            format!(
+                "SELECT pgp_sign_detached('x'::text, decode('{ed25519_key}', 'hex'), '', '', \
+                 timestamptz 'infinity')"
+            ),
+        ] {
+            expect_sql_error(&statement, "22023", "Invalid lifecycle time");
+        }
+    }
+
+    #[pg_test]
+    fn pgp_sign_unified_v6_lifecycle_and_version_errors() {
+        let payload = "v6 lifecycle signing";
+        let payload_hex = hex(payload.as_bytes());
+        let key = hex(V6_ED25519_SEC);
+        let expired_key = hex(V6_EXPIRED_KEY_SEC);
+        let revoked_key = hex(V6_REVOKED_KEY_SEC);
+        let no_self_key = hex(V6_NO_SELF_SEC);
+        let designated_key = hex(V6_DESIGNATED_SEC);
+        let foreign_key = hex(V6_FOREIGN_SEC);
+
+        // Creation time itself is valid; one second before is not.
+        assert!(query_bool(&format!(
+            "SELECT pgp_sign('{payload}'::text, decode('{key}', 'hex'), '', '', \
+             {V6_T0}) IS NOT NULL"
+        )));
+        for at in [
+            format!("{V6_T0} - interval '1 second'"),
+            "timestamptz '2025-12-31 23:59:59+00'".to_owned(),
+        ] {
+            for statement in [
+                format!("SELECT pgp_sign('{payload}'::text, decode('{key}', 'hex'), '', '', {at})"),
+                format!(
+                    "SELECT pgp_sign_detached_bytea(decode('{payload_hex}', 'hex'), \
+                     decode('{key}', 'hex'), '', '', {at})"
+                ),
+            ] {
+                expect_sql_error(&statement, "39000", "Key is not yet valid");
+            }
+        }
+
+        // Expiry and revocation take effect at their exact boundary.
+        let before_expiry = format!("{V6_T0} + interval '1 hour'");
+        assert!(query_bool(&format!(
+            "SELECT pgp_sign('{payload}'::text, decode('{expired_key}', 'hex'), '', '', \
+             {before_expiry}) IS NOT NULL"
+        )));
+        for statement in [
+            format!(
+                "SELECT pgp_sign('{payload}'::text, decode('{expired_key}', 'hex'), '', '', \
+                 {V6_KEY_EXPIRES})"
+            ),
+            format!(
+                "SELECT pgp_sign_detached('{payload}'::text, decode('{expired_key}', 'hex'), \
+                 '', '', {V6_KEY_EXPIRES})"
+            ),
+        ] {
+            expect_sql_error(&statement, "39000", "Key has expired");
+        }
+
+        let before_revocation = format!("{V6_REVOKED_AT} - interval '1 second'");
+        assert!(query_bool(&format!(
+            "SELECT pgp_sign_bytea(decode('{payload_hex}', 'hex'), decode('{revoked_key}', 'hex'), \
+             '', '', {before_revocation}) IS NOT NULL"
+        )));
+        for statement in [
+            format!(
+                "SELECT pgp_sign('{payload}'::text, decode('{revoked_key}', 'hex'), \
+                 '', '', {V6_REVOKED_AT})"
+            ),
+            format!(
+                "SELECT pgp_sign_detached_bytea(decode('{payload_hex}', 'hex'), \
+                 decode('{revoked_key}', 'hex'), '', '', {V6_REVOKED_AT})"
+            ),
+        ] {
+            expect_sql_error(&statement, "39000", "Key has been revoked");
+        }
+
+        // No active self-signature and unsupported revocations fail closed.
+        for statement in [
+            format!(
+                "SELECT pgp_sign('{payload}'::text, decode('{no_self_key}', 'hex'), \
+                 '', '', {V6_T0})"
+            ),
+            format!(
+                "SELECT pgp_sign_detached_bytea(decode('{payload_hex}', 'hex'), \
+                 decode('{no_self_key}', 'hex'), '', '', {V6_T0})"
+            ),
+        ] {
+            expect_sql_error(&statement, "39000", "Key has no valid self-signature");
+        }
+        for key_hex in [&designated_key, &foreign_key] {
+            for statement in [
+                format!(
+                    "SELECT pgp_sign('{payload}'::text, decode('{key_hex}', 'hex'), \
+                     '', '', {V6_T0})"
+                ),
+                format!(
+                    "SELECT pgp_sign_detached('{payload}'::text, decode('{key_hex}', 'hex'), \
+                     '', '', {V6_T0})"
+                ),
+            ] {
+                expect_sql_error(&statement, "39000", "Unsupported revocation mechanism");
+            }
+        }
+
+        // V5 keys and mixed V4/V6 keyrings are rejected explicitly.
+        let v5 = hex(&minimal_v6_key(5, 27, &[0u8; 32]));
+        let mut mixed = ED25519_SUB_SEC.to_vec();
+        mixed.extend_from_slice(V6_ED25519_SEC);
+        let mixed = hex(&mixed);
+        for (bad_key, message) in [
+            (&v5, "Only V4 and V6 key packets are supported"),
+            (&mixed, "Cannot mix V4 and V6 keys in one keyring"),
+        ] {
+            for statement in [
+                format!(
+                    "SELECT pgp_sign('{payload}'::text, decode('{bad_key}', 'hex'), \
+                     '', '', {V6_T0})"
+                ),
+                format!(
+                    "SELECT pgp_sign_detached('{payload}'::text, decode('{bad_key}', 'hex'), \
+                     '', '', {V6_T0})"
+                ),
+                format!(
+                    "SELECT pgp_sign_bytea(decode('{payload_hex}', 'hex'), \
+                     decode('{bad_key}', 'hex'), '', '', {V6_T0})"
+                ),
+                format!(
+                    "SELECT pgp_sign_detached_bytea(decode('{payload_hex}', 'hex'), \
+                     decode('{bad_key}', 'hex'), '', '', {V6_T0})"
+                ),
+            ] {
+                expect_sql_error(&statement, "39000", message);
+            }
+        }
+    }
+
+    #[pg_test]
+    fn pgp_sign_unified_v6_passwords_protection_and_v4_only_bindings() {
+        let payload = "v6 protected signing";
+        let payload_hex = hex(payload.as_bytes());
+        let protected = [
+            (
+                "protected-ed25519",
+                hex(V6_PROTECTED_SEC),
+                hex(V6_PROTECTED_PUB),
+            ),
+            (
+                "protected-ed448",
+                hex(V6_PROTECTED_ED448_SEC),
+                hex(V6_PROTECTED_ED448_PUB),
+            ),
+            (
+                "protected-signsub",
+                hex(V6_SIGNSUB_PROTECTED_SEC),
+                hex(V6_SIGNSUB_PROTECTED_PUB),
+            ),
+        ];
+
+        for (label, key, public) in &protected {
+            for password in ["", "wrong-password"] {
+                for (statement, message) in [
+                    (
+                        format!(
+                            "SELECT pgp_sign('{payload}'::text, decode('{key}', 'hex'), \
+                             '{password}', '', {V6_T0})"
+                        ),
+                        if password.is_empty() {
+                            "Need password for secret key"
+                        } else {
+                            "Wrong password for secret key"
+                        },
+                    ),
+                    (
+                        format!(
+                            "SELECT pgp_sign_detached_bytea(decode('{payload_hex}', 'hex'), \
+                             decode('{key}', 'hex'), '{password}', '', {V6_T0})"
+                        ),
+                        if password.is_empty() {
+                            "Need password for secret key"
+                        } else {
+                            "Wrong password for secret key"
+                        },
+                    ),
+                ] {
+                    expect_sql_error(&statement, "39000", message);
+                }
+            }
+            // Correct password signs; the unprotected path ignores unrelated
+            // password text and an unrelated password on public keys is moot.
+            assert!(query_bool(&format!(
+                "SELECT pgp_verify(pgp_sign('{payload}'::text, decode('{key}', 'hex'), \
+                 'secret', '', {V6_T0}), decode('{public}', 'hex'), \
+                 (now() + interval '1 hour'), ARRAY['{}']) = '{payload}'::text",
+                match *label {
+                    "protected-ed25519" => V6_PROTECTED_FPR,
+                    "protected-ed448" => V6_PROTECTED_ED448_FPR,
+                    _ => V6_SIGNSUB_PROTECTED_FPR,
+                }
+            )));
+        }
+
+        // An unprotected V6 key ignores supplied password text.
+        assert!(query_bool(&format!(
+            "SELECT pgp_sign('{payload}'::text, decode('{}', 'hex'), 'unused', '', \
+             {V6_T0}) IS NOT NULL",
+            hex(V6_ED25519_SEC)
+        )));
+
+        // Public keys, multiple key blocks and malformed protection headers.
+        let public = hex(V6_ED25519_PUB);
+        for (statement, code, message) in [
+            (
+                format!(
+                    "SELECT pgp_sign('{payload}'::text, decode('{public}', 'hex'), '', '', \
+                     {V6_T0})"
+                ),
+                "39000",
+                "Cannot sign with public key",
+            ),
+            (
+                format!(
+                    "SELECT pgp_sign_detached('{payload}'::text, decode('{public}', 'hex'), \
+                     '', '', {V6_T0})"
+                ),
+                "39000",
+                "Cannot sign with public key",
+            ),
+        ] {
+            expect_sql_error(&statement, code, message);
+        }
+        let mut multiple = V6_ED25519_SEC.to_vec();
+        multiple.extend_from_slice(V6_PROTECTED_SEC);
+        let multiple = hex(&multiple);
+        for statement in [
+            format!(
+                "SELECT pgp_sign('{payload}'::text, decode('{multiple}', 'hex'), \
+                 'secret', '', {V6_T0})"
+            ),
+            format!(
+                "SELECT pgp_sign_detached_bytea(decode('{payload_hex}', 'hex'), \
+                 decode('{multiple}', 'hex'), 'secret', '', {V6_T0})"
+            ),
+        ] {
+            expect_sql_error(&statement, "39000", "Several key blocks given");
+        }
+
+        let bad_cipher = rewrite_first_v6_secret_packet(V6_PROTECTED_SEC, |body, public_len| {
+            assert_eq!(body[public_len], 0xfd);
+            body[public_len + 2] = 6;
+        });
+        let bad_aead = rewrite_first_v6_secret_packet(V6_PROTECTED_SEC, |body, public_len| {
+            body[public_len + 3] = 99;
+        });
+        let bad_outer_len = rewrite_first_v6_secret_packet(V6_PROTECTED_SEC, |body, public_len| {
+            body[public_len + 1] -= 1;
+        });
+        for (key, code, message) in [
+            (hex(&bad_cipher), "39000", "Unsupported cipher algorithm"),
+            (hex(&bad_aead), "39000", "Unsupported cipher algorithm"),
+            (hex(&bad_outer_len), "39000", "Corrupt key packet"),
+        ] {
+            for statement in [
+                format!(
+                    "SELECT pgp_sign('{payload}'::text, decode('{key}', 'hex'), \
+                     'secret', '', {V6_T0})"
+                ),
+                format!(
+                    "SELECT pgp_sign_detached_bytea(decode('{payload_hex}', 'hex'), \
+                     decode('{key}', 'hex'), 'secret', '', {V6_T0})"
+                ),
+            ] {
+                expect_sql_error(&statement, code, message);
+            }
+        }
+
+        // The lifecycle-blind SQL 2.1 signing functions remain V4-only and
+        // reject V6 keys even in the default 2.6 installation.
+        let v6_key = hex(V6_ED25519_SEC);
+        let frozen_calls = [
+            format!("pgp_sign('x'::text, decode('{v6_key}', 'hex'))"),
+            format!("pgp_sign('x'::text, decode('{v6_key}', 'hex'), '')"),
+            format!("pgp_sign('x'::text, decode('{v6_key}', 'hex'), '', '')"),
+            format!("pgp_sign_bytea(decode('78', 'hex'), decode('{v6_key}', 'hex'))"),
+            format!("pgp_sign_bytea(decode('78', 'hex'), decode('{v6_key}', 'hex'), '')"),
+            format!("pgp_sign_bytea(decode('78', 'hex'), decode('{v6_key}', 'hex'), '', '')"),
+            format!("pgp_sign_detached('x'::text, decode('{v6_key}', 'hex'))"),
+            format!("pgp_sign_detached('x'::text, decode('{v6_key}', 'hex'), '')"),
+            format!("pgp_sign_detached('x'::text, decode('{v6_key}', 'hex'), '', '')"),
+            format!("pgp_sign_detached_bytea(decode('78', 'hex'), decode('{v6_key}', 'hex'))"),
+            format!("pgp_sign_detached_bytea(decode('78', 'hex'), decode('{v6_key}', 'hex'), '')"),
+            format!(
+                "pgp_sign_detached_bytea(decode('78', 'hex'), decode('{v6_key}', 'hex'), \
+                 '', '')"
+            ),
+        ];
+        for call in frozen_calls {
+            expect_sql_error(&format!("SELECT {call}"), "39000", "Corrupt key packet");
+        }
+
+        // STRICT: NULL in any argument yields NULL through the unified
+        // lifecycle-aware signing overloads.
+        let key = hex(V6_ED25519_SEC);
+        let payload_hex = hex(payload.as_bytes());
+        for statement in [
+            format!("SELECT pgp_sign(NULL::text, decode('{key}', 'hex'), '', '', {V6_T0}) IS NULL"),
+            format!("SELECT pgp_sign('{payload}'::text, NULL::bytea, '', '', {V6_T0}) IS NULL"),
+            format!(
+                "SELECT pgp_sign('{payload}'::text, decode('{key}', 'hex'), \
+                 NULL::text, '', {V6_T0}) IS NULL"
+            ),
+            format!(
+                "SELECT pgp_sign('{payload}'::text, decode('{key}', 'hex'), \
+                 '', NULL::text, {V6_T0}) IS NULL"
+            ),
+            format!(
+                "SELECT pgp_sign('{payload}'::text, decode('{key}', 'hex'), \
+                 '', '', NULL::timestamptz) IS NULL"
+            ),
+            format!(
+                "SELECT pgp_sign_bytea(NULL::bytea, decode('{key}', 'hex'), \
+                 '', '', {V6_T0}) IS NULL"
+            ),
+            format!(
+                "SELECT pgp_sign_detached(NULL::text, decode('{key}', 'hex'), \
+                 '', '', {V6_T0}) IS NULL"
+            ),
+            format!(
+                "SELECT pgp_sign_detached_bytea(decode('{payload_hex}', 'hex'), \
+                 decode('{key}', 'hex'), '', '', {V6_T0}) IS NOT NULL"
             ),
         ] {
             assert!(query_bool(&statement), "{statement}");

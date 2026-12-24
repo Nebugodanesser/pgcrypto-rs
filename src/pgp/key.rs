@@ -836,6 +836,10 @@ fn map_unwrap_error(err: Error) -> SecretError {
 /// a corrupt packet.
 pub(crate) fn validate_secret(body: &[u8], password: Option<&[u8]>) -> Result<(), SecretError> {
     let unwrapped = unwrap_secret_with(body, password, true).map_err(map_unwrap_error)?;
+    validate_unwrapped_secret(&unwrapped)
+}
+
+fn validate_unwrapped_secret(unwrapped: &UnwrappedSecret<'_>) -> Result<(), SecretError> {
     let count = match unwrapped.algorithm {
         ALG_RSA_ENCRYPT_SIGN | ALG_RSA_ENCRYPT | ALG_RSA_SIGN => 4,
         ALG_DSA | ALG_ELGAMAL_ENCRYPT | ALG_ECDH | ALG_ECDSA | ALG_EDDSA => 1,
@@ -900,6 +904,184 @@ pub(crate) fn rsa_secret(body: &[u8], password: Option<&[u8]>) -> Result<RsaSecr
         n: unwrapped.public[0].clone(),
         d: mpis.into_iter().next().ok_or(Error::CorruptKey)?.1,
     })
+}
+
+/// Whether a V6 secret key packet carries password-protected secret material.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum V6SecretProtection {
+    Unprotected,
+    Encrypted,
+}
+
+impl V6SecretProtection {
+    pub(crate) fn is_encrypted(self) -> bool {
+        matches!(self, Self::Encrypted)
+    }
+}
+
+fn is_v6_cfb_cipher(code: u8) -> bool {
+    matches!(code, 1 | 2 | 3 | 4 | 7 | 8 | 9 | 10 | 11 | 12 | 13)
+}
+
+fn is_v6_aead_cipher(code: u8) -> bool {
+    matches!(code, 7..=9)
+}
+
+fn v6_cipher_block_size(code: u8) -> usize {
+    match code {
+        1..=4 => 8,
+        7..=13 => 16,
+        _ => 0,
+    }
+}
+
+fn v6_aead_nonce_size(code: u8) -> Option<usize> {
+    match code {
+        1 => Some(16), // EAX
+        2 => Some(15), // OCB
+        3 => Some(12), // GCM
+        _ => None,
+    }
+}
+
+fn validate_v6_s2k_hash(byte: u8) -> Result<(), SecretError> {
+    // V6 packets must not use MD5, SHA-1 or RIPEMD-160, and the remaining
+    // supported S2K hashes are the SHA-2/SHA-3 digests verified by rPGP.
+    match byte {
+        8 | 9 | 10 | 11 | 12 | 14 => Ok(()),
+        _ => Err(SecretError::CorruptKey),
+    }
+}
+
+/// Parse and validate one V6 String-to-Key specifier, returning its encoded
+/// length (type byte plus parameters).
+fn validate_v6_s2k(reader: &mut Reader<'_>, aead: bool) -> Result<usize, SecretError> {
+    let start = reader.pos;
+    let typ = reader.byte().map_err(|_| SecretError::CorruptKey)?;
+    match typ {
+        1 => {
+            // Salted: allowed for V6 CFB, but rPGP's AEAD unlock only accepts
+            // Argon2 and IteratedAndSalted.
+            if aead {
+                return Err(SecretError::CorruptKey);
+            }
+            let hash = reader.byte().map_err(|_| SecretError::CorruptKey)?;
+            reader.bytes(8).map_err(|_| SecretError::CorruptKey)?;
+            validate_v6_s2k_hash(hash)?;
+        }
+        3 => {
+            let hash = reader.byte().map_err(|_| SecretError::CorruptKey)?;
+            reader.bytes(8).map_err(|_| SecretError::CorruptKey)?;
+            reader.byte().map_err(|_| SecretError::CorruptKey)?;
+            validate_v6_s2k_hash(hash)?;
+        }
+        4 => {
+            // Argon2 is only permitted with AEAD (S2K usage 253).
+            if !aead {
+                return Err(SecretError::CorruptKey);
+            }
+            reader.bytes(16).map_err(|_| SecretError::CorruptKey)?;
+            let t = reader.byte().map_err(|_| SecretError::CorruptKey)?;
+            let p = reader.byte().map_err(|_| SecretError::CorruptKey)?;
+            let m_enc = reader.byte().map_err(|_| SecretError::CorruptKey)?;
+            // Mirror rPGP's Argon2 limits so malformed parameters are
+            // reported as a corrupt packet rather than a password failure.
+            if t == 0 || p == 0 || t > 32 || p > 32 {
+                return Err(SecretError::CorruptKey);
+            }
+            let min_m = (p as f32).log2().ceil() as u8;
+            if m_enc < min_m || m_enc > 31 {
+                return Err(SecretError::CorruptKey);
+            }
+            let memory_kib = 1u32 << m_enc;
+            if memory_kib > 2 * 1024 * 1024 {
+                return Err(SecretError::CorruptKey);
+            }
+        }
+        // Simple (type 0), reserved/private/unknown types are not allowed for
+        // V6 secret keys.
+        _ => return Err(SecretError::CorruptKey),
+    }
+    Ok(reader.pos - start)
+}
+
+/// Validate the protection header of a V6 secret key packet before rPGP sees
+/// it.
+///
+/// rPGP validates these constraints again while unlocking, but reports every
+/// failure as a generic I/O error. Parsing the header here preserves the SQL
+/// API's distinct errors for an unsupported cipher, a malformed packet and a
+/// missing password, in the same cipher-first order as the V4 validation.
+pub(crate) fn validate_v6_secret_header(
+    body: &[u8],
+    public_len: usize,
+) -> Result<V6SecretProtection, SecretError> {
+    if public_len == 0 || public_len >= body.len() {
+        return Err(SecretError::CorruptKey);
+    }
+    let mut reader = Reader {
+        data: body,
+        pos: public_len,
+    };
+    let usage = reader.byte().map_err(|_| SecretError::CorruptKey)?;
+    match usage {
+        // Unprotected V6 secret material has no checksum; rPGP parses and
+        // validates the plaintext secret fields.
+        0 => Ok(V6SecretProtection::Unprotected),
+        253 => {
+            // V6 encrypted secret keys carry an outer count of the cumulative
+            // S2K parameter fields (cipher, AEAD mode, S2K length, S2K
+            // specifier and nonce).
+            let outer_len = reader.byte().map_err(|_| SecretError::CorruptKey)?;
+            let params_start = reader.pos;
+            let sym = reader.byte().map_err(|_| SecretError::CorruptKey)?;
+            if !is_v6_aead_cipher(sym) {
+                return Err(SecretError::UnsupportedCipher);
+            }
+            let aead = reader.byte().map_err(|_| SecretError::CorruptKey)?;
+            let Some(nonce_len) = v6_aead_nonce_size(aead) else {
+                return Err(SecretError::UnsupportedCipher);
+            };
+            let s2k_len = reader.byte().map_err(|_| SecretError::CorruptKey)?;
+            let actual = validate_v6_s2k(&mut reader, true)?;
+            if usize::from(s2k_len) != actual {
+                return Err(SecretError::CorruptKey);
+            }
+            reader
+                .bytes(nonce_len)
+                .map_err(|_| SecretError::CorruptKey)?;
+            let actual_outer = reader.pos - params_start;
+            if outer_len == 0 || usize::from(outer_len) != actual_outer {
+                return Err(SecretError::CorruptKey);
+            }
+            Ok(V6SecretProtection::Encrypted)
+        }
+        254 => {
+            // The outer S2K length covers the cipher octet, the inner S2K
+            // length octet, the S2K specifier and the cipher IV.
+            let outer_len = reader.byte().map_err(|_| SecretError::CorruptKey)?;
+            let params_start = reader.pos;
+            let sym = reader.byte().map_err(|_| SecretError::CorruptKey)?;
+            if !is_v6_cfb_cipher(sym) {
+                return Err(SecretError::UnsupportedCipher);
+            }
+            let s2k_len = reader.byte().map_err(|_| SecretError::CorruptKey)?;
+            let actual = validate_v6_s2k(&mut reader, false)?;
+            if usize::from(s2k_len) != actual {
+                return Err(SecretError::CorruptKey);
+            }
+            reader
+                .bytes(v6_cipher_block_size(sym))
+                .map_err(|_| SecretError::CorruptKey)?;
+            let actual_outer = reader.pos - params_start;
+            if outer_len == 0 || usize::from(outer_len) != actual_outer {
+                return Err(SecretError::CorruptKey);
+            }
+            Ok(V6SecretProtection::Encrypted)
+        }
+        // V6 allows only S2K usage 0, 253 and 254.
+        _ => Err(SecretError::CorruptKey),
+    }
 }
 
 #[cfg(test)]
@@ -985,6 +1167,12 @@ mod tests {
     const V6_ED448_PUB: &[u8] = include_bytes!("../../tests/v6/generated/ed448-x448-v6.pub.gpg");
     const V6_SHA384_PUB: &[u8] =
         include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-sha384.pub.gpg");
+    const V6_PROTECTED_SEC: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-protected.sec.gpg");
+    const V6_ED448_PROTECTED_SEC: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed448-x448-v6-protected.sec.gpg");
+    const V6_SIGNSUB_PROTECTED_SEC: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-signsub-protected.sec.gpg");
 
     fn v6_id(data: &[u8]) -> String {
         key_id_v6(data).unwrap().as_text()
@@ -1129,5 +1317,299 @@ mod tests {
         let ed448_short = minimal_v6_key(6, ALG_ED448, &[0u8; 56]);
         assert_eq!(key_id_v6(&ed448_short), Err(Error::CorruptData));
         let _ = &mut packet;
+    }
+    /// Build a V6 packet body with a fake public prefix of `public_len`
+    /// bytes followed by the supplied secret protection header.
+    fn v6_secret_body(public_len: usize, header: &[u8]) -> Vec<u8> {
+        let mut body = vec![0u8; public_len];
+        body.extend_from_slice(header);
+        body
+    }
+
+    fn v6_salted_spec(hash: u8) -> Vec<u8> {
+        let mut spec = vec![1, hash];
+        spec.extend_from_slice(&[0x11; 8]);
+        spec
+    }
+
+    fn v6_iterated_spec(hash: u8) -> Vec<u8> {
+        let mut spec = vec![3, hash];
+        spec.extend_from_slice(&[0x22; 8]);
+        spec.push(96);
+        spec
+    }
+
+    fn v6_argon2_spec(t: u8, p: u8, m_enc: u8) -> Vec<u8> {
+        let mut spec = vec![4];
+        spec.extend_from_slice(&[0x33; 16]);
+        spec.extend_from_slice(&[t, p, m_enc]);
+        spec
+    }
+
+    fn v6_aead_header(sym: u8, aead: u8, spec: &[u8], nonce_len: usize) -> Vec<u8> {
+        let mut params = vec![sym, aead, spec.len() as u8];
+        params.extend_from_slice(spec);
+        params.extend_from_slice(&vec![0x44; nonce_len]);
+        let mut header = vec![253, params.len() as u8];
+        header.extend_from_slice(&params);
+        header
+    }
+
+    fn v6_cfb_header(sym: u8, spec: &[u8], iv_len: usize) -> Vec<u8> {
+        let mut params = vec![sym, spec.len() as u8];
+        params.extend_from_slice(spec);
+        params.extend_from_slice(&vec![0x55; iv_len]);
+        let mut header = vec![254, params.len() as u8];
+        header.extend_from_slice(&params);
+        header
+    }
+
+    #[test]
+    fn v6_secret_headers_accept_fixture_protection_and_unprotected_keys() {
+        for packet in parse_packets(V6_ED25519_SEC).expect("unprotected packets") {
+            if !matches!(packet.tag, TAG_SECRET_KEY | TAG_SECRET_SUBKEY) {
+                continue;
+            }
+            let public = parse_public_v6(&packet.body).expect("v6 public part");
+            assert_eq!(
+                validate_v6_secret_header(&packet.body, public.public_len),
+                Ok(V6SecretProtection::Unprotected)
+            );
+        }
+        for key in [
+            V6_PROTECTED_SEC,
+            V6_ED448_PROTECTED_SEC,
+            V6_SIGNSUB_PROTECTED_SEC,
+        ] {
+            let mut secret_packets = 0usize;
+            for packet in parse_packets(key).expect("protected packets") {
+                if !matches!(packet.tag, TAG_SECRET_KEY | TAG_SECRET_SUBKEY) {
+                    continue;
+                }
+                secret_packets += 1;
+                let public = parse_public_v6(&packet.body).expect("v6 public part");
+                assert_eq!(
+                    validate_v6_secret_header(&packet.body, public.public_len),
+                    Ok(V6SecretProtection::Encrypted)
+                );
+            }
+            assert!(secret_packets >= 2, "primary and subkey are protected");
+        }
+    }
+
+    #[test]
+    fn v6_secret_header_covers_aead_and_cfb_cipher_and_s2k_variants() {
+        const PUBLIC_LEN: usize = 42;
+        let check = |header: Vec<u8>| {
+            validate_v6_secret_header(&v6_secret_body(PUBLIC_LEN, &header), PUBLIC_LEN)
+        };
+
+        // S2K usage 0 is the only unprotected form.
+        assert_eq!(check(vec![0]), Ok(V6SecretProtection::Unprotected));
+
+        // AEAD (usage 253): AES-128/192/256 with EAX/OCB/GCM nonce sizes and
+        // Argon2 or iterated-and-salted S2K.
+        for (sym, aead, nonce_len) in [
+            (7, 1, 16),
+            (7, 2, 15),
+            (7, 3, 12),
+            (8, 1, 16),
+            (8, 3, 12),
+            (9, 2, 15),
+        ] {
+            for spec in [v6_argon2_spec(1, 1, 16), v6_iterated_spec(10)] {
+                assert_eq!(
+                    check(v6_aead_header(sym, aead, &spec, nonce_len)),
+                    Ok(V6SecretProtection::Encrypted),
+                    "sym {sym}, aead {aead}, spec {spec:?}"
+                );
+            }
+        }
+        for hash in [8, 9, 10, 11, 12, 14] {
+            assert_eq!(
+                check(v6_aead_header(9, 2, &v6_iterated_spec(hash), 15)),
+                Ok(V6SecretProtection::Encrypted)
+            );
+        }
+
+        // CFB (usage 254): both block sizes and salted/iterated S2K, with the
+        // allowed V6 S2K hashes.
+        for (sym, iv_len) in [
+            (1, 8),
+            (2, 8),
+            (3, 8),
+            (4, 8),
+            (7, 16),
+            (8, 16),
+            (9, 16),
+            (10, 16),
+            (11, 16),
+            (12, 16),
+            (13, 16),
+        ] {
+            for hash in [8, 9, 10, 11, 12, 14] {
+                for spec in [v6_salted_spec(hash), v6_iterated_spec(hash)] {
+                    assert_eq!(
+                        check(v6_cfb_header(sym, &spec, iv_len)),
+                        Ok(V6SecretProtection::Encrypted),
+                        "sym {sym}, hash {hash}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn v6_secret_header_rejects_malformed_or_unsupported_protection() {
+        const PUBLIC_LEN: usize = 42;
+        let body = |header: &[u8]| v6_secret_body(PUBLIC_LEN, header);
+        let validate = |header: &[u8]| validate_v6_secret_header(&body(header), PUBLIC_LEN);
+
+        // Invalid public boundary and S2K usage values.
+        assert_eq!(
+            validate_v6_secret_header(&[0], 0),
+            Err(SecretError::CorruptKey)
+        );
+        assert_eq!(
+            validate_v6_secret_header(&[0; 8], 8),
+            Err(SecretError::CorruptKey)
+        );
+        for usage in [1, 2, 3, 252, 255] {
+            assert_eq!(validate(&[usage]), Err(SecretError::CorruptKey));
+        }
+
+        // AEAD cipher/AEAD mode errors are reported as unsupported cipher.
+        let valid_aead = v6_aead_header(9, 2, &v6_argon2_spec(1, 1, 16), 15);
+        for sym in [0, 1, 5, 6, 10, 14, 99] {
+            let mut header = valid_aead.clone();
+            header[2] = sym;
+            assert_eq!(
+                validate(&header),
+                Err(SecretError::UnsupportedCipher),
+                "AEAD cipher {sym}"
+            );
+        }
+        for aead in [0, 4, 99] {
+            let mut header = valid_aead.clone();
+            header[3] = aead;
+            assert_eq!(
+                validate(&header),
+                Err(SecretError::UnsupportedCipher),
+                "AEAD mode {aead}"
+            );
+        }
+
+        // CFB cipher errors are reported as unsupported cipher.
+        let valid_cfb = v6_cfb_header(7, &v6_salted_spec(8), 16);
+        for sym in [0, 5, 6, 14, 99] {
+            let mut header = valid_cfb.clone();
+            header[2] = sym;
+            assert_eq!(
+                validate(&header),
+                Err(SecretError::UnsupportedCipher),
+                "CFB cipher {sym}"
+            );
+        }
+
+        // Outer and inner S2K lengths must match the encoded header.
+        for header in [&valid_aead, &valid_cfb] {
+            let mut zero_outer = header.clone();
+            zero_outer[1] = 0;
+            assert_eq!(validate(&zero_outer), Err(SecretError::CorruptKey));
+            let mut short_outer = header.clone();
+            short_outer[1] -= 1;
+            assert_eq!(validate(&short_outer), Err(SecretError::CorruptKey));
+            let mut long_outer = header.clone();
+            long_outer[1] += 1;
+            assert_eq!(validate(&long_outer), Err(SecretError::CorruptKey));
+            let mut wrong_s2k_len = header.clone();
+            wrong_s2k_len[4] += 1;
+            assert_eq!(validate(&wrong_s2k_len), Err(SecretError::CorruptKey));
+            // Every truncated prefix fails closed.
+            for end in 0..header.len() {
+                assert_eq!(
+                    validate(&header[..end]),
+                    Err(SecretError::CorruptKey),
+                    "truncated at {end}"
+                );
+            }
+        }
+
+        // Simple, salted-with-AEAD and unknown S2K types are invalid for the
+        // selected protection mode.
+        let simple = vec![0];
+        let mut h = v6_aead_header(9, 2, &simple, 15);
+        h[1] = (h.len() - 2) as u8;
+        assert_eq!(validate(&h), Err(SecretError::CorruptKey));
+        let salted = v6_salted_spec(8);
+        let h = v6_aead_header(9, 2, &salted, 15);
+        // Header already carries a correct outer length; only the S2K type
+        // makes it invalid.
+        assert_eq!(validate(&h), Err(SecretError::CorruptKey));
+        for typ in [2, 5, 255] {
+            let mut spec = v6_salted_spec(8);
+            spec[0] = typ;
+            assert_eq!(
+                validate(&v6_cfb_header(7, &spec, 16)),
+                Err(SecretError::CorruptKey)
+            );
+            assert_eq!(
+                validate(&v6_aead_header(9, 2, &spec, 15)),
+                Err(SecretError::CorruptKey)
+            );
+        }
+
+        // CFB rejects Argon2; AEAD rejects hashes outside the V6 allowlist.
+        let argon2 = v6_argon2_spec(1, 1, 16);
+        assert_eq!(
+            validate(&v6_cfb_header(7, &argon2, 16)),
+            Err(SecretError::CorruptKey)
+        );
+        for hash in [0, 1, 2, 3, 4, 5, 6, 7, 13, 255] {
+            assert_eq!(
+                validate(&v6_cfb_header(7, &v6_salted_spec(hash), 16)),
+                Err(SecretError::CorruptKey),
+                "CFB hash {hash}"
+            );
+            assert_eq!(
+                validate(&v6_cfb_header(7, &v6_iterated_spec(hash), 16)),
+                Err(SecretError::CorruptKey),
+                "CFB iterated hash {hash}"
+            );
+            assert_eq!(
+                validate(&v6_aead_header(9, 2, &v6_iterated_spec(hash), 15)),
+                Err(SecretError::CorruptKey),
+                "AEAD iterated hash {hash}"
+            );
+        }
+
+        // Argon2 parameters mirror rPGP's bounds.
+        for (t, p, m_enc) in [
+            (0, 1, 16),
+            (1, 0, 16),
+            (33, 1, 16),
+            (1, 33, 16),
+            (1, 2, 0),
+            (1, 32, 4),
+            (1, 1, 32),
+            (1, 1, 255),
+        ] {
+            let spec = v6_argon2_spec(t, p, m_enc);
+            assert_eq!(
+                validate(&v6_aead_header(9, 2, &spec, 15)),
+                Err(SecretError::CorruptKey),
+                "Argon2 t={t} p={p} m={m_enc}"
+            );
+        }
+
+        // A short AEAD nonce or CFB IV is corrupt.
+        let mut short_nonce = valid_aead.clone();
+        short_nonce.pop();
+        short_nonce[1] -= 1;
+        assert_eq!(validate(&short_nonce), Err(SecretError::CorruptKey));
+        let mut short_iv = valid_cfb.clone();
+        short_iv.pop();
+        short_iv[1] -= 1;
+        assert_eq!(validate(&short_iv), Err(SecretError::CorruptKey));
     }
 }

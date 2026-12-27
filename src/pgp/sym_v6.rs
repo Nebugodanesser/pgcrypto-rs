@@ -35,26 +35,23 @@ fn fixed_header(tag: Tag, len: usize) -> Result<PacketHeader, Error> {
 }
 
 /// Strict Argon2 S2K parameter bounds, matching rPGP and protected-key
-/// validation so malformed packets are rejected before any KDF work.
+/// validation so malformed packets are rejected before any KDF work. RFC
+/// 9580 encodes memory as 2^m_enc KiB with m_enc from 3 + ceil(log2(p))
+/// (8*p KiB) to 21 (2 GiB, rPGP's cap).
 fn validate_argon2(t: u8, p: u8, m_enc: u8) -> Result<(), Error> {
-    if t == 0 || p == 0 || t > 32 || p > 32 {
-        return Err(Error::CorruptData);
+    if super::key::v6_argon2_params_valid(t, p, m_enc) {
+        Ok(())
+    } else {
+        Err(Error::CorruptData)
     }
-    // RFC 9580 encodes memory as 2^m_enc KiB with m_enc from
-    // 3 + ceil(log2(p)) (8*p KiB) to 21 (2 GiB, rPGP's cap). Reject larger
-    // values before rPGP can attempt an allocation.
-    let min_m = 3 + (f32::from(p)).log2().ceil() as u8;
-    if m_enc < min_m || m_enc > 21 {
-        return Err(Error::CorruptData);
-    }
-    Ok(())
 }
 
 /// V6 packets must not use MD5, SHA-1 or RIPEMD-160 in an S2K KDF.
 fn validate_v6_hash(code: u8) -> Result<(), Error> {
-    match code {
-        8 | 9 | 10 | 11 | 12 | 14 => Ok(()),
-        _ => Err(Error::CorruptData),
+    if super::key::v6_s2k_hash_supported(code) {
+        Ok(())
+    } else {
+        Err(Error::CorruptData)
     }
 }
 
@@ -120,12 +117,14 @@ fn skesk_cipher(code: u8) -> Result<(Cipher, SymmetricKeyAlgorithm), Error> {
 }
 
 fn aead_from_code(code: u8) -> Result<(AeadAlgorithm, usize), Error> {
-    match code {
-        1 => Ok((AeadAlgorithm::Eax, 16)),
-        2 => Ok((AeadAlgorithm::Ocb, 15)),
-        3 => Ok((AeadAlgorithm::Gcm, 12)),
-        _ => Err(Error::CorruptData),
-    }
+    let aead = match code {
+        1 => AeadAlgorithm::Eax,
+        2 => AeadAlgorithm::Ocb,
+        3 => AeadAlgorithm::Gcm,
+        _ => return Err(Error::CorruptData),
+    };
+    let nonce_len = super::key::v6_aead_nonce_size(code).ok_or(Error::CorruptData)?;
+    Ok((aead, nonce_len))
 }
 
 struct SkeskMeta {
@@ -1667,6 +1666,212 @@ expect-compress-algo=0,expect-unicode-mode=0";
             decrypt(&repackage(&v5), b"password", false).unwrap_err(),
             Error::UnsupportedKeyVersion
         );
+    }
+
+    #[test]
+    fn v6_skesk_and_v4_argon2_error_precedence_and_bounds() {
+        let parts = v6_message(b"payload");
+        let with_skesk = |mutate: &dyn Fn(&mut Vec<u8>)| {
+            let mut parts = parts.clone();
+            mutate(&mut parts[0].1);
+            repackage(&parts)
+        };
+
+        // Options parsing precedes packet/password validation.
+        let mut malformed = v6_message(b"payload");
+        malformed[0].1[2] = 6;
+        let malformed = repackage(&malformed);
+        for password in [&b"password"[..], &b"wrong"[..]] {
+            assert_eq!(
+                decrypt_with_options(&malformed, password, Some(b"bogus=1"), false)
+                    .0
+                    .unwrap_err(),
+                Error::Argument
+            );
+            assert_eq!(
+                decrypt(&malformed, password, false).unwrap_err(),
+                Error::UnsupportedCipher
+            );
+        }
+
+        // Header validation order: cipher before AEAD/S2K, then AEAD, then S2K
+        // length/type/hash/bounds. None of these run the KDF or depend on the
+        // supplied passphrase.
+        let cipher_first = with_skesk(&|body| {
+            body[2] = 6;
+            body[3] = 99;
+            body[4] = 0;
+            body[5] = 2;
+            body[6] = 0;
+        });
+        let aead_before_s2k = with_skesk(&|body| {
+            body[2] = 7;
+            body[3] = 99;
+            body[4] = 0;
+            body[5] = 2;
+            body[6] = 0;
+        });
+        let bad_s2k_len = with_skesk(&|body| {
+            body[4] = 0;
+            body[5] = 2;
+        });
+        for key in [&cipher_first, &aead_before_s2k, &bad_s2k_len] {
+            for password in [&b"password"[..], &b"wrong"[..]] {
+                let expected = if std::ptr::eq(key, &cipher_first) {
+                    Error::UnsupportedCipher
+                } else {
+                    Error::CorruptData
+                };
+                assert_eq!(decrypt(key, password, false).unwrap_err(), expected);
+            }
+        }
+        for (offset, value) in [
+            (5usize, 2u8),
+            (5, 255),
+            (6, 0),
+            (6, 2),
+            (6, 7),
+            (6, 13),
+            (6, 15),
+        ] {
+            let key = with_skesk(&|body| body[offset] = value);
+            for password in [&b"password"[..], &b"wrong"[..]] {
+                assert_eq!(
+                    decrypt(&key, password, false).unwrap_err(),
+                    Error::CorruptData,
+                    "offset {offset} value {value}"
+                );
+            }
+        }
+
+        // Argon2 SKESK bounds (t/p 1..=32, m_enc in
+        // 3+ceil(log2(p))..=21) are checked before key derivation.
+        let argon_parts = v6_message_with(
+            b"password",
+            SymmetricKeyAlgorithm::AES128,
+            SymmetricKeyAlgorithm::AES128,
+            AeadAlgorithm::Ocb,
+            argon2_s2k(),
+            b'b',
+            b"argon2 payload",
+        );
+        assert_eq!(argon_parts[0].1[4], 20);
+        assert_eq!(argon_parts[0].1[5], 4);
+        assert_eq!(&argon_parts[0].1[22..25], &[1, 1, 3]);
+        let argon_message = repackage(&argon_parts);
+        assert_eq!(
+            decrypt(&argon_message, b"password", false)
+                .expect("argon2 baseline")
+                .data,
+            b"argon2 payload"
+        );
+        let with_argon = |mutate: &dyn Fn(&mut Vec<u8>)| {
+            let mut parts = argon_parts.clone();
+            mutate(&mut parts[0].1);
+            repackage(&parts)
+        };
+        for (offset, value) in [
+            (22usize, 0u8),
+            (22, 33),
+            (23, 0),
+            (23, 33),
+            (24, 2),
+            (24, 22),
+            (24, 255),
+        ] {
+            let key = with_argon(&|body| body[offset] = value);
+            for password in [&b"password"[..], &b"wrong"[..]] {
+                assert_eq!(
+                    decrypt(&key, password, false).unwrap_err(),
+                    Error::CorruptData,
+                    "Argon2 offset {offset} value {value}"
+                );
+            }
+        }
+
+        // Exact lower memory bound for p=2: m_enc=4 is accepted, m_enc=3 is
+        // rejected before the KDF.
+        let p2_parts = v6_message_with(
+            b"password",
+            SymmetricKeyAlgorithm::AES128,
+            SymmetricKeyAlgorithm::AES128,
+            AeadAlgorithm::Ocb,
+            StringToKey::Argon2 {
+                salt: [0x44; 16],
+                t: 1,
+                p: 2,
+                m_enc: 4,
+            },
+            b'b',
+            b"p2 payload",
+        );
+        assert_eq!(
+            decrypt(&repackage(&p2_parts), b"password", false)
+                .expect("p=2 m_enc=4")
+                .data,
+            b"p2 payload"
+        );
+        let mut too_little_memory = p2_parts;
+        too_little_memory[0].1[24] = 3;
+        assert_eq!(
+            decrypt(&repackage(&too_little_memory), b"password", false).unwrap_err(),
+            Error::CorruptData
+        );
+
+        // v4 SKESK Argon2 follows the same checks and precedence without
+        // changing the frozen v4 parser.
+        let inner = literal_inner(b'b', b"payload");
+        let v4_parts = v4_argon2_parts(b"password", SymmetricKeyAlgorithm::AES128, true, &inner);
+        assert_eq!(&v4_parts[0].1[19..22], &[1, 1, 3]);
+        assert_eq!(
+            decrypt(&repackage(&v4_parts), b"password", false)
+                .expect("v4 argon2 baseline")
+                .data,
+            b"payload"
+        );
+        let with_v4 = |mutate: &dyn Fn(&mut Vec<u8>)| {
+            let mut parts = v4_parts.clone();
+            mutate(&mut parts[0].1);
+            repackage(&parts)
+        };
+        let bad_cipher = with_v4(&|body| {
+            body[1] = 5;
+            body[19] = 0;
+        });
+        for password in [&b"password"[..], &b"wrong"[..]] {
+            assert_eq!(
+                decrypt(&bad_cipher, password, false).unwrap_err(),
+                Error::UnsupportedCipher
+            );
+        }
+        let bad_type = with_v4(&|body| {
+            body[2] = 3;
+            body[19] = 0;
+        });
+        for password in [&b"password"[..], &b"wrong"[..]] {
+            assert_eq!(
+                decrypt(&bad_type, password, false).unwrap_err(),
+                Error::CorruptData
+            );
+        }
+        for (offset, value) in [
+            (19usize, 0u8),
+            (19, 33),
+            (20, 0),
+            (20, 33),
+            (21, 2),
+            (21, 22),
+            (21, 255),
+        ] {
+            let key = with_v4(&|body| body[offset] = value);
+            for password in [&b"password"[..], &b"wrong"[..]] {
+                assert_eq!(
+                    decrypt(&key, password, false).unwrap_err(),
+                    Error::CorruptData,
+                    "v4 Argon2 offset {offset} value {value}"
+                );
+            }
+        }
     }
 
     #[test]

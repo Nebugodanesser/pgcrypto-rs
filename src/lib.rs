@@ -262,12 +262,24 @@ fn text_result(bytes: Vec<u8>) -> Vec<u8> {
     bytes
 }
 
+/// Copy a PostgreSQL-owned password/passphrase argument into a zeroizing
+/// buffer for the duration of one PGP call so the extension's copy is cleared
+/// promptly. PostgreSQL remains responsible for its own argument memory.
+fn zeroizing_password_copy(password: &[u8]) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(password.to_vec())
+}
+
+fn zeroizing_optional_password(password: Option<&[u8]>) -> Option<Zeroizing<Vec<u8>>> {
+    password.map(zeroizing_password_copy)
+}
+
 fn pgp_sym_encrypt_inner(
     data: &[u8],
     passphrase: &[u8],
     options: Option<&[u8]>,
     text: bool,
 ) -> Vec<u8> {
+    let passphrase = zeroizing_password_copy(passphrase);
     let unicode = if text {
         pgp::unicode_mode(options).unwrap_or_else(|err| error::pgp(err))
     } else {
@@ -282,7 +294,8 @@ fn pgp_sym_encrypt_inner(
     } else {
         data.to_vec()
     });
-    pgp::sym_encrypt(&data, passphrase, options, text).unwrap_or_else(|err| error::pgp(err))
+    pgp::sym_encrypt(&data, passphrase.as_slice(), options, text)
+        .unwrap_or_else(|err| error::pgp(err))
 }
 
 fn pgp_sym_decrypt_inner(
@@ -291,6 +304,7 @@ fn pgp_sym_decrypt_inner(
     options: Option<&[u8]>,
     text: bool,
 ) -> Vec<u8> {
+    let passphrase = zeroizing_password_copy(passphrase);
     let mut notice = |message: &str| {
         ereport!(
             NOTICE,
@@ -298,7 +312,7 @@ fn pgp_sym_decrypt_inner(
             message.to_string()
         );
     };
-    let mut decrypted = pgp::sym_decrypt(data, passphrase, options, text, &mut notice)
+    let mut decrypted = pgp::sym_decrypt(data, passphrase.as_slice(), options, text, &mut notice)
         .unwrap_or_else(|err| error::pgp(err));
     if text && decrypted.unicode {
         let converted = convert_charset(&decrypted.data, PG_UTF8, unsafe {
@@ -376,6 +390,7 @@ fn pgp_sym_decrypt_unified_inner(
     options: Option<&[u8]>,
     text: bool,
 ) -> Vec<u8> {
+    let passphrase = zeroizing_password_copy(passphrase);
     let mut notice = |message: &str| {
         ereport!(
             NOTICE,
@@ -383,8 +398,9 @@ fn pgp_sym_decrypt_unified_inner(
             message.to_string()
         );
     };
-    let mut decrypted = pgp::sym_decrypt_unified(data, passphrase, options, text, &mut notice)
-        .unwrap_or_else(|err| error::pgp(err));
+    let mut decrypted =
+        pgp::sym_decrypt_unified(data, passphrase.as_slice(), options, text, &mut notice)
+            .unwrap_or_else(|err| error::pgp(err));
     if text && decrypted.unicode {
         let converted = convert_charset(&decrypted.data, PG_UTF8, unsafe {
             pgrx::pg_sys::GetDatabaseEncoding()
@@ -491,6 +507,8 @@ fn pgp_pub_decrypt_inner(
     options: Option<&[u8]>,
     text: bool,
 ) -> Vec<u8> {
+    let password = zeroizing_optional_password(password);
+    let password = password.as_ref().map(|password| password.as_slice());
     let mut notice = |message: &str| {
         ereport!(
             NOTICE,
@@ -634,6 +652,8 @@ fn pgp_pub_decrypt_unified_inner(
     options: Option<&[u8]>,
     text: bool,
 ) -> Vec<u8> {
+    let password = zeroizing_optional_password(password);
+    let password = password.as_ref().map(|password| password.as_slice());
     let mut notice = |message: &str| {
         ereport!(
             NOTICE,
@@ -774,6 +794,8 @@ fn pgp_sign_inner(
     password: Option<&[u8]>,
     options: Option<&[u8]>,
 ) -> Vec<u8> {
+    let password = zeroizing_optional_password(password);
+    let password = password.as_ref().map(|password| password.as_slice());
     pgp::sign_message(data, key, password, options).unwrap_or_else(|err| error::signing(err))
 }
 
@@ -824,6 +846,8 @@ fn pgp_sign_detached_inner(
     password: Option<&[u8]>,
     options: Option<&[u8]>,
 ) -> Vec<u8> {
+    let password = zeroizing_optional_password(password);
+    let password = password.as_ref().map(|password| password.as_slice());
     pgp::sign_detached(data, key, password, options).unwrap_or_else(|err| error::signing(err))
 }
 
@@ -1039,7 +1063,8 @@ fn pgp_sign_at(
     at_time: pgrx::datum::TimestampWithTimeZone,
 ) -> Vec<u8> {
     let at_time = timestamptz_to_unix_seconds(at_time);
-    pgp::sign_message_at(data, key, Some(password), Some(options), at_time)
+    let password = zeroizing_password_copy(password);
+    pgp::sign_message_at(data, key, Some(password.as_slice()), Some(options), at_time)
         .unwrap_or_else(|err| error::signing(err))
 }
 
@@ -1052,7 +1077,8 @@ fn pgp_sign_bytea_at(
     at_time: pgrx::datum::TimestampWithTimeZone,
 ) -> Vec<u8> {
     let at_time = timestamptz_to_unix_seconds(at_time);
-    pgp::sign_message_at(data, key, Some(password), Some(options), at_time)
+    let password = zeroizing_password_copy(password);
+    pgp::sign_message_at(data, key, Some(password.as_slice()), Some(options), at_time)
         .unwrap_or_else(|err| error::signing(err))
 }
 
@@ -1065,7 +1091,8 @@ fn pgp_sign_detached_at(
     at_time: pgrx::datum::TimestampWithTimeZone,
 ) -> Vec<u8> {
     let at_time = timestamptz_to_unix_seconds(at_time);
-    pgp::sign_detached_at(data, key, Some(password), Some(options), at_time)
+    let password = zeroizing_password_copy(password);
+    pgp::sign_detached_at(data, key, Some(password.as_slice()), Some(options), at_time)
         .unwrap_or_else(|err| error::signing(err))
 }
 
@@ -1078,7 +1105,8 @@ fn pgp_sign_detached_bytea_at(
     at_time: pgrx::datum::TimestampWithTimeZone,
 ) -> Vec<u8> {
     let at_time = timestamptz_to_unix_seconds(at_time);
-    pgp::sign_detached_at(data, key, Some(password), Some(options), at_time)
+    let password = zeroizing_password_copy(password);
+    pgp::sign_detached_at(data, key, Some(password.as_slice()), Some(options), at_time)
         .unwrap_or_else(|err| error::signing(err))
 }
 
@@ -1093,7 +1121,8 @@ fn pgp_sign_unified_at(
     at_time: pgrx::datum::TimestampWithTimeZone,
 ) -> Vec<u8> {
     let at_time = timestamptz_to_unix_seconds(at_time);
-    pgp::sign_message_unified_at(data, key, Some(password), Some(options), at_time)
+    let password = zeroizing_password_copy(password);
+    pgp::sign_message_unified_at(data, key, Some(password.as_slice()), Some(options), at_time)
         .unwrap_or_else(|err| error::signing(err))
 }
 
@@ -1106,7 +1135,8 @@ fn pgp_sign_bytea_unified_at(
     at_time: pgrx::datum::TimestampWithTimeZone,
 ) -> Vec<u8> {
     let at_time = timestamptz_to_unix_seconds(at_time);
-    pgp::sign_message_unified_at(data, key, Some(password), Some(options), at_time)
+    let password = zeroizing_password_copy(password);
+    pgp::sign_message_unified_at(data, key, Some(password.as_slice()), Some(options), at_time)
         .unwrap_or_else(|err| error::signing(err))
 }
 
@@ -1125,7 +1155,8 @@ fn pgp_sign_detached_unified_at(
     at_time: pgrx::datum::TimestampWithTimeZone,
 ) -> Vec<u8> {
     let at_time = timestamptz_to_unix_seconds(at_time);
-    pgp::sign_detached_unified_at(data, key, Some(password), Some(options), at_time)
+    let password = zeroizing_password_copy(password);
+    pgp::sign_detached_unified_at(data, key, Some(password.as_slice()), Some(options), at_time)
         .unwrap_or_else(|err| error::signing(err))
 }
 
@@ -1144,7 +1175,8 @@ fn pgp_sign_detached_bytea_unified_at(
     at_time: pgrx::datum::TimestampWithTimeZone,
 ) -> Vec<u8> {
     let at_time = timestamptz_to_unix_seconds(at_time);
-    pgp::sign_detached_unified_at(data, key, Some(password), Some(options), at_time)
+    let password = zeroizing_password_copy(password);
+    pgp::sign_detached_unified_at(data, key, Some(password.as_slice()), Some(options), at_time)
         .unwrap_or_else(|err| error::signing(err))
 }
 
@@ -6880,8 +6912,9 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
         packet
     }
 
-    fn rewrite_first_v6_secret_packet(
+    fn rewrite_v6_secret_packet(
         key: &[u8],
+        target_tag: u8,
         mutate: impl FnOnce(&mut [u8], usize),
     ) -> Vec<u8> {
         let mut out = Vec::with_capacity(key.len());
@@ -6942,7 +6975,7 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
             let body_start = pos;
             let body_end = body_start + len;
             let mut body = key[body_start..body_end].to_vec();
-            if matches!(tag, 5 | 7) && pending.is_some() {
+            if tag == target_tag && pending.is_some() {
                 let material_len =
                     u32::from_be_bytes(body[6..10].try_into().expect("key material length"))
                         as usize;
@@ -6953,8 +6986,18 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
             out.extend_from_slice(&body);
             pos = body_end;
         }
-        assert!(pending.is_none(), "key has a V6 secret packet");
+        assert!(
+            pending.is_none(),
+            "key has a V6 secret packet with tag {target_tag}"
+        );
         out
+    }
+
+    fn rewrite_first_v6_secret_packet(
+        key: &[u8],
+        mutate: impl FnOnce(&mut [u8], usize),
+    ) -> Vec<u8> {
+        rewrite_v6_secret_packet(key, 5, mutate)
     }
 
     fn status_rows_v6_sql(key: &[u8], at_time: &str, anchors: &str) -> String {
@@ -9065,32 +9108,128 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
             expect_sql_error(&statement, "39000", "Several key blocks given");
         }
 
-        let bad_cipher = rewrite_first_v6_secret_packet(V6_PROTECTED_SEC, |body, public_len| {
-            assert_eq!(body[public_len], 0xfd);
-            body[public_len + 2] = 6;
-        });
-        let bad_aead = rewrite_first_v6_secret_packet(V6_PROTECTED_SEC, |body, public_len| {
-            body[public_len + 3] = 99;
-        });
-        let bad_outer_len = rewrite_first_v6_secret_packet(V6_PROTECTED_SEC, |body, public_len| {
-            body[public_len + 1] -= 1;
-        });
-        for (key, code, message) in [
-            (hex(&bad_cipher), "39000", "Unsupported cipher algorithm"),
-            (hex(&bad_aead), "39000", "Unsupported cipher algorithm"),
-            (hex(&bad_outer_len), "39000", "Corrupt key packet"),
+        for (_fixture, secret) in [
+            ("ed25519", V6_PROTECTED_SEC),
+            ("ed448", V6_PROTECTED_ED448_SEC),
         ] {
-            for statement in [
-                format!(
-                    "SELECT pgp_sign('{payload}'::text, decode('{key}', 'hex'), \
-                     'secret', '', {V6_T0})"
+            let tampered = [
+                (
+                    "usage",
+                    rewrite_first_v6_secret_packet(secret, |body, public_len| {
+                        assert_eq!(body[public_len], 0xfd);
+                        body[public_len] = 0xff;
+                    }),
+                    "Corrupt key packet",
                 ),
-                format!(
-                    "SELECT pgp_sign_detached_bytea(decode('{payload_hex}', 'hex'), \
-                     decode('{key}', 'hex'), 'secret', '', {V6_T0})"
+                (
+                    "cipher",
+                    rewrite_first_v6_secret_packet(secret, |body, public_len| {
+                        assert_eq!(body[public_len + 2], 9);
+                        body[public_len + 2] = 6;
+                    }),
+                    "Unsupported cipher algorithm",
                 ),
+                (
+                    "aead",
+                    rewrite_first_v6_secret_packet(secret, |body, public_len| {
+                        assert_eq!(body[public_len + 3], 2);
+                        body[public_len + 3] = 99;
+                    }),
+                    "Unsupported cipher algorithm",
+                ),
+                (
+                    "outer-length",
+                    rewrite_first_v6_secret_packet(secret, |body, public_len| {
+                        body[public_len + 1] -= 1;
+                    }),
+                    "Corrupt key packet",
+                ),
+                (
+                    "s2k-length",
+                    rewrite_first_v6_secret_packet(secret, |body, public_len| {
+                        body[public_len + 4] += 1;
+                    }),
+                    "Corrupt key packet",
+                ),
+                (
+                    "s2k-type",
+                    rewrite_first_v6_secret_packet(secret, |body, public_len| {
+                        assert_eq!(body[public_len + 5], 4);
+                        body[public_len + 5] = 1;
+                    }),
+                    "Corrupt key packet",
+                ),
+                (
+                    "argon2-t",
+                    rewrite_first_v6_secret_packet(secret, |body, public_len| {
+                        body[public_len + 22] = 0;
+                    }),
+                    "Corrupt key packet",
+                ),
+                (
+                    "argon2-p",
+                    rewrite_first_v6_secret_packet(secret, |body, public_len| {
+                        body[public_len + 23] = 33;
+                    }),
+                    "Corrupt key packet",
+                ),
+                (
+                    "argon2-m",
+                    rewrite_first_v6_secret_packet(secret, |body, public_len| {
+                        body[public_len + 24] = 22;
+                    }),
+                    "Corrupt key packet",
+                ),
+            ];
+            for (_label, key, message) in tampered {
+                let key = hex(&key);
+                for password in ["", "wrong", "secret"] {
+                    for statement in [
+                        format!(
+                            "SELECT pgp_sign('{payload}'::text, decode('{key}', 'hex'), \
+                             '{password}', '', {V6_T0})"
+                        ),
+                        format!(
+                            "SELECT pgp_sign_detached_bytea(decode('{payload_hex}', 'hex'), \
+                             decode('{key}', 'hex'), '{password}', '', {V6_T0})"
+                        ),
+                    ] {
+                        expect_sql_error(&statement, "39000", message);
+                    }
+                }
+            }
+
+            // Corrupting the AEAD nonce or ciphertext reaches unlock checks:
+            // empty passwords report the missing-password error and any
+            // supplied wrong password reports WrongPassword.
+            for key in [
+                rewrite_first_v6_secret_packet(secret, |body, public_len| {
+                    body[public_len + 25] ^= 1;
+                }),
+                rewrite_first_v6_secret_packet(secret, |body, public_len| {
+                    body[public_len + 40] ^= 1;
+                }),
             ] {
-                expect_sql_error(&statement, code, message);
+                let key = hex(&key);
+                for password in ["", "wrong", "secret"] {
+                    let message = if password.is_empty() {
+                        "Need password for secret key"
+                    } else {
+                        "Wrong password for secret key"
+                    };
+                    for statement in [
+                        format!(
+                            "SELECT pgp_sign('{payload}'::text, decode('{key}', 'hex'), \
+                             '{password}', '', {V6_T0})"
+                        ),
+                        format!(
+                            "SELECT pgp_sign_detached_bytea(decode('{payload_hex}', 'hex'), \
+                             decode('{key}', 'hex'), '{password}', '', {V6_T0})"
+                        ),
+                    ] {
+                        expect_sql_error(&statement, "39000", message);
+                    }
+                }
             }
         }
 
@@ -9701,6 +9840,149 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
             "39000",
             "Wrong password for secret key",
         );
+
+        // Tampered protected-key headers fail before password checks and KDF
+        // work for both protected fixtures. The encryption subkey (tag 7) is
+        // the packet selected for PKESK decryption.
+        let protected_fixtures = [
+            (
+                "ed25519",
+                V6_PROTECTED_PUB,
+                V6_PROTECTED_SEC,
+                hex(V6_ENCRYPTED_PROTECTED),
+            ),
+            (
+                "ed448",
+                V6_PROTECTED_ED448_PUB,
+                V6_PROTECTED_ED448_SEC,
+                query_text(&format!(
+                    "SELECT encode(pgp_pub_encrypt_bytea(decode('41', 'hex'), \
+                     decode('{}', 'hex')), 'hex')",
+                    hex(V6_PROTECTED_ED448_PUB)
+                )),
+            ),
+        ];
+        for (_fixture, _public, secret, message) in protected_fixtures {
+            let header_cases = [
+                (
+                    "usage",
+                    rewrite_v6_secret_packet(secret, 7, |body, public_len| {
+                        assert_eq!(body[public_len], 0xfd);
+                        body[public_len] = 0xff;
+                    }),
+                    "Corrupt key packet",
+                ),
+                (
+                    "cipher",
+                    rewrite_v6_secret_packet(secret, 7, |body, public_len| {
+                        assert_eq!(body[public_len + 2], 9);
+                        body[public_len + 2] = 6;
+                    }),
+                    "Unsupported cipher algorithm",
+                ),
+                (
+                    "aead",
+                    rewrite_v6_secret_packet(secret, 7, |body, public_len| {
+                        assert_eq!(body[public_len + 3], 2);
+                        body[public_len + 3] = 99;
+                    }),
+                    "Unsupported cipher algorithm",
+                ),
+                (
+                    "outer-length",
+                    rewrite_v6_secret_packet(secret, 7, |body, public_len| {
+                        body[public_len + 1] -= 1;
+                    }),
+                    "Corrupt key packet",
+                ),
+                (
+                    "s2k-length",
+                    rewrite_v6_secret_packet(secret, 7, |body, public_len| {
+                        body[public_len + 4] += 1;
+                    }),
+                    "Corrupt key packet",
+                ),
+                (
+                    "s2k-type",
+                    rewrite_v6_secret_packet(secret, 7, |body, public_len| {
+                        assert_eq!(body[public_len + 5], 4);
+                        body[public_len + 5] = 1;
+                    }),
+                    "Corrupt key packet",
+                ),
+                (
+                    "argon2-t",
+                    rewrite_v6_secret_packet(secret, 7, |body, public_len| {
+                        body[public_len + 22] = 0;
+                    }),
+                    "Corrupt key packet",
+                ),
+                (
+                    "argon2-p",
+                    rewrite_v6_secret_packet(secret, 7, |body, public_len| {
+                        body[public_len + 23] = 33;
+                    }),
+                    "Corrupt key packet",
+                ),
+                (
+                    "argon2-m",
+                    rewrite_v6_secret_packet(secret, 7, |body, public_len| {
+                        body[public_len + 24] = 22;
+                    }),
+                    "Corrupt key packet",
+                ),
+            ];
+            for (_label, key, expected) in header_cases {
+                let key = hex(&key);
+                for password in [None, Some(""), Some("wrong"), Some("secret")] {
+                    let statement = match password {
+                        None => format!(
+                            "SELECT pgp_pub_decrypt_bytea(decode('{message}', 'hex'), \
+                             decode('{key}', 'hex'))"
+                        ),
+                        Some(password) => format!(
+                            "SELECT pgp_pub_decrypt_bytea(decode('{message}', 'hex'), \
+                             decode('{key}', 'hex'), '{password}')"
+                        ),
+                    };
+                    expect_sql_error(&statement, "39000", expected);
+                }
+            }
+
+            for (_label, key) in [
+                (
+                    "nonce",
+                    rewrite_v6_secret_packet(secret, 7, |body, public_len| {
+                        body[public_len + 25] ^= 1;
+                    }),
+                ),
+                (
+                    "secret-ciphertext",
+                    rewrite_v6_secret_packet(secret, 7, |body, public_len| {
+                        body[public_len + 40] ^= 1;
+                    }),
+                ),
+            ] {
+                let key = hex(&key);
+                for password in [None, Some(""), Some("wrong"), Some("secret")] {
+                    let expected = match password {
+                        None | Some("") => "Need password for secret key",
+                        Some(_) => "Wrong password for secret key",
+                    };
+                    let statement = match password {
+                        None => format!(
+                            "SELECT pgp_pub_decrypt_bytea(decode('{message}', 'hex'), \
+                             decode('{key}', 'hex'))"
+                        ),
+                        Some(password) => format!(
+                            "SELECT pgp_pub_decrypt_bytea(decode('{message}', 'hex'), \
+                             decode('{key}', 'hex'), '{password}')"
+                        ),
+                    };
+                    expect_sql_error(&statement, "39000", expected);
+                }
+            }
+        }
         expect_sql_error(
             &format!(
                 "SELECT pgp_pub_decrypt_bytea(decode('{protected_message}', 'hex'), \

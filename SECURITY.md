@@ -178,9 +178,9 @@ a superuser, read the server memory or the WAL can read keys and plaintext.
   matches 64-hex V6 issuer fingerprints and 16-hex key IDs, and applies the
   same explicit-time lifecycle, trust-anchor and fail-closed
   revoked/designated-revoker/foreign-revocation policy as V4. V6 signing is
-  part of the same SQL 2.4 surface; the remaining protected-key hardening and
-  release hardening work remain deferred Stages 5–6 and will stay within SQL
-  2.4 using unified SQL names with no `_v6` suffix.
+  part of the same SQL 2.4 surface; Stage 5 protected-key hardening/zeroization
+  is complete, while Stage 6 release hardening remains deferred within SQL 2.4
+  using unified SQL names with no `_v6` suffix.
 - **V6 signing is unified and lifecycle-aware, including protected keys, in SQL
   2.4.** SQL 2.4 rebinds the four lifecycle-aware signing overloads to unified
   V4/V6 wrappers; there is no lifecycle-blind V6 signing API and frozen SQL
@@ -196,11 +196,16 @@ a superuser, read the server memory or the WAL can read keys and plaintext.
   `Digest algorithm "<digest>" is too weak for Ed448`. Protected V6 secret
   packets are validated before rPGP unlock: S2K usage `0`/`253`/`254`,
   AEAD+Argon2/IteratedAndSalted or CFB+Salted/IteratedAndSalted protection,
-  SHA-2/SHA-3 S2K hashes, exact cumulative parameter length and rPGP Argon2
-  bounds; malformed headers fail closed as `Corrupt key packet`, unsupported
+  SHA-2/SHA-3 S2K hashes, exact cumulative parameter length and shared rPGP
+  Argon2 bounds (`t,p 1..=32`, memory exponent `3+ceil(log2(p))..=21`);
+  malformed headers fail closed as `Corrupt key packet`, unsupported
   cipher/AEAD codes as `Unsupported cipher algorithm`, missing passwords as
   `Need password for secret key`, and wrong passwords as `Wrong password for
-  secret key`. The Argon2/AEAD protected v6 fixtures use passphrase `secret`.
+  secret key`. Protected signing unlocks the owned packet once via rPGP
+  `remove_password`, drops the password object immediately and signs with
+  `Password::empty()` so Argon2 is not run twice; SQL wrappers zeroize their
+  copies of password arguments for the call. The Argon2/AEAD protected v6
+  fixtures use passphrase `secret`.
 - **V6 encryption/decryption is strict-framing and bounded in SQL 2.4.** SQL
   2.4 rebinds the 14 symmetric-decryption and public-key
   encryption/decryption overloads to unified V4/V6 wrappers; frozen SQL
@@ -218,12 +223,19 @@ a superuser, read the server memory or the WAL can read keys and plaintext.
   frozen V4 parser/S2K path; SKESK v6 validates count/S2K/nonce/encrypted-key
   lengths, requires SHA-2/SHA-3 S2K hashes and accepts Simple/Salted/
   IteratedAndSalted/Argon2 with bounded Argon2 parameters (`t,p 1..=32`,
-  memory exponent up to 2 GiB, roughly 13 seconds at the RFC maximum).
-  Missing/empty passwords for protected V6 keys raise `Need password for
-  secret key`, wrong passwords raise `Wrong password for secret key`, wrong
-  keys raise `Wrong key`, and malformed or unsupported packets fail closed
-  (`39000`). The `fuzzing` feature additionally caps Argon2 memory in the
-  fuzz-only entry point while normal builds keep the full RFC bound.
+  memory exponent `3+ceil(log2(p))..=21`, up to 2 GiB, roughly 13 seconds at
+  the RFC maximum). Protected V6 secret-key headers and SKESK v6/v4 Argon2
+  parsing share the same AEAD/S2K bounds helpers and reject malformed headers
+  or out-of-range parameters before KDF work and password checks. Protected
+  V6 public-key decryption unlocks the owned secret packet once, drops the
+  `Password` object immediately and decrypts the session key with
+  `Password::empty()`; SQL wrappers zeroize copies of passphrase/password
+  arguments for the call. Missing/empty passwords for protected V6 keys raise
+  `Need password for secret key`, wrong passwords raise `Wrong password for
+  secret key`, wrong keys raise `Wrong key`, and malformed or unsupported
+  packets fail closed (`39000`). The `fuzzing` feature additionally caps
+  Argon2 memory in the fuzz-only entry point while normal builds keep the full
+  RFC bound.
 - **SHA-1 is verification-only.** `pgp_sign*` and `pgp_sign_detached*` accept
   only `sha256`, `sha384` and `sha512`. Verification still accepts legacy
   SHA-1 signatures (and DSA keys in verify-only mode) for old OpenPGP data,
@@ -258,14 +270,24 @@ a superuser, read the server memory or the WAL can read keys and plaintext.
   (including intermediate S2K chunks/digests), decrypted secret MPIs and
   RSA/ElGamal secret exponents, session keys and PKESK payloads, CFB state and
   block/keystream buffers, and intermediate plaintext/compression/MDC
-  buffers. rPGP's `Password`, secret key/subkey structs and session-key types
-  zeroize internally. Residual copies remain unavoidable or unaddressed:
-  PostgreSQL owns the SQL argument buffers and returned plaintext; the compiler,
-  allocator and OS may keep copies; hash digest state and block-cipher key
-  schedules behind `Box<dyn BlockCipher>` do not expose a zeroize hook through
-  the trait; and `zeroize` cannot protect against an attacker who can read
-  process memory before drop. Treat this as defence in depth, not a memory
-  disclosure guarantee.
+  buffers. SQL entry points copy password/passphrase argument slices into
+  `Zeroizing<Vec<u8>>` for each call (PostgreSQL still owns the original SQL
+  argument memory), and protected V6 signing/decryption drops its rPGP
+  `Password` immediately after a single unlock. rPGP's `Password`, secret
+  key/subkey structs and session-key types zeroize internally. Residual copies
+  remain unavoidable or unaddressed: PostgreSQL owns the SQL argument buffers
+  and returned plaintext; the compiler, allocator and OS may keep copies; hash
+  digest state and block-cipher key schedules behind `Box<dyn BlockCipher>` do
+  not expose a zeroize hook through the trait; and `zeroize` cannot protect
+  against an attacker who can read process memory before drop. In addition,
+  rPGP 0.22.1's AEAD secret-key unlock zeroizes its temporary `BytesMut`
+  plaintext manually only on the success path; on authentication failure it
+  returns before that call, and OCB decrypts in place before verifying its
+  tag, so an unauthenticated temporary buffer may be dropped without
+  zeroization. That upstream failure-path caveat is outside the extension's
+  ownership; header/parameter errors are rejected before rPGP unlock. Treat
+  zeroization as defence in depth, not a memory disclosure guarantee. Error
+  messages never include password material.
 - **Legacy public-key operations are not constant-time.** RSA and ElGamal
   PKESK decryption uses `num-bigint-dig` modular exponentiation
   (`BigUint::modpow`), which makes no constant-time guarantee; contrib's raw
@@ -349,8 +371,8 @@ suite and in `scripts/differential-pgp.sh`.
 - Brainpool curves stay unsupported until rPGP accepts them, rather than
   pulling in a second cryptography stack. RFC 9580 v6 key inspection,
   verification, signing (including protected V6 secret-key handling for
-  signing) and V6 encryption/decryption are Stages 1–4 of the plan in
+  signing), V6 encryption/decryption and protected-key hardening/zeroization
+  are Stages 1–5 of the plan in
   [docs/rfc9580-v6.md](docs/rfc9580-v6.md), consolidated into the unified SQL
-  2.4 API; the remaining protected-key hardening/zeroization and release
-  hardening work remain deferred Stages 5–6 and will also stay within SQL 2.4,
-  and post-quantum algorithms are out of scope.
+  2.4 API; Stage 6 release hardening remains deferred and will also stay
+  within SQL 2.4, and post-quantum algorithms are out of scope.

@@ -210,8 +210,9 @@ minimums. DSA keys and SHA-1 signatures are accepted on **verification only**
 for legacy OpenPGP data; signing rejects them. Brainpool curves and post-quantum
 algorithms are out of scope for 1.x. RFC 9580 v6 keys get unified inspection,
 lifecycle-aware signature verification, lifecycle-aware signing and unified
-public-key/symmetric decryption in SQL 2.4 below; remaining protected-key
-hardening/zeroization and release hardening remain deferred within SQL 2.4.
+public-key/symmetric decryption in SQL 2.4 below; Stage 5 protected-key
+hardening/zeroization is complete, and Stage 6 release hardening remains
+deferred within SQL 2.4.
 
 Signing key selection prefers a signing-capable primary key and otherwise uses
 the single signing subkey; public-only keys, keys with no signing capability,
@@ -462,9 +463,9 @@ matching parser, trust-anchor width and signature rules, as part of the
   stay V4-only; there is no lifecycle-blind V6 API. V6 signature bytes are
   non-deterministic (random salts), so tests verify fixed vectors and
   signatures rather than comparing fresh raw signature bytes. SQL 2.4 also
-  provides unified V6 signing and encryption/decryption; the remaining
-  protected-key hardening/zeroization and release hardening work remain
-  deferred Stages 5–6 within SQL 2.4. Deterministic fixtures add 14 detached
+  provides unified V6 signing and encryption/decryption, with Stage 5
+  protected-key hardening/zeroization complete; Stage 6 release hardening
+  remains deferred within SQL 2.4. Deterministic fixtures add 14 detached
   V6 signatures, 7 inline-signed messages and 6 encrypted V6 messages under
   `tests/v6/generated/`, alongside the RFC 9580 Appendix A.7–A.12 vectors;
   see [tests/v6/README.md](tests/v6/README.md).
@@ -495,9 +496,13 @@ matching parser, signing-key selection and lifecycle rules, as part of the
   unlocking: usage `0` (unprotected), `253` (AEAD with AES-128/192/256 and
   EAX/OCB/GCM nonces plus Argon2 or IteratedAndSalted S2K) or `254` (CFB
   ciphers 1–4/7–13 with Salted or IteratedAndSalted S2K), SHA-2/SHA-3 S2K
-  hashes, exact cumulative parameter length and rPGP Argon2 bounds. Missing
-  passwords raise `Need password for secret key`, wrong passwords raise
-  `Wrong password for secret key`, unsupported cipher/AEAD codes raise
+  hashes, exact cumulative parameter length and shared rPGP Argon2 bounds
+  (`t,p 1..=32`, memory exponent `3+ceil(log2(p))..=21`). Protected signing
+  and PKESK decryption unlock the owned packet once, drop the password object
+  and use `Password::empty()` so Argon2 is not run twice; SQL wrappers copy
+  password/passphrase arguments into `Zeroizing<Vec<u8>>` for each call.
+  Missing passwords raise `Need password for secret key`, wrong passwords
+  raise `Wrong password for secret key`, unsupported cipher/AEAD codes raise
   `Unsupported cipher algorithm`, and malformed protection headers raise
   `Corrupt key packet`. The protected V6 fixtures use Argon2 + AES-256-OCB
   with passphrase `secret`.
@@ -512,7 +517,8 @@ matching parser, signing-key selection and lifecycle rules, as part of the
   across all four overloads, text/bytea,
   protected/unprotected/direct-key-only/signing subkey/Ed448 fixtures,
   signature non-determinism, digest and lifecycle errors, protection error
-  precedence and frozen SQL 2.1–2.3 V4-only signing rejection. See
+  precedence, Ed25519/Ed448 tampered protected-header/Argon2-boundary cases
+  and frozen SQL 2.1–2.3 V4-only signing rejection. See
   [tests/v6/README.md](tests/v6/README.md).
 
 ### RFC 9580 v6 encryption and decryption (SQL 2.4, extension-only)
@@ -874,9 +880,11 @@ supported target.
   symmetric SKESK v6/v4-Argon2 decryption while keeping V4 symmetric
   encryption byte-compatible, as Stages 1–4 of the additive, extension-only
   plan in [docs/rfc9580-v6.md](docs/rfc9580-v6.md) without changing any frozen
-  SQL contract. Stages 5–6 (remaining protected-key hardening/zeroization and
-  release hardening) remain deferred within SQL 2.4; deterministic fixtures
-  and RFC 9580 Appendix A vectors live in
+  SQL contract. Stage 5 adds protected-key hardening/zeroization (single V6
+  unlock per signing/decryption call, zeroizing SQL password copies and shared
+  Argon2/AEAD/S2K bounds validation); Stage 6 release hardening remains
+  deferred within SQL 2.4. Deterministic fixtures and RFC 9580 Appendix A
+  vectors live in
   [tests/v6/](tests/v6/README.md). GnuPG follows LibrePGP v5 rather than RFC
   9580 v6, so v6 interop is limited to rPGP/OpenPGP.js and optional third-party implementations.
 - **FIPS mode**: impossible by design without OpenSSL. `fips_mode()` returns

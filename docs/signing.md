@@ -456,8 +456,9 @@ selected from the key packet version:
 Frozen SQL `2.3` and earlier keep their V4-only wrappers and strict 40-hex
 anchors even after a shared-library upgrade. SQL 2.4 itself also provides
 unified V4/V6 verification, signing and encryption/decryption as described
-below. The full v6 plan, fixtures and deferred Stages 5–6 (which stay within
-SQL 2.4) are in [rfc9580-v6.md](rfc9580-v6.md) and
+below. The full v6 plan, fixtures and status (Stage 6 release hardening
+remains deferred within SQL 2.4) are in
+[rfc9580-v6.md](rfc9580-v6.md) and
 [tests/v6/README.md](../tests/v6/README.md).
 
 ### Unified RFC 9580 v6 signature verification (2.4)
@@ -505,10 +506,10 @@ Behavior:
   frozen SQL `2.2` and `2.3` keep binding the V4-only `*_at_wrapper`
   verification functions and reject V6 signatures/keys and 64-hex anchors even
   after the shared library is upgraded. SQL 2.4 itself includes unified V6
-  signing and encryption/decryption; remaining protected-key hardening and
-  release hardening stay deferred within SQL 2.4. V6 signature bytes are
-  non-deterministic, so tests verify signatures and fixed RFC/fixture vectors
-  rather than comparing fresh raw signature bytes.
+  signing and encryption/decryption plus Stage 5 protected-key
+  hardening/zeroization; Stage 6 release hardening remains deferred within SQL
+  2.4. V6 signature bytes are non-deterministic, so tests verify signatures and
+  fixed RFC/fixture vectors rather than comparing fresh raw signature bytes.
 
 The committed deterministic V6 verification fixtures and RFC 9580 Appendix A.7
 vector are documented in [tests/v6/README.md](../tests/v6/README.md);
@@ -559,14 +560,19 @@ Behavior:
   `254` (CFB ciphers 1–4/7–13 with Salted or IteratedAndSalted S2K; Simple S2K
   and Argon2 without AEAD are rejected). S2K hashes are limited to SHA-2/SHA-3
   (`8/9/10/11/12/14`), the outer cumulative protection-parameter length must
-  match the encoded fields, and Argon2 parameters use rPGP's bounds (t/p 1..32,
-  memory limit up to 2 GiB). The header is validated before unlocking so error
-  precedence stays distinct: missing or empty password for a protected key
-  raises `Need password for secret key`, an incorrect password raises
-  `Wrong password for secret key`, an unsupported cipher/AEAD code raises
-  `Unsupported cipher algorithm`, and a malformed S2K/length/nonce/usage
-  raises `Corrupt key packet`. The protected V6 fixtures use Argon2 +
-  AES-256-OCB and passphrase `secret`.
+  match the encoded fields, and Argon2 parameters use shared rPGP bounds
+  (`t,p 1..=32`, memory exponent `3+ceil(log2(p))..=21`, up to 2 GiB). The
+  header is validated before unlocking so error precedence stays distinct:
+  missing or empty password for a protected key raises `Need password for
+  secret key`, an incorrect password raises `Wrong password for secret key`,
+  an unsupported cipher/AEAD code raises `Unsupported cipher algorithm`, and a
+  malformed S2K/length/nonce/usage raises `Corrupt key packet`. Protected
+  signing then unlocks the owned packet once via rPGP `remove_password`, drops
+  the password object immediately and signs with `Password::empty()`, avoiding
+  a second Argon2 pass; SQL wrappers copy password arguments into
+  `Zeroizing<Vec<u8>>` for the call (PostgreSQL owns the original SQL argument
+  memory). The protected V6 fixtures use Argon2 + AES-256-OCB and passphrase
+  `secret`.
 - **Frozen scripts.** SQL `2.1` signing remains V4-only; frozen SQL `2.2` and
   `2.3` keep binding the V4-only `*_at_wrapper` signing functions and reject V6
   keys as `Corrupt key packet` even after the shared library is upgraded. SQL
@@ -699,12 +705,13 @@ for decryption). SQL 2.4 provides **unified V6 key inspection**, **unified
 V4/V6 lifecycle-aware signature verification**, **unified V4/V6 lifecycle-aware
 signing** (including protected V6 secret-key handling for signing) and
 **unified V4/V6 encryption/decryption** as Stages 1–4 of the extension-only v6
-plan consolidated into one release surface; see
+plan, with Stage 5 protected-key hardening/zeroization complete, consolidated
+into one release surface; see
 [rfc9580-v6.md](rfc9580-v6.md) for the plan and
 [tests/v6/README.md](../tests/v6/README.md) for the committed fixtures and RFC
 9580 Appendix A vectors. Future v6 work stays within SQL 2.4 and uses unified
-SQL names with no `_v6` suffix. Remaining protected-key hardening/zeroization
-and release hardening work remain deferred. SHA-1 signatures are accepted **on verification only**
+SQL names with no `_v6` suffix. Stage 6 release hardening remains deferred.
+SHA-1 signatures are accepted **on verification only**
 for old V4 messages; signing with SHA-1 is rejected as an unsupported digest
 (`22023`).
 
@@ -817,11 +824,16 @@ use SQLSTATE `22023`; key, password, parsing and verification failures use
   practical: parsed key/secret packet bodies, decrypted secret key material and
   secret MPIs, S2K-derived keys and intermediate S2K chunks, session keys,
   PKESK payloads, CFB/CBC/ECB block and keystream buffers, and intermediate
-  plaintext/compression/MDC buffers. rPGP's `Password` and secret-key/session
-  types zeroize internally. This is best-effort defence in depth: PostgreSQL
-  owns SQL argument buffers and returned payloads, compiler/allocator copies
-  may remain, and block-cipher key schedules/hash states do not expose a
-  zeroize hook through `Box<dyn BlockCipher>`. See `SECURITY.md`.
+  plaintext/compression/MDC buffers. SQL entry points copy password/passphrase
+  slices into `Zeroizing<Vec<u8>>` for each call, and protected V6
+  signing/decryption drops its rPGP `Password` immediately after a single
+  unlock. rPGP's `Password` and secret-key/session types zeroize internally,
+  though rPGP 0.22.1's AEAD unlock failure path has an upstream zeroization
+  caveat documented in `SECURITY.md`. This is best-effort defence in depth:
+  PostgreSQL owns SQL argument buffers and returned payloads,
+  compiler/allocator copies may remain, and block-cipher key schedules/hash
+  states do not expose a zeroize hook through `Box<dyn BlockCipher>`. See
+  `SECURITY.md`.
 - Key blocks are cryptographically validated before use: primary
   self-signatures, user-ID/user-attribute certifications, subkey bindings and
   signing-subkey back-signatures are verified, and key flags come only from
@@ -1328,7 +1340,7 @@ remain ours, consistent with the existing PGP implementation.
 9. Additive SQL 2.3 key-status introspection (`pgp_key_status`), lifecycle
    hardening fixtures/tests and `key_status` fuzz target without changing
    frozen 2.0/2.1/2.2. **(released as v1.3.0 on 2026-12-20)**
-10. RFC 9580 v6 Stages 1–4 consolidated into unified SQL 2.4 (62 functions;
+10. RFC 9580 v6 Stages 1–5 consolidated into unified SQL 2.4 (62 functions;
     24 in-place rebinds in `pgcrypto--2.3--2.4.sql`; no `_v6` SQL family; no
     lifecycle-blind V6 API): unified V4/V6 `pgp_key_id`/`pgp_key_status` key
     inspection with V6 lifecycle/revocation handling; unified lifecycle-aware
@@ -1339,11 +1351,14 @@ remain ours, consistent with the existing PGP implementation.
     protected Argon2/AEAD and CFB S2K keys, direct-key-only keys and signing
     subkeys; unified V4/V6 public-key encryption/decryption (PKESK v6 +
     SEIPDv2) and symmetric decryption (SKESK v6 and v4 Argon2 SKESK) while
-    symmetric encryption stays byte-compatible V4; non-deterministic salted
+    symmetric encryption stays byte-compatible V4; Stage 5 single V6 unlock,
+    dropped password objects, zeroizing SQL password copies, shared
+    Argon2/AEAD/S2K bounds validation and expanded Ed25519/Ed448
+    tampered-header/password-precedence tests; non-deterministic salted
     signature tests, deterministic key/verification/signing/encrypted fixtures,
     RFC 9580 Appendix A vectors, soak tests and unified fuzz coverage without
-    changing frozen SQL 2.0/2.1/2.2/2.3. **(complete; Stages 5–6 deferred and
-    stay within SQL 2.4)**
+    changing frozen SQL 2.0/2.1/2.2/2.3. **(complete; Stage 6 release
+    hardening remains deferred within SQL 2.4)**
 
 Each slice updates this document if it changes a decision, and updates the
 checklist in `TODO.md`.

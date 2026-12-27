@@ -173,15 +173,14 @@ impl SecretKeyPacket {
         }
     }
 
-    fn validate_unlock(&self, password: &Password) -> Result<(), Error> {
+    /// Unlock a protected packet in place once so PKESK decryption does not
+    /// run the KDF again inside rPGP's `DecryptionKey::decrypt`.
+    fn unlock(&mut self, password: &Password) -> Result<(), Error> {
         let result = match self {
-            Self::Primary(key) => key.unlock(password, |_, _| Ok::<(), ::pgp::errors::Error>(())),
-            Self::Subkey(key) => key.unlock(password, |_, _| Ok::<(), ::pgp::errors::Error>(())),
+            Self::Primary(key) => key.remove_password(password),
+            Self::Subkey(key) => key.remove_password(password),
         };
-        match result {
-            Ok(Ok(())) => Ok(()),
-            _ => Err(Error::WrongPassword),
-        }
+        result.map_err(|_| Error::WrongPassword)
     }
 
     fn decrypt(
@@ -312,12 +311,13 @@ fn decrypt_session_key(
         return Err(Error::NeedSecretPassword);
     }
 
-    let secret = SecretKeyPacket::parse(&selected)?;
-    let password = Password::from(password.unwrap_or(&[]));
+    let mut secret = SecretKeyPacket::parse(&selected)?;
     if protection.is_encrypted() {
-        secret.validate_unlock(&password)?;
+        let password = Password::from(password.unwrap_or(&[]));
+        secret.unlock(&password)?;
+        drop(password);
     }
-    let plain = secret.decrypt(&password, values)?;
+    let plain = secret.decrypt(&Password::empty(), values)?;
     let PlainSessionKey::V6 { ref key } = plain else {
         return Err(Error::CorruptData);
     };
@@ -468,6 +468,10 @@ mod tests {
         include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-signsub.sec.gpg");
     const V6_ED448_PUB: &[u8] = include_bytes!("../../tests/v6/generated/ed448-x448-v6.pub.gpg");
     const V6_ED448_SEC: &[u8] = include_bytes!("../../tests/v6/generated/ed448-x448-v6.sec.gpg");
+    const V6_PROTECTED_ED448_PUB: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed448-x448-v6-protected.pub.gpg");
+    const V6_PROTECTED_ED448_SEC: &[u8] =
+        include_bytes!("../../tests/v6/generated/ed448-x448-v6-protected.sec.gpg");
     const V6_EXPIRED_SUB_PUB: &[u8] =
         include_bytes!("../../tests/v6/generated/ed25519-x25519-v6-expired-subkey.pub.gpg");
     const V6_REVOKED_KEY_PUB: &[u8] =
@@ -535,6 +539,28 @@ mod tests {
     fn with_seipd(mutate: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
         let mut parts = encrypted_parts();
         mutate(&mut parts[1].1);
+        repackage(&parts)
+    }
+
+    fn rewrite_v6_secret_packet(
+        key: &[u8],
+        target_tag: u8,
+        mutate: impl FnOnce(&mut Vec<u8>, usize),
+    ) -> Vec<u8> {
+        let mut parts = split(key);
+        let mut mutate = Some(mutate);
+        let mut rewritten = 0usize;
+        for (tag, body) in &mut parts {
+            if *tag != target_tag {
+                continue;
+            }
+            if let Some(mutate) = mutate.take() {
+                let public = key::parse_public_v6(body).expect("v6 public part");
+                mutate(body, public.public_len);
+                rewritten += 1;
+            }
+        }
+        assert_eq!(rewritten, 1, "one V6 secret packet with tag {target_tag}");
         repackage(&parts)
     }
 
@@ -734,6 +760,132 @@ mod tests {
             decrypt_with(&message, V6_PROTECTED_SEC, Some(b"wrong"), None, false).unwrap_err(),
             Error::WrongPassword
         );
+    }
+
+    #[test]
+    fn v6_protected_key_header_tampering_and_error_precedence() {
+        // The fixtures encrypt to their protected X25519/X448 encryption
+        // subkeys.
+        let target = TAG_SECRET_SUBKEY;
+        for (fixture, public, secret) in [
+            ("ed25519", V6_PROTECTED_PUB, V6_PROTECTED_SEC),
+            ("ed448", V6_PROTECTED_ED448_PUB, V6_PROTECTED_ED448_SEC),
+        ] {
+            let message = encrypt(b"secret payload", public, None, false)
+                .unwrap_or_else(|error| panic!("{fixture} encrypt: {error:?}"));
+            let tampered = [
+                (
+                    "usage",
+                    rewrite_v6_secret_packet(secret, target, |body, public_len| {
+                        assert_eq!(body[public_len], 0xfd);
+                        body[public_len] = 0xff;
+                    }),
+                    Error::CorruptKey,
+                ),
+                (
+                    "cipher",
+                    rewrite_v6_secret_packet(secret, target, |body, public_len| {
+                        assert_eq!(body[public_len + 2], 9);
+                        body[public_len + 2] = 6;
+                    }),
+                    Error::UnsupportedCipher,
+                ),
+                (
+                    "aead",
+                    rewrite_v6_secret_packet(secret, target, |body, public_len| {
+                        assert_eq!(body[public_len + 3], 2);
+                        body[public_len + 3] = 99;
+                    }),
+                    Error::UnsupportedCipher,
+                ),
+                (
+                    "outer-length",
+                    rewrite_v6_secret_packet(secret, target, |body, public_len| {
+                        body[public_len + 1] -= 1;
+                    }),
+                    Error::CorruptKey,
+                ),
+                (
+                    "s2k-length",
+                    rewrite_v6_secret_packet(secret, target, |body, public_len| {
+                        body[public_len + 4] += 1;
+                    }),
+                    Error::CorruptKey,
+                ),
+                (
+                    "s2k-type",
+                    rewrite_v6_secret_packet(secret, target, |body, public_len| {
+                        assert_eq!(body[public_len + 5], 4);
+                        body[public_len + 5] = 1;
+                    }),
+                    Error::CorruptKey,
+                ),
+                (
+                    "argon2-t",
+                    rewrite_v6_secret_packet(secret, target, |body, public_len| {
+                        body[public_len + 22] = 0;
+                    }),
+                    Error::CorruptKey,
+                ),
+                (
+                    "argon2-p",
+                    rewrite_v6_secret_packet(secret, target, |body, public_len| {
+                        body[public_len + 23] = 33;
+                    }),
+                    Error::CorruptKey,
+                ),
+                (
+                    "argon2-m",
+                    rewrite_v6_secret_packet(secret, target, |body, public_len| {
+                        body[public_len + 24] = 22;
+                    }),
+                    Error::CorruptKey,
+                ),
+            ];
+            for (label, key, expected) in &tampered {
+                // Header validation runs before password checks and KDF work,
+                // so missing, empty, wrong and even correct passwords all
+                // report the same structural error.
+                for password in [
+                    None,
+                    Some(&b""[..]),
+                    Some(&b"wrong"[..]),
+                    Some(&b"secret"[..]),
+                ] {
+                    assert_eq!(
+                        decrypt_with(&message, key, password, None, false).unwrap_err(),
+                        *expected,
+                        "{fixture} {label} {password:?}"
+                    );
+                }
+            }
+
+            // Tampering with the AEAD nonce or encrypted private material fails
+            // the unlock check as WrongPassword without panicking or leaking
+            // data.
+            for (label, key) in [
+                (
+                    "nonce",
+                    rewrite_v6_secret_packet(secret, target, |body, public_len| {
+                        body[public_len + 25] ^= 1;
+                    }),
+                ),
+                (
+                    "secret-ciphertext",
+                    rewrite_v6_secret_packet(secret, target, |body, public_len| {
+                        body[public_len + 40] ^= 1;
+                    }),
+                ),
+            ] {
+                for password in [Some(&b"wrong"[..]), Some(&b"secret"[..])] {
+                    assert_eq!(
+                        decrypt_with(&message, &key, password, None, false).unwrap_err(),
+                        Error::WrongPassword,
+                        "{fixture} {label} {password:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

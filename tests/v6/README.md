@@ -1,6 +1,6 @@
 # RFC 9580 v6 test fixtures
 
-Stages 0–4 of the v6 plan (`docs/rfc9580-v6.md`), consolidated into the
+Stages 0–5 of the v6 plan (`docs/rfc9580-v6.md`), consolidated into the
 unified SQL 2.4 API, use two independent fixture sets:
 
 - `generated/` — deterministic keys, detached signatures, inline-signed

@@ -1478,17 +1478,15 @@ impl SigningKey for SignerKey {
 }
 
 impl SignerKey {
-    /// Unlock a protected V6 key once up front so a wrong password is reported
-    /// as `WrongPassword` instead of a generic signing failure.
-    fn validate_unlock(&self, password: &Password) -> Result<(), SignError> {
+    /// Unlock a protected V6 key in place once so the KDF is not repeated by
+    /// rPGP during signing, and a wrong password is reported as
+    /// `WrongPassword` rather than a generic signing failure.
+    fn unlock(&mut self, password: &Password) -> Result<(), SignError> {
         let result = match self {
-            Self::Primary(key) => key.unlock(password, |_, _| Ok::<(), ::pgp::errors::Error>(())),
-            Self::Subkey(key) => key.unlock(password, |_, _| Ok::<(), ::pgp::errors::Error>(())),
+            Self::Primary(key) => key.remove_password(password),
+            Self::Subkey(key) => key.remove_password(password),
         };
-        match result {
-            Ok(Ok(())) => Ok(()),
-            _ => Err(SignError::WrongPassword),
-        }
+        result.map_err(|_| SignError::WrongPassword)
     }
 }
 
@@ -1742,14 +1740,22 @@ fn prepare_signer_version(
         }
     };
 
-    let signer = parse_signer_key(selected)?;
-    let key_password = Password::from(password.unwrap_or(&[]));
-    if protected {
-        signer.validate_unlock(&key_password)?;
+    let mut signer = parse_signer_key(selected)?;
+    if version == KeyPacketVersion::V6 {
+        if protected {
+            let key_password = Password::from(password.unwrap_or(&[]));
+            signer.unlock(&key_password)?;
+            drop(key_password);
+        }
+        return Ok(PreparedSigner {
+            signer,
+            password: Password::empty(),
+            digest,
+        });
     }
     Ok(PreparedSigner {
         signer,
-        password: key_password,
+        password: Password::from(password.unwrap_or(&[])),
         digest,
     })
 }
@@ -6767,6 +6773,138 @@ mod tests {
             sign_detached_at(data, V6_ED25519_SEC, None, None, V6_T0),
         ] {
             assert_eq!(result, Err(SignError::CorruptKey));
+        }
+    }
+
+    #[test]
+    fn v6_unified_signing_protected_header_tampering_and_precedence() {
+        let data = b"v6 protected signing hardening";
+        for (fixture, secret) in [
+            ("ed25519", V6_PROTECTED_SEC),
+            ("ed448", V6_PROTECTED_ED448_SEC),
+        ] {
+            let tampered = [
+                (
+                    "usage",
+                    rewrite_first_v6_secret(secret, |body, public_len| {
+                        assert_eq!(body[public_len], 0xfd);
+                        body[public_len] = 0xff;
+                    }),
+                    SignError::CorruptKey,
+                ),
+                (
+                    "cipher",
+                    rewrite_first_v6_secret(secret, |body, public_len| {
+                        assert_eq!(body[public_len + 2], 9);
+                        body[public_len + 2] = 6;
+                    }),
+                    SignError::UnsupportedCipher,
+                ),
+                (
+                    "aead",
+                    rewrite_first_v6_secret(secret, |body, public_len| {
+                        assert_eq!(body[public_len + 3], 2);
+                        body[public_len + 3] = 99;
+                    }),
+                    SignError::UnsupportedCipher,
+                ),
+                (
+                    "outer-length",
+                    rewrite_first_v6_secret(secret, |body, public_len| {
+                        body[public_len + 1] -= 1;
+                    }),
+                    SignError::CorruptKey,
+                ),
+                (
+                    "s2k-length",
+                    rewrite_first_v6_secret(secret, |body, public_len| {
+                        body[public_len + 4] += 1;
+                    }),
+                    SignError::CorruptKey,
+                ),
+                (
+                    "s2k-type",
+                    rewrite_first_v6_secret(secret, |body, public_len| {
+                        assert_eq!(body[public_len + 5], 4);
+                        body[public_len + 5] = 1;
+                    }),
+                    SignError::CorruptKey,
+                ),
+                (
+                    "argon2-t",
+                    rewrite_first_v6_secret(secret, |body, public_len| {
+                        body[public_len + 22] = 0;
+                    }),
+                    SignError::CorruptKey,
+                ),
+                (
+                    "argon2-p",
+                    rewrite_first_v6_secret(secret, |body, public_len| {
+                        body[public_len + 23] = 33;
+                    }),
+                    SignError::CorruptKey,
+                ),
+                (
+                    "argon2-m",
+                    rewrite_first_v6_secret(secret, |body, public_len| {
+                        body[public_len + 24] = 22;
+                    }),
+                    SignError::CorruptKey,
+                ),
+            ];
+            for (label, key, expected) in &tampered {
+                // The protection header is validated before the password check,
+                // so missing, empty, wrong and correct passwords all report the
+                // same structural error without running Argon2.
+                for password in [
+                    None,
+                    Some(&b""[..]),
+                    Some(&b"wrong"[..]),
+                    Some(&b"secret"[..]),
+                ] {
+                    assert_eq!(
+                        sign_message_unified_at(data, key, password, None, V6_T0),
+                        Err(expected.clone()),
+                        "{fixture} {label} inline {password:?}"
+                    );
+                    assert_eq!(
+                        sign_detached_unified_at(data, key, password, None, V6_T0),
+                        Err(expected.clone()),
+                        "{fixture} {label} detached {password:?}"
+                    );
+                }
+            }
+
+            // Tampering with the AEAD nonce or encrypted private key material
+            // fails the unlock check as WrongPassword instead of leaking or
+            // panicking.
+            for (label, key) in [
+                (
+                    "nonce",
+                    rewrite_first_v6_secret(secret, |body, public_len| {
+                        body[public_len + 25] ^= 1;
+                    }),
+                ),
+                (
+                    "secret-ciphertext",
+                    rewrite_first_v6_secret(secret, |body, public_len| {
+                        body[public_len + 40] ^= 1;
+                    }),
+                ),
+            ] {
+                for password in [Some(&b"wrong"[..]), Some(&b"secret"[..])] {
+                    assert_eq!(
+                        sign_message_unified_at(data, &key, password, None, V6_T0),
+                        Err(SignError::WrongPassword),
+                        "{fixture} {label} inline {password:?}"
+                    );
+                    assert_eq!(
+                        sign_detached_unified_at(data, &key, password, None, V6_T0),
+                        Err(SignError::WrongPassword),
+                        "{fixture} {label} detached {password:?}"
+                    );
+                }
+            }
         }
     }
 }

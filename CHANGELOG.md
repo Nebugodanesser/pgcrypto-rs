@@ -84,6 +84,24 @@
   key`, unsupported cipher/AEAD codes raise `Unsupported cipher algorithm`,
   and malformed headers raise `Corrupt key packet`. Protected V6 fixtures use
   Argon2 + AES-256-OCB with passphrase `secret`.
+- **Protected-key hardening and zeroization (Stage 5).** Protected V6 signing
+  and PKESK decryption now unlock the owned secret-key packet once via rPGP
+  `remove_password`, drop the supplied `Password` immediately and perform the
+  operation with `Password::empty()`, avoiding a second Argon2/KDF pass while
+  keeping frozen V4 paths unchanged. SQL entry points copy password/passphrase
+  slices into `Zeroizing<Vec<u8>>` for the duration of the call (PostgreSQL
+  remains responsible for its own argument memory), and key/password error
+  messages contain no password material. Protected V6 secret-key headers and
+  SKESK v6/v4 Argon2 decoding share `v6_aead_nonce_size`,
+  `v6_s2k_hash_supported` and `v6_argon2_params_valid` helpers enforcing
+  `t,p 1..=32`, memory exponent `3+ceil(log2(p))..=21`, SHA-2/SHA-3 S2K
+  hashes and EAX/OCB/GCM nonce sizes before KDF work and password checks.
+  Expanded unit and SQL `pg_test` coverage for Ed25519 and Ed448 protected
+  fixtures covers tampered protection headers (usage, cipher, AEAD,
+  outer/S2K lengths, S2K type, Argon2 t/p/m), nonce/ciphertext tampering,
+  missing/empty/wrong/correct-password precedence, SKESK v6/v4 Argon2 bounds
+  and error precedence. See `SECURITY.md` for the documented upstream rPGP
+  AEAD failure-path zeroization caveat.
 - **Unified encryption and decryption (Stage 4).** SQL `2.4` adds no
   functions and keeps the 62-function catalogue. Unified
   `pgp_pub_encrypt*`/`pgp_pub_decrypt*` detect V6 recipient/decryption key
@@ -165,8 +183,8 @@
   fixtures. Updated install/upgrade/package/release checks, documentation and
   source maps for SQL `2.4` (preserving frozen `2.0`–`2.3` checks and rejecting
   V6 keys/64-hex anchors/encryption in frozen versions).
-- Stages 5–6 of the v6 plan (remaining protected-secret-key hardening/
-  zeroization and release hardening) remain deferred and will stay within SQL
+- Stage 5 protected-key hardening/zeroization is included above; Stage 6 of
+  the v6 plan (release hardening) remains deferred and will stay within SQL
   `2.4`; see `docs/rfc9580-v6.md`. Optional third-party interop cross-checks
   remain a follow-up.
 

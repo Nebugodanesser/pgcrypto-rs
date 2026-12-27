@@ -935,7 +935,7 @@ fn v6_cipher_block_size(code: u8) -> usize {
     }
 }
 
-fn v6_aead_nonce_size(code: u8) -> Option<usize> {
+pub(crate) fn v6_aead_nonce_size(code: u8) -> Option<usize> {
     match code {
         1 => Some(16), // EAX
         2 => Some(15), // OCB
@@ -944,12 +944,28 @@ fn v6_aead_nonce_size(code: u8) -> Option<usize> {
     }
 }
 
+/// V6 packets must not use MD5, SHA-1 or RIPEMD-160 in an S2K KDF. The
+/// remaining supported hashes are the SHA-2/SHA-3 digests verified by rPGP.
+pub(crate) fn v6_s2k_hash_supported(code: u8) -> bool {
+    matches!(code, 8 | 9 | 10 | 11 | 12 | 14)
+}
+
+/// Strict Argon2 S2K parameter bounds shared by V6 secret-key protection and
+/// SKESK v6/v4 Argon2 parsing. rPGP caps `t`/`p` at 32 and memory at
+/// `2^21` KiB, with RFC 9580's minimum `8 * p` KiB (`m_enc >= 3 + ceil(log2(p))`).
+pub(crate) fn v6_argon2_params_valid(t: u8, p: u8, m_enc: u8) -> bool {
+    if t == 0 || p == 0 || t > 32 || p > 32 {
+        return false;
+    }
+    let min_m = 3 + f32::from(p).log2().ceil() as u8;
+    (min_m..=21).contains(&m_enc)
+}
+
 fn validate_v6_s2k_hash(byte: u8) -> Result<(), SecretError> {
-    // V6 packets must not use MD5, SHA-1 or RIPEMD-160, and the remaining
-    // supported S2K hashes are the SHA-2/SHA-3 digests verified by rPGP.
-    match byte {
-        8 | 9 | 10 | 11 | 12 | 14 => Ok(()),
-        _ => Err(SecretError::CorruptKey),
+    if v6_s2k_hash_supported(byte) {
+        Ok(())
+    } else {
+        Err(SecretError::CorruptKey)
     }
 }
 
@@ -986,11 +1002,7 @@ fn validate_v6_s2k(reader: &mut Reader<'_>, aead: bool) -> Result<usize, SecretE
             let m_enc = reader.byte().map_err(|_| SecretError::CorruptKey)?;
             // Mirror rPGP's Argon2 limits so malformed parameters are
             // reported as a corrupt packet rather than a password failure.
-            if t == 0 || p == 0 || t > 32 || p > 32 {
-                return Err(SecretError::CorruptKey);
-            }
-            let min_m = 3 + (p as f32).log2().ceil() as u8;
-            if m_enc < min_m || m_enc > 21 {
+            if !v6_argon2_params_valid(t, p, m_enc) {
                 return Err(SecretError::CorruptKey);
             }
         }
@@ -1452,6 +1464,62 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn v6_argon2_bounds_and_s2k_helpers_match_rfc9580_and_rpgp() {
+        for p in 1..=32u8 {
+            let min_m = 3 + f32::from(p).log2().ceil() as u8;
+            assert_eq!(
+                min_m,
+                {
+                    let mut exponent = 0u8;
+                    while (1u16 << exponent) < u16::from(p) {
+                        exponent += 1;
+                    }
+                    3 + exponent
+                },
+                "minimum memory exponent for p={p}"
+            );
+            for (t, expected) in [
+                (0u8, false),
+                (1, true),
+                (32, true),
+                (33, false),
+                (255, false),
+            ] {
+                if expected {
+                    if min_m > 0 {
+                        assert!(!v6_argon2_params_valid(t, p, min_m - 1));
+                    }
+                    assert!(v6_argon2_params_valid(t, p, min_m));
+                    assert!(v6_argon2_params_valid(t, p, 21));
+                    assert!(!v6_argon2_params_valid(t, p, 22));
+                    assert!(!v6_argon2_params_valid(t, p, 255));
+                } else {
+                    assert!(!v6_argon2_params_valid(t, p, min_m));
+                }
+            }
+        }
+        for p in [0u8, 33, 255] {
+            assert!(!v6_argon2_params_valid(1, p, 21));
+        }
+
+        // The hash allowlist and AEAD nonce sizes are shared with SKESK v6
+        // parsing so protected V6 keys and SKESK packets accept the same
+        // algorithms.
+        for hash in [8, 9, 10, 11, 12, 14] {
+            assert!(v6_s2k_hash_supported(hash), "hash {hash}");
+        }
+        for hash in [0, 1, 2, 3, 4, 5, 6, 7, 13, 15, 255] {
+            assert!(!v6_s2k_hash_supported(hash), "hash {hash}");
+        }
+        assert_eq!(v6_aead_nonce_size(1), Some(16));
+        assert_eq!(v6_aead_nonce_size(2), Some(15));
+        assert_eq!(v6_aead_nonce_size(3), Some(12));
+        for aead in [0, 4, 5, 99, 255] {
+            assert_eq!(v6_aead_nonce_size(aead), None, "AEAD {aead}");
         }
     }
 

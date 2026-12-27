@@ -8,8 +8,8 @@ without needing a PostgreSQL server:
 
 | Target | Entry point | What it exercises |
 | --- | --- | --- |
-| `verify_message` | `pgcrypto::fuzz::verify_message`, `verify_message_unified` | V4 signed-message parser/verifier (`pgp_verify`) with a fixed Ed25519 key, plus SQL 2.4 unified V4/V6 verification with fixed lifecycle times and version-matched 40/64-hex anchors |
-| `detached_signature` | `pgcrypto::fuzz::parse_detached_signature`, `verify_detached`, `verify_detached_unified` | detached-signature packet parser and V4 verifier, plus SQL 2.4 unified V4/V6 verification with fixed lifecycle times and version-matched anchors |
+| `verify_message` | `pgcrypto::fuzz::verify_message`, `verify_message_unified_at` | V4 signed-message parser/verifier (`pgp_verify`) with a fixed Ed25519 key, plus SQL 2.4 unified V4/V6 verification with fixed lifecycle times and version-matched 40/64-hex anchors |
+| `detached_signature` | `pgcrypto::fuzz::parse_detached_signature`, `verify_detached`, `verify_detached_unified_at` | detached-signature packet parser and V4 verifier, plus SQL 2.4 unified V4/V6 verification with fixed lifecycle times and version-matched anchors |
 | `parse_key_block` | `pgcrypto::fuzz::parse_key_block` | key-block packet/flag parser |
 | `key_status` | `pgcrypto::fuzz::key_status` | SQL 2.3 key-status introspection (lifecycle fixtures, arbitrary `at_time` and key bytes) |
 | `key_status_v6` | `pgcrypto::fuzz::key_status_v6` | internal V6 parser for unified SQL 2.4 `pgp_key_status` (generated v6 fixtures, arbitrary `at_time` and key bytes; internal target name only) |

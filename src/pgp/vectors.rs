@@ -171,46 +171,4 @@ pub(crate) const VECTORS: &[(&str, &str, Option<&str>, &str)] = &[
 ];
 
 #[cfg(test)]
-mod tests {
-    use super::VECTORS;
-    use crate::pgp::sym_decrypt;
-
-    fn unhex(text: &str) -> Vec<u8> {
-        (0..text.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
-            .collect()
-    }
-
-    #[test]
-    fn contrib_vectors_decrypt() {
-        for &(name, message, options, plain) in VECTORS {
-            let decrypted = sym_decrypt(
-                &unhex(message),
-                b"pw",
-                options.map(str::as_bytes),
-                false,
-                &mut |_| {},
-            )
-            .unwrap_or_else(|err| panic!("{name}: {err:?}"));
-            assert_eq!(decrypted.data, unhex(plain), "{name}");
-        }
-    }
-
-    #[test]
-    fn contrib_vectors_fail_with_wrong_key() {
-        for &(name, message, options, _) in VECTORS {
-            assert!(
-                sym_decrypt(
-                    &unhex(message),
-                    b"wrong",
-                    options.map(str::as_bytes),
-                    false,
-                    &mut |_| {},
-                )
-                .is_err(),
-                "{name}"
-            );
-        }
-    }
-}
+mod tests;

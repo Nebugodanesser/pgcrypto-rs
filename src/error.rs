@@ -1,4 +1,4 @@
-// Error messages and SQLSTATEs mirrored from contrib `pgcrypto`.
+//! Error messages and SQLSTATEs mirrored from contrib `pgcrypto`.
 
 use pgrx::prelude::*;
 

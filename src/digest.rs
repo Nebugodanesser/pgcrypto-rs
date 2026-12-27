@@ -1,3 +1,4 @@
+//! Digest algorithm lookup and one-shot hashing.
 use digest::block_api::BlockSizeUser;
 use digest::consts::{U16, U32, U36, U64, U136, U168};
 use digest::{Digest, FixedOutput, HashMarker, Output, OutputSizeUser, Update};

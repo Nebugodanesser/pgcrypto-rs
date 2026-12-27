@@ -87,57 +87,57 @@ macro_rules! forward_contrib_by_nargs {
 // The text and bytea variants of digest()/hmac() have the same varlena
 // payload layout.  Using the bytea wrappers for both preserves contrib's raw
 // byte hashing even in non-UTF-8 databases.
-forward_contrib!(pg_digest => crate::digest_bytea_wrapper);
-forward_contrib!(pg_hmac => crate::hmac_bytea_wrapper);
-forward_contrib!(pg_crypt => crate::crypt_wrapper);
-forward_contrib!(pg_gen_salt => crate::gen_salt_wrapper);
-forward_contrib!(pg_gen_salt_rounds => crate::gen_salt_rounds_wrapper);
-forward_contrib!(pg_encrypt => crate::encrypt_wrapper);
-forward_contrib!(pg_decrypt => crate::decrypt_wrapper);
-forward_contrib!(pg_encrypt_iv => crate::encrypt_iv_wrapper);
-forward_contrib!(pg_decrypt_iv => crate::decrypt_iv_wrapper);
-forward_contrib!(pg_dearmor => crate::dearmor_wrapper);
-forward_contrib!(pgp_armor_headers => crate::pgp_armor_headers_wrapper);
-forward_contrib!(pgp_key_id_w => crate::pgp_key_id_wrapper);
+forward_contrib!(pg_digest => crate::api::digest::digest_bytea_wrapper);
+forward_contrib!(pg_hmac => crate::api::digest::hmac_bytea_wrapper);
+forward_contrib!(pg_crypt => crate::api::crypt::crypt_wrapper);
+forward_contrib!(pg_gen_salt => crate::api::crypt::gen_salt_wrapper);
+forward_contrib!(pg_gen_salt_rounds => crate::api::crypt::gen_salt_rounds_wrapper);
+forward_contrib!(pg_encrypt => crate::api::cipher::encrypt_wrapper);
+forward_contrib!(pg_decrypt => crate::api::cipher::decrypt_wrapper);
+forward_contrib!(pg_encrypt_iv => crate::api::cipher::encrypt_iv_wrapper);
+forward_contrib!(pg_decrypt_iv => crate::api::cipher::decrypt_iv_wrapper);
+forward_contrib!(pg_dearmor => crate::api::armor::dearmor_wrapper);
+forward_contrib!(pgp_armor_headers => crate::api::armor::pgp_armor_headers_wrapper);
+forward_contrib!(pgp_key_id_w => crate::api::key::pgp_key_id_wrapper);
 forward_contrib!(pg_random_bytes => crate::random::gen_random_bytes_wrapper);
 forward_contrib!(pg_random_uuid => crate::random::gen_random_uuid_wrapper);
 forward_contrib!(pg_check_fipsmode => crate::random::fips_mode_wrapper);
 
 forward_contrib_by_nargs!(pg_armor => {
-    1 => crate::armor_wrapper,
-    3 => crate::armor_with_headers_wrapper,
+    1 => crate::api::armor::armor_wrapper,
+    3 => crate::api::armor::armor_with_headers_wrapper,
 });
 forward_contrib_by_nargs!(pgp_sym_encrypt_text => {
-    2 => crate::pgp_sym_encrypt_wrapper,
-    3 => crate::pgp_sym_encrypt_options_wrapper,
+    2 => crate::api::pgp_sym::pgp_sym_encrypt_wrapper,
+    3 => crate::api::pgp_sym::pgp_sym_encrypt_options_wrapper,
 });
 forward_contrib_by_nargs!(pgp_sym_encrypt_bytea => {
-    2 => crate::pgp_sym_encrypt_bytea_wrapper,
-    3 => crate::pgp_sym_encrypt_bytea_options_wrapper,
+    2 => crate::api::pgp_sym::pgp_sym_encrypt_bytea_wrapper,
+    3 => crate::api::pgp_sym::pgp_sym_encrypt_bytea_options_wrapper,
 });
 forward_contrib_by_nargs!(pgp_sym_decrypt_text => {
-    2 => crate::pgp_sym_decrypt_wrapper,
-    3 => crate::pgp_sym_decrypt_options_wrapper,
+    2 => crate::api::pgp_sym::pgp_sym_decrypt_wrapper,
+    3 => crate::api::pgp_sym::pgp_sym_decrypt_options_wrapper,
 });
 forward_contrib_by_nargs!(pgp_sym_decrypt_bytea => {
-    2 => crate::pgp_sym_decrypt_bytea_wrapper,
-    3 => crate::pgp_sym_decrypt_bytea_options_wrapper,
+    2 => crate::api::pgp_sym::pgp_sym_decrypt_bytea_wrapper,
+    3 => crate::api::pgp_sym::pgp_sym_decrypt_bytea_options_wrapper,
 });
 forward_contrib_by_nargs!(pgp_pub_encrypt_text => {
-    2 => crate::pgp_pub_encrypt_wrapper,
-    3 => crate::pgp_pub_encrypt_options_wrapper,
+    2 => crate::api::pgp_pub::pgp_pub_encrypt_wrapper,
+    3 => crate::api::pgp_pub::pgp_pub_encrypt_options_wrapper,
 });
 forward_contrib_by_nargs!(pgp_pub_encrypt_bytea => {
-    2 => crate::pgp_pub_encrypt_bytea_wrapper,
-    3 => crate::pgp_pub_encrypt_bytea_options_wrapper,
+    2 => crate::api::pgp_pub::pgp_pub_encrypt_bytea_wrapper,
+    3 => crate::api::pgp_pub::pgp_pub_encrypt_bytea_options_wrapper,
 });
 forward_contrib_by_nargs!(pgp_pub_decrypt_text => {
-    2 => crate::pgp_pub_decrypt_wrapper,
-    3 => crate::pgp_pub_decrypt_password_wrapper,
-    4 => crate::pgp_pub_decrypt_options_wrapper,
+    2 => crate::api::pgp_pub::pgp_pub_decrypt_wrapper,
+    3 => crate::api::pgp_pub::pgp_pub_decrypt_password_wrapper,
+    4 => crate::api::pgp_pub::pgp_pub_decrypt_options_wrapper,
 });
 forward_contrib_by_nargs!(pgp_pub_decrypt_bytea => {
-    2 => crate::pgp_pub_decrypt_bytea_wrapper,
-    3 => crate::pgp_pub_decrypt_bytea_password_wrapper,
-    4 => crate::pgp_pub_decrypt_bytea_options_wrapper,
+    2 => crate::api::pgp_pub::pgp_pub_decrypt_bytea_wrapper,
+    3 => crate::api::pgp_pub::pgp_pub_decrypt_bytea_password_wrapper,
+    4 => crate::api::pgp_pub::pgp_pub_decrypt_bytea_options_wrapper,
 });

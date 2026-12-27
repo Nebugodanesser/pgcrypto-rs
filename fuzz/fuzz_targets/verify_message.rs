@@ -15,6 +15,6 @@ fuzz_target!(|message: &[u8]| {
     pgcrypto::fuzz::verify_message(message, ED25519_PUB);
 
     // SQL 2.4+ lifecycle-aware verification with version-matched anchors.
-    pgcrypto::fuzz::verify_message_unified(message, ED25519_PUB, V4_AT_TIME, &[Some(ED25519_FPR)]);
-    pgcrypto::fuzz::verify_message_unified(message, V6_PUB, V6_AT_TIME, &[Some(V6_FPR)]);
+    pgcrypto::fuzz::verify_message_unified_at(message, ED25519_PUB, V4_AT_TIME, &[Some(ED25519_FPR)]);
+    pgcrypto::fuzz::verify_message_unified_at(message, V6_PUB, V6_AT_TIME, &[Some(V6_FPR)]);
 });

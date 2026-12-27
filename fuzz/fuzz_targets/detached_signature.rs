@@ -18,14 +18,14 @@ fuzz_target!(|signature: &[u8]| {
     pgcrypto::fuzz::verify_detached(V4_DATA, signature, ED25519_PUB);
 
     // SQL 2.4+ unified verification over V4 and V6 keys.
-    pgcrypto::fuzz::verify_detached_unified(
+    pgcrypto::fuzz::verify_detached_unified_at(
         V4_DATA,
         signature,
         ED25519_PUB,
         V4_AT_TIME,
         &[Some(ED25519_FPR)],
     );
-    pgcrypto::fuzz::verify_detached_unified(
+    pgcrypto::fuzz::verify_detached_unified_at(
         V6_DATA,
         signature,
         V6_PUB,

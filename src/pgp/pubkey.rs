@@ -14,9 +14,10 @@ use ::pgp::ser::Serialize;
 use ::pgp::types::{DecryptionKey, EskType, Password, Tag};
 use zeroize::Zeroizing;
 
+use super::TAG_PUBENCRYPTED_SESSKEY;
 use super::cipher::Cipher;
 use super::elgamal;
-use super::key::{self, Material, Subkey, TAG_PUBENCRYPTED_SESSKEY};
+use super::key::{self, Material, Subkey};
 use super::packet;
 use super::{Decrypted, Error, Inner, Session};
 use crate::random;

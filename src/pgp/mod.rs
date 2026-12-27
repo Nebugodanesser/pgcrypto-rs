@@ -15,14 +15,17 @@ mod pubkey;
 mod pubkey_v6;
 mod sign;
 mod sym_v6;
+#[cfg(test)]
+mod test_support;
+mod v6;
 
 pub(crate) use key::{key_id, key_id_unified};
 pub(crate) use pubkey::{decrypt as pub_decrypt, encrypt as pub_encrypt};
 pub(crate) use sign::{
     SignError, key_status, key_status_unified, parse_trust_anchors, sign_detached,
     sign_detached_at, sign_detached_unified_at, sign_message, sign_message_at,
-    sign_message_unified_at, verify_detached, verify_detached_at, verify_detached_unified,
-    verify_message, verify_message_at, verify_message_unified,
+    sign_message_unified_at, verify_detached, verify_detached_at, verify_detached_unified_at,
+    verify_message, verify_message_at, verify_message_unified_at,
 };
 #[cfg(feature = "fuzzing")]
 pub(crate) use sign::{
@@ -47,13 +50,35 @@ use s2k::{Hash, Mode, Params};
 
 use crate::random;
 
+// OpenPGP packet tags (RFC 9580 section 4.3). Kept in one place so the V4
+// paths, V6 decoders, key parser and signing code agree on one set of values.
+pub(crate) const TAG_PUBENCRYPTED_SESSKEY: u8 = 1;
+pub(crate) const TAG_SIGNATURE: u8 = 2;
 pub(crate) const TAG_SKESK: u8 = 3;
+pub(crate) const TAG_SECRET_KEY: u8 = 5;
+pub(crate) const TAG_PUBLIC_KEY: u8 = 6;
+pub(crate) const TAG_SECRET_SUBKEY: u8 = 7;
 pub(crate) const TAG_COMPRESSED: u8 = 8;
 pub(crate) const TAG_SED: u8 = 9;
 pub(crate) const TAG_MARKER: u8 = 10;
 pub(crate) const TAG_LITERAL: u8 = 11;
-pub(crate) const TAG_PADDING: u8 = 21;
+pub(crate) const TAG_TRUST: u8 = 12;
+pub(crate) const TAG_USER_ID: u8 = 13;
+pub(crate) const TAG_PUBLIC_SUBKEY: u8 = 14;
+pub(crate) const TAG_USER_ATTR: u8 = 17;
 pub(crate) const TAG_SEIPD: u8 = 18;
+pub(crate) const TAG_PADDING: u8 = 21;
+pub(crate) const TAG_PRIV_61: u8 = 61;
+
+/// Current wall-clock time as Unix seconds, clamped to zero if the system
+/// clock is before the epoch or unrepresentable.
+pub(crate) fn current_unix_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| i64::try_from(duration.as_secs()).ok())
+        .unwrap_or(0)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Error {
@@ -108,6 +133,17 @@ pub(crate) enum Error {
     WrongPassword,
     /// `PXE_PGP_KEY_TOO_BIG`.
     PgpKeyTooBig,
+}
+
+impl From<key::SecretError> for Error {
+    fn from(error: key::SecretError) -> Self {
+        match error {
+            key::SecretError::NeedPassword => Self::NeedSecretPassword,
+            key::SecretError::WrongPassword => Self::WrongPassword,
+            key::SecretError::UnsupportedCipher => Self::UnsupportedCipher,
+            key::SecretError::CorruptKey => Self::CorruptKey,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -586,10 +622,7 @@ fn build_inner_data(
         data.to_vec()
     });
 
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as u32)
-        .unwrap_or(0);
+    let timestamp = current_unix_seconds() as u32;
 
     let mut literal = Zeroizing::new(Vec::with_capacity(6 + payload.len()));
     literal.push(literal_type);

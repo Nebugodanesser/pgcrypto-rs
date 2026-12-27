@@ -1,3 +1,4 @@
+//! One-shot HMAC shared by the text and bytea SQL overloads.
 use digest::Digest;
 use digest::block_api::BlockSizeUser;
 use hmac::{KeyInit, Mac, SimpleHmac};

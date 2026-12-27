@@ -1,3 +1,5 @@
+//! Random byte generation through PostgreSQL or the pure-Rust fallback in
+//! tests and fuzz builds.
 use pgrx::datum::Uuid;
 use pgrx::prelude::*;
 

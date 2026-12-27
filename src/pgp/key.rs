@@ -989,12 +989,8 @@ fn validate_v6_s2k(reader: &mut Reader<'_>, aead: bool) -> Result<usize, SecretE
             if t == 0 || p == 0 || t > 32 || p > 32 {
                 return Err(SecretError::CorruptKey);
             }
-            let min_m = (p as f32).log2().ceil() as u8;
-            if m_enc < min_m || m_enc > 31 {
-                return Err(SecretError::CorruptKey);
-            }
-            let memory_kib = 1u32 << m_enc;
-            if memory_kib > 2 * 1024 * 1024 {
+            let min_m = 3 + (p as f32).log2().ceil() as u8;
+            if m_enc < min_m || m_enc > 21 {
                 return Err(SecretError::CorruptKey);
             }
         }

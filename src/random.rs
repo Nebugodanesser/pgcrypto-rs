@@ -8,6 +8,7 @@ const MAX_RANDOM_BYTES: i32 = 1024;
 
 /// Fill a buffer with `pg_strong_random`, returning `None` on failure. Callers
 /// choose the error message contrib uses for their SQL function.
+#[cfg(not(any(test, feature = "fuzzing")))]
 pub(crate) fn try_strong_random(len: usize) -> Option<Vec<u8>> {
     let mut out = vec![0u8; len];
     // SAFETY: `out` is a valid writable buffer of `out.len()` bytes.
@@ -17,8 +18,20 @@ pub(crate) fn try_strong_random(len: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Pure-Rust unit tests and standalone fuzz targets run outside a PostgreSQL
+/// backend, where `pg_strong_random` is unavailable.
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) fn try_strong_random(len: usize) -> Option<Vec<u8>> {
+    use rand::RngCore;
+
+    let mut out = vec![0u8; len];
+    rand::thread_rng().fill_bytes(&mut out);
+    Some(out)
+}
+
 /// Strong random bytes for functions that report `could not generate a random
 /// number` on failure.
+#[cfg(not(any(test, feature = "fuzzing")))]
 pub(crate) fn strong_random(len: usize) -> Vec<u8> {
     match try_strong_random(len) {
         Some(bytes) => bytes,
@@ -26,13 +39,24 @@ pub(crate) fn strong_random(len: usize) -> Vec<u8> {
     }
 }
 
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) fn strong_random(len: usize) -> Vec<u8> {
+    try_strong_random(len).expect("test random source")
+}
+
 /// Strong random bytes for `gen_salt()`, which reports a failure with its own
 /// `gen_salt: ...` message and SQLSTATE.
+#[cfg(not(any(test, feature = "fuzzing")))]
 pub(crate) fn strong_random_for_salt(len: usize) -> Vec<u8> {
     match try_strong_random(len) {
         Some(bytes) => bytes,
         None => error::gen_salt_random_failure(),
     }
+}
+
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) fn strong_random_for_salt(len: usize) -> Vec<u8> {
+    try_strong_random(len).expect("test random source")
 }
 
 #[pg_extern(volatile, strict, parallel_safe)]

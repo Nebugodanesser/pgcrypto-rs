@@ -18,14 +18,19 @@ use std::{
 
 use pgp::{
     composed::{
-        ArmorOptions, KeyType, MessageBuilder, SignedKeyDetails, SignedPublicKey,
+        ArmorOptions, KeyType, MessageBuilder, RawSessionKey, SignedKeyDetails, SignedPublicKey,
         SignedSecretKey, SignedSecretSubKey, SubpacketConfig,
     },
-    crypto::{aead::AeadAlgorithm, hash::HashAlgorithm, sym::SymmetricKeyAlgorithm},
+    crypto::{
+        aead::{AeadAlgorithm, ChunkSize},
+        hash::HashAlgorithm,
+        sym::SymmetricKeyAlgorithm,
+    },
     errors::Result,
     packet::{
-        self, Features, KeyFlags, PacketTrait, SignatureConfig, SignatureType, Subpacket,
-        SubpacketData, UserId,
+        self, Features, KeyFlags, PacketHeader, PacketTrait, PublicKeyEncryptedSessionKey,
+        SignatureConfig, SignatureType, Subpacket, SubpacketData, SymEncryptedProtectedData,
+        UserId,
     },
     ser::Serialize,
     types::{
@@ -668,6 +673,83 @@ fn main() {
         )
         .expect("write signed fixture");
     }
+
+    // Deterministic V6 public-key encryption fixtures (PKESK v6 + SEIPDv2).
+    // The session key, ephemeral key, SEIPD salt and literal timestamp are all
+    // derived from fixed seeds so the committed bytes are reproducible.
+    let encryption_cases: [(&str, u64, &str, SymmetricKeyAlgorithm, AeadAlgorithm, u8, &[u8]); 6] = [
+        (
+            "encrypted-ed25519-x25519-v6.msg",
+            0xE6C0_0001,
+            "ed25519-x25519-v6",
+            SymmetricKeyAlgorithm::AES256,
+            AeadAlgorithm::Ocb,
+            b'b',
+            b"pgcrypto RFC 9580 v6 encrypted fixture\n",
+        ),
+        (
+            "encrypted-ed25519-x25519-v6-aes128.msg",
+            0xE6C0_0002,
+            "ed25519-x25519-v6",
+            SymmetricKeyAlgorithm::AES128,
+            AeadAlgorithm::Ocb,
+            b'b',
+            b"pgcrypto RFC 9580 v6 AES-128 fixture\n",
+        ),
+        (
+            "encrypted-ed25519-x25519-v6-aes192.msg",
+            0xE6C0_0003,
+            "ed25519-x25519-v6",
+            SymmetricKeyAlgorithm::AES192,
+            AeadAlgorithm::Ocb,
+            b'b',
+            b"pgcrypto RFC 9580 v6 AES-192 fixture\n",
+        ),
+        (
+            "encrypted-ed25519-x25519-v6-protected.msg",
+            0xE6C0_0004,
+            "ed25519-x25519-v6-protected",
+            SymmetricKeyAlgorithm::AES256,
+            AeadAlgorithm::Ocb,
+            b'b',
+            b"pgcrypto RFC 9580 v6 protected-key fixture\n",
+        ),
+        (
+            "encrypted-ed448-x448-v6.msg",
+            0xE6C0_0005,
+            "ed448-x448-v6",
+            SymmetricKeyAlgorithm::AES256,
+            AeadAlgorithm::Ocb,
+            b'b',
+            b"pgcrypto RFC 9580 v6 Ed448+X448 fixture\n",
+        ),
+        (
+            "encrypted-ed25519-x25519-v6-text.msg",
+            0xE6C0_0006,
+            "ed25519-x25519-v6",
+            SymmetricKeyAlgorithm::AES256,
+            AeadAlgorithm::Ocb,
+            b't',
+            b"Hello, world!\n",
+        ),
+    ];
+    for (file_name, seed, stem, sym_alg, aead, literal_type, payload) in encryption_cases {
+        let (_, result) = generated
+            .iter()
+            .find(|(name, _)| *name == stem)
+            .expect("fixture exists");
+        write_encrypted_fixture(
+            &out_dir,
+            file_name,
+            seed,
+            &result.secret,
+            sym_alg,
+            aead,
+            literal_type,
+            payload,
+        )
+        .expect("write encrypted fixture");
+    }
 }
 
 fn fixture<'a>(generated: &'a [(&'static str, Generated)], stem: &str) -> &'a Generated {
@@ -1130,6 +1212,63 @@ fn write_signed_fixture(
     );
     let bytes = builder.to_vec(&mut rng)?;
     fs::write(dir.join(file_name), bytes)?;
+    println!("{file_name}");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_encrypted_fixture(
+    dir: &Path,
+    file_name: &str,
+    seed: u64,
+    secret: &SignedSecretKey,
+    sym_alg: SymmetricKeyAlgorithm,
+    aead: AeadAlgorithm,
+    literal_type: u8,
+    payload: &[u8],
+) -> Result<()> {
+    let public: SignedPublicKey = secret.to_public_key();
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let session_key: Vec<u8> = (0..sym_alg.key_size())
+        .map(|index| (index as u8).wrapping_mul(37).wrapping_add(0x5a))
+        .collect();
+    let raw = RawSessionKey::from(session_key.clone());
+    let pkesk = if let Some(subkey) = public.public_subkeys.first() {
+        PublicKeyEncryptedSessionKey::from_session_key_v6(&mut rng, &raw, subkey, false)?
+    } else {
+        PublicKeyEncryptedSessionKey::from_session_key_v6(&mut rng, &raw, &public, false)?
+    };
+    let pkesk_body = pkesk.to_bytes()?;
+
+    let mut literal_body = Vec::with_capacity(6 + payload.len());
+    literal_body.push(literal_type);
+    literal_body.push(0);
+    literal_body.extend_from_slice(&CREATED_AT.to_be_bytes());
+    literal_body.extend_from_slice(payload);
+    let literal_header = PacketHeader::new_fixed(Tag::LiteralData, literal_body.len() as u32);
+    let mut inner = literal_header.to_bytes()?;
+    inner.extend_from_slice(&literal_body);
+
+    let seipd = SymEncryptedProtectedData::encrypt_seipdv2(
+        &mut rng,
+        sym_alg,
+        aead,
+        ChunkSize::default(),
+        &session_key,
+        &inner,
+    )?;
+    let seipd_body = seipd.to_bytes()?;
+
+    let mut out = Vec::new();
+    let pkesk_header =
+        PacketHeader::new_fixed(Tag::PublicKeyEncryptedSessionKey, pkesk_body.len() as u32);
+    out.extend_from_slice(&pkesk_header.to_bytes()?);
+    out.extend_from_slice(&pkesk_body);
+    let seipd_header =
+        PacketHeader::new_fixed(Tag::SymEncryptedProtectedData, seipd_body.len() as u32);
+    out.extend_from_slice(&seipd_header.to_bytes()?);
+    out.extend_from_slice(&seipd_body);
+    fs::write(dir.join(file_name), out)?;
     println!("{file_name}");
     Ok(())
 }

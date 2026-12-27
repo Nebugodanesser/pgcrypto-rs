@@ -67,4 +67,25 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "sym_decrypt_v6"
+path = "fuzz_targets/sym_decrypt_v6.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pub_decrypt_v6"
+path = "fuzz_targets/pub_decrypt_v6.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pub_encrypt_v6"
+path = "fuzz_targets/pub_encrypt_v6.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

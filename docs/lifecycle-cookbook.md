@@ -609,9 +609,11 @@ after the actual signing time. Protected keys distinguish missing passwords
 key`), unsupported ciphers (`Unsupported cipher algorithm`) and malformed
 protection headers (`Corrupt key packet`). V6 signatures carry fresh random
 salts, so signing the same payload twice produces different bytes; verify them
-rather than comparing raw signature bytes. Stages 4–6 (v6 encryption, remaining
-protected-secret-key hardening and release hardening) remain deferred and stay
-within SQL 2.4.
+rather than comparing raw signature bytes. Stages 5–6 (remaining
+protected-secret-key hardening/zeroization and release hardening) remain
+deferred and stay within SQL 2.4; Stage 4 unified V6 encryption/decryption is
+available through the existing `pgp_pub_encrypt*`/`pgp_pub_decrypt*` and
+`pgp_sym_decrypt*` functions.
 
 ## 6. Safe authorization checks
 

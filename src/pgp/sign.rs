@@ -25,10 +25,11 @@ use zeroize::Zeroizing;
 
 use super::Error;
 use super::key::{
-    ALG_ECDSA, ALG_ED448, ALG_ED25519, ALG_EDDSA, ALG_RSA_ENCRYPT_SIGN, ALG_RSA_SIGN,
-    KeyFingerprint, KeyVersionProfile, Material, PublicKey, TAG_MARKER, TAG_PUBLIC_KEY,
-    TAG_PUBLIC_SUBKEY, TAG_SECRET_KEY, TAG_SECRET_SUBKEY, TAG_SIGNATURE, TAG_TRUST, TAG_USER_ATTR,
-    TAG_USER_ID, key_version_profile, parse_public, parse_public_v6,
+    ALG_ECDH, ALG_ECDSA, ALG_ED448, ALG_ED25519, ALG_EDDSA, ALG_RSA_ENCRYPT, ALG_RSA_ENCRYPT_SIGN,
+    ALG_RSA_SIGN, ALG_X448, ALG_X25519, KeyFingerprint, KeyVersionProfile, Material, PublicKey,
+    TAG_MARKER, TAG_PUBLIC_KEY, TAG_PUBLIC_SUBKEY, TAG_SECRET_KEY, TAG_SECRET_SUBKEY,
+    TAG_SIGNATURE, TAG_TRUST, TAG_USER_ATTR, TAG_USER_ID, key_version_profile, parse_public,
+    parse_public_v6,
 };
 use super::packet::parse_packets;
 
@@ -197,6 +198,8 @@ struct RawKeyPacket {
     body: Zeroizing<Vec<u8>>,
     public: PublicKey,
     can_sign: bool,
+    /// Verified self-signature/binding key flags advertise encryption.
+    can_encrypt: bool,
 }
 
 /// Lifecycle metadata extracted from a cryptographically verified
@@ -346,6 +349,7 @@ fn parse_key_packet(
         body,
         public,
         can_sign: false,
+        can_encrypt: false,
     })
 }
 
@@ -432,6 +436,7 @@ fn validate_key_block(block: ParsedKeyBlock) -> Result<RawKeyBlock, SignError> {
     let primary_key = parse_rpgp_primary(&primary)?;
     let mut primary_has_positive_self_signature = false;
     let mut primary_can_sign = false;
+    let mut primary_can_encrypt = false;
     let mut primary_direct = Vec::new();
     let mut primary_revocations = Vec::new();
     let mut unsupported_revocation = false;
@@ -465,8 +470,12 @@ fn validate_key_block(block: ParsedKeyBlock) -> Result<RawKeyBlock, SignError> {
         }
         if typ == SignatureType::Key {
             primary_has_positive_self_signature = true;
-            if signature.key_flags().sign() {
+            let flags = signature.key_flags();
+            if flags.sign() {
                 primary_can_sign = true;
+            }
+            if flags.encrypt_comms() || flags.encrypt_storage() {
+                primary_can_encrypt = true;
             }
             primary_direct.push(VerifiedSig::from_signature(signature));
         } else {
@@ -527,8 +536,12 @@ fn validate_key_block(block: ParsedKeyBlock) -> Result<RawKeyBlock, SignError> {
             }
             if is_positive_certification(typ) {
                 has_positive_certification = true;
-                if signature.key_flags().sign() {
+                let flags = signature.key_flags();
+                if flags.sign() {
                     primary_can_sign = true;
+                }
+                if flags.encrypt_comms() || flags.encrypt_storage() {
+                    primary_can_encrypt = true;
                 }
                 validated_user
                     .certifications
@@ -550,6 +563,7 @@ fn validate_key_block(block: ParsedKeyBlock) -> Result<RawKeyBlock, SignError> {
         return Err(SignError::CorruptKey);
     }
     primary.can_sign = primary_can_sign;
+    primary.can_encrypt = primary_can_encrypt;
 
     let mut validated_subkeys = Vec::with_capacity(subkeys.len());
     for subkey in subkeys {
@@ -560,6 +574,7 @@ fn validate_key_block(block: ParsedKeyBlock) -> Result<RawKeyBlock, SignError> {
         let subkey_key = parse_rpgp_subkey(&packet)?;
         let mut has_binding = false;
         let mut can_sign = false;
+        let mut can_encrypt = false;
         let mut bindings = Vec::new();
         let mut revocations = Vec::new();
         for signature in &signatures {
@@ -591,7 +606,8 @@ fn validate_key_block(block: ParsedKeyBlock) -> Result<RawKeyBlock, SignError> {
             }
             if typ == SignatureType::SubkeyBinding {
                 has_binding = true;
-                if signature.key_flags().sign() {
+                let flags = signature.key_flags();
+                if flags.sign() {
                     let backsig = signature
                         .embedded_signature()
                         .ok_or(SignError::CorruptKey)?;
@@ -599,6 +615,9 @@ fn validate_key_block(block: ParsedKeyBlock) -> Result<RawKeyBlock, SignError> {
                         .verify_primary_key_binding(&subkey_key, &primary_key)
                         .map_err(|_| SignError::CorruptKey)?;
                     can_sign = true;
+                }
+                if flags.encrypt_comms() || flags.encrypt_storage() {
+                    can_encrypt = true;
                 }
                 bindings.push(VerifiedSig::from_signature(signature));
             } else {
@@ -609,6 +628,7 @@ fn validate_key_block(block: ParsedKeyBlock) -> Result<RawKeyBlock, SignError> {
             return Err(SignError::CorruptKey);
         }
         packet.can_sign = can_sign;
+        packet.can_encrypt = can_encrypt;
         validated_subkeys.push(ValidatedSubkey {
             packet,
             bindings,
@@ -784,10 +804,12 @@ fn parse_trust_anchors_either<'a>(
 
 struct PrimaryStatus {
     sign_capable: bool,
+    encrypt_capable: bool,
 }
 
 struct SubkeyStatus {
     sign_capable: bool,
+    encrypt_capable: bool,
 }
 
 fn collect_active_self_sigs<'a>(
@@ -903,6 +925,9 @@ fn evaluate_primary_lifecycle(
     key_expiration_check(&newest, primary_created, at_time)?;
     Ok(PrimaryStatus {
         sign_capable: newest.iter().any(|signature| signature.can_sign),
+        encrypt_capable: newest
+            .iter()
+            .any(|signature| signature.can_encrypt_comms || signature.can_encrypt_storage),
     })
 }
 
@@ -932,6 +957,9 @@ fn evaluate_subkey_lifecycle(
     key_expiration_check(&newest, subkey_created, at_time)?;
     Ok(SubkeyStatus {
         sign_capable: newest.iter().any(|signature| signature.can_sign),
+        encrypt_capable: newest
+            .iter()
+            .any(|signature| signature.can_encrypt_comms || signature.can_encrypt_storage),
     })
 }
 
@@ -1515,6 +1543,140 @@ fn select_signing_key_at(block: &RawKeyBlock, at_time: i64) -> Result<&RawKeyPac
         },
         1 => Ok(candidates[0]),
         _ => Err(SignError::MultipleSigningKeys),
+    }
+}
+
+/// A validated V6 key packet selected for public-key encryption/decryption.
+#[derive(Clone)]
+pub(crate) struct V6EncryptionKey {
+    pub(crate) tag: u8,
+    pub(crate) body: Zeroizing<Vec<u8>>,
+    pub(crate) public: PublicKey,
+}
+
+fn is_v6_encryption_algorithm(algorithm: u8) -> bool {
+    matches!(
+        algorithm,
+        ALG_RSA_ENCRYPT_SIGN | ALG_RSA_ENCRYPT | ALG_ECDH | ALG_X25519 | ALG_X448
+    )
+}
+
+fn packet_can_encrypt(packet: &RawKeyPacket) -> bool {
+    packet.can_encrypt
+        && packet.public.can_encrypt
+        && is_v6_encryption_algorithm(packet.public.algorithm)
+}
+
+/// Select the single V6 encryption-capable key packet from a validated V6 key
+/// block.
+///
+/// `secret` requires secret key packets (decryption) and rejects public keys
+/// with `ExpectSecretKey`; public-key encryption rejects secret keys with
+/// `ExpectPublicKey`. When `recipient` is a V6 fingerprint from a PKESK, only
+/// that exact component may match (otherwise `WrongKey`). Without a recipient
+/// fingerprint (anonymous PKESK) an encryption-capable primary key is
+/// preferred, otherwise a single encryption-capable subkey is required.
+///
+/// When `at_time` is supplied, lifecycle evaluation at that explicit Unix
+/// time decides encryption capability and rejects expired, revoked, not-yet-
+/// valid and unsupported-revocation keys (mapped to `NoUsableKey`, preserving
+/// `CorruptKey` for malformed metadata). Without `at_time`, the verified key
+/// flags captured while validating the key block are used, matching the
+/// lifecycle-blind signing path. Multiple primary keys report `MultipleKeys`,
+/// no usable component `NoUsableKey`, and ambiguous subkeys `MultipleSubkeys`;
+/// malformed or unverifiable blocks report `CorruptKey`.
+pub(crate) fn select_v6_encryption_key(
+    key: &[u8],
+    secret: bool,
+    recipient: Option<&KeyFingerprint>,
+    at_time: Option<i64>,
+) -> Result<V6EncryptionKey, Error> {
+    let blocks = match parse_key_blocks_v6(key) {
+        Ok(blocks) => blocks,
+        Err(SignError::UnsupportedKeyVersion) => return Err(Error::UnsupportedKeyVersion),
+        Err(SignError::MixedKeyVersions) => return Err(Error::MixedKeyVersions),
+        Err(SignError::CorruptKey) => return Err(Error::CorruptKey),
+        Err(_) => return Err(Error::CorruptKey),
+    };
+    if blocks.len() > 1 {
+        return Err(Error::MultipleKeys);
+    }
+    let block = blocks.first().ok_or(Error::CorruptKey)?;
+
+    let matches_recipient = |packet: &RawKeyPacket| match recipient {
+        Some(fingerprint) => packet.public.fingerprint == *fingerprint,
+        None => true,
+    };
+
+    let primary_encrypt_capable = match at_time {
+        Some(at_time) => evaluate_primary_lifecycle(block, at_time)
+            .map(|status| status.encrypt_capable)
+            .map_err(|error| match error {
+                SignError::CorruptKey => Error::CorruptKey,
+                SignError::UnsupportedKeyVersion => Error::UnsupportedKeyVersion,
+                SignError::MixedKeyVersions => Error::MixedKeyVersions,
+                _ => Error::NoUsableKey,
+            })?,
+        None => packet_can_encrypt(&block.primary),
+    };
+
+    let subkey_encrypt_capable = |subkey: &ValidatedSubkey| -> Result<bool, Error> {
+        match at_time {
+            Some(at_time) => evaluate_subkey_lifecycle(subkey, at_time)
+                .map(|status| status.encrypt_capable)
+                .map_err(|error| match error {
+                    SignError::CorruptKey => Error::CorruptKey,
+                    SignError::UnsupportedKeyVersion => Error::UnsupportedKeyVersion,
+                    SignError::MixedKeyVersions => Error::MixedKeyVersions,
+                    _ => Error::NoUsableKey,
+                }),
+            None => Ok(packet_can_encrypt(&subkey.packet)),
+        }
+    };
+
+    let chosen = if recipient.is_some() {
+        let primary_matches = matches_recipient(&block.primary) && primary_encrypt_capable;
+        if primary_matches {
+            Some(&block.primary)
+        } else {
+            let mut candidates = Vec::new();
+            for subkey in &block.subkeys {
+                let capable = matches_recipient(&subkey.packet) && subkey_encrypt_capable(subkey)?;
+                if capable {
+                    candidates.push(&subkey.packet);
+                }
+            }
+            match candidates.as_slice() {
+                [only] => Some(*only),
+                [] => return Err(Error::WrongKey),
+                _ => return Err(Error::MultipleSubkeys),
+            }
+        }
+    } else if primary_encrypt_capable {
+        Some(&block.primary)
+    } else {
+        let mut candidates = Vec::new();
+        for subkey in &block.subkeys {
+            if subkey_encrypt_capable(subkey)? {
+                candidates.push(&subkey.packet);
+            }
+        }
+        match candidates.as_slice() {
+            [only] => Some(*only),
+            [] => return Err(Error::NoUsableKey),
+            _ => return Err(Error::MultipleSubkeys),
+        }
+    };
+
+    let chosen = chosen.ok_or(Error::CorruptKey)?;
+    match (secret, chosen.tag) {
+        (true, TAG_PUBLIC_KEY | TAG_PUBLIC_SUBKEY) => Err(Error::ExpectSecretKey),
+        (false, TAG_SECRET_KEY | TAG_SECRET_SUBKEY) => Err(Error::ExpectPublicKey),
+        _ => Ok(V6EncryptionKey {
+            tag: chosen.tag,
+            body: chosen.body.clone(),
+            public: chosen.public.clone(),
+        }),
     }
 }
 

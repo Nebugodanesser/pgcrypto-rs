@@ -8,7 +8,7 @@ as its server major is.
 
 | Extension | PostgreSQL | Supported |
 | --------- | ---------- | --------- |
-| 2.4       | 15 – 19    | yes (current tree, unified V4/V6 key inspection, verification and signing) |
+| 2.4       | 15 – 19    | yes (current tree, unified V4/V6 key inspection, verification, signing and encryption/decryption) |
 | 2.3       | 15 – 19    | yes (release 1.3.x, frozen) |
 | 2.2       | 15 – 19    | yes (release 1.2.x, frozen) |
 | 2.1       | 15 – 19    | yes (release 1.1.x, frozen, lifecycle-blind) |
@@ -24,17 +24,20 @@ intact; `2.2` is frozen at 61 functions, adding eight lifecycle-aware,
 explicit-time and explicit-trust overloads without changing the 2.0 or 2.1
 objects or attributes; `2.3` is frozen at 62 functions with the single
 `pgp_key_status` introspection helper; `2.4` keeps the 62-function catalogue
-and rebinds `pgp_key_id`/`pgp_key_status`, the four lifecycle-aware
-`pgp_verify*` overloads and the four lifecycle-aware
-`pgp_sign*`/`pgp_sign_detached*` overloads to unified V4/V6 wrappers for key
-inspection, signature verification and signing (including protected V6
-secret-key handling). No frozen `2.4` base script is shipped; `2.4` is the
-pgrx-generated default with a ten-rebind `2.3--2.4` upgrade script. Frozen SQL
-`2.0`–`2.3` functions stay strict V4 with 40-hex anchors and reject V6
-keys/signatures and 64-hex anchors; unified SQL `2.4` key inspection and
-verification select strict 40-hex V4 anchors or strict 64-hex V6 anchors based
-on the detected key version, and all unified entry points reject V5 keys and
-mixed V4/V6 keyrings explicitly.
+and rebinds 24 functions to unified V4/V6 wrappers: `pgp_key_id`/
+`pgp_key_status`, the four lifecycle-aware `pgp_verify*` overloads, the four
+lifecycle-aware `pgp_sign*`/`pgp_sign_detached*` overloads, the four
+`pgp_sym_decrypt*` overloads, the four `pgp_pub_encrypt*` overloads and the
+six `pgp_pub_decrypt*` overloads, covering key inspection, signature
+verification, signing (including protected V6 secret-key handling) and
+encryption/decryption (`pgp_sym_encrypt*` stays on the frozen V4 wrappers). No
+frozen `2.4` base script is shipped; `2.4` is the pgrx-generated default with
+a 24-rebind `2.3--2.4` upgrade script. Frozen SQL `2.0`–`2.3` functions stay
+strict V4 with 40-hex anchors and reject V6 keys/signatures, V6 symmetric
+messages and 64-hex anchors; unified SQL `2.4` key inspection and verification
+select strict 40-hex V4 anchors or strict 64-hex V6 anchors based on the
+detected key version, and all unified entry points reject V5 keys and mixed
+V4/V6 keyrings explicitly.
 
 ## Reporting a vulnerability
 
@@ -158,8 +161,8 @@ a superuser, read the server memory or the WAL can read keys and plaintext.
   fail closed as `unsupported_revocation` with all capabilities false and
   `expires_at`/`revoked_at` NULL. Invalid lifecycle times and malformed trust
   anchors take precedence over key parsing and V5/mixed version errors. SQL
-  2.4 also provides unified V6 verification and signing as described below;
-  V6 encryption remains out of scope.
+  2.4 also provides unified V6 verification, signing and encryption/decryption
+  as described below.
 - **V6 signature verification is lifecycle-aware and version-matched in SQL
   2.4.** SQL 2.4 rebinds the four lifecycle-aware verification overloads to
   unified V4/V6 wrappers; there is no lifecycle-blind V6 API and frozen SQL
@@ -175,9 +178,9 @@ a superuser, read the server memory or the WAL can read keys and plaintext.
   matches 64-hex V6 issuer fingerprints and 16-hex key IDs, and applies the
   same explicit-time lifecycle, trust-anchor and fail-closed
   revoked/designated-revoker/foreign-revocation policy as V4. V6 signing is
-  part of the same SQL 2.4 surface below; V6 encryption and the remaining
-  protected-key hardening work remain deferred Stages 4–6 and will stay within
-  SQL 2.4 using unified SQL names with no `_v6` suffix.
+  part of the same SQL 2.4 surface; the remaining protected-key hardening and
+  release hardening work remain deferred Stages 5–6 and will stay within SQL
+  2.4 using unified SQL names with no `_v6` suffix.
 - **V6 signing is unified and lifecycle-aware, including protected keys, in SQL
   2.4.** SQL 2.4 rebinds the four lifecycle-aware signing overloads to unified
   V4/V6 wrappers; there is no lifecycle-blind V6 signing API and frozen SQL
@@ -198,6 +201,29 @@ a superuser, read the server memory or the WAL can read keys and plaintext.
   cipher/AEAD codes as `Unsupported cipher algorithm`, missing passwords as
   `Need password for secret key`, and wrong passwords as `Wrong password for
   secret key`. The Argon2/AEAD protected v6 fixtures use passphrase `secret`.
+- **V6 encryption/decryption is strict-framing and bounded in SQL 2.4.** SQL
+  2.4 rebinds the 14 symmetric-decryption and public-key
+  encryption/decryption overloads to unified V4/V6 wrappers; frozen SQL
+  `2.0`–`2.3` bindings and `pgp_sym_encrypt*` stay V4-only, preserving
+  contrib-compatible V4 bytes and error behavior. V6 public-key encryption
+  writes PKESK v6 + SEIPDv2 (AES-128/192/256 with OCB, default 4 KiB chunks)
+  after validating a single recipient block, bindings/lifecycle flags and
+  public-key-only input; V6 public-key decryption accepts AES-128/192/256
+  with EAX, OCB or GCM, selects the matching (or anonymous-key) encryption
+  subkey, validates recipient fingerprint and key/session-key algorithm
+  compatibility and lengths, and rejects PKESK v3, SEIPDv1, SKESK v5,
+  duplicate/misordered packets and mixed framing. Unified symmetric
+  decryption accepts v6 SKESK + SEIPDv2 and additively decodes v4 SKESK with
+  Argon2 S2K plus optional ESK (RFC 9580 Appendix A.12) without changing the
+  frozen V4 parser/S2K path; SKESK v6 validates count/S2K/nonce/encrypted-key
+  lengths, requires SHA-2/SHA-3 S2K hashes and accepts Simple/Salted/
+  IteratedAndSalted/Argon2 with bounded Argon2 parameters (`t,p 1..=32`,
+  memory exponent up to 2 GiB, roughly 13 seconds at the RFC maximum).
+  Missing/empty passwords for protected V6 keys raise `Need password for
+  secret key`, wrong passwords raise `Wrong password for secret key`, wrong
+  keys raise `Wrong key`, and malformed or unsupported packets fail closed
+  (`39000`). The `fuzzing` feature additionally caps Argon2 memory in the
+  fuzz-only entry point while normal builds keep the full RFC bound.
 - **SHA-1 is verification-only.** `pgp_sign*` and `pgp_sign_detached*` accept
   only `sha256`, `sha384` and `sha512`. Verification still accepts legacy
   SHA-1 signatures (and DSA keys in verify-only mode) for old OpenPGP data,
@@ -304,23 +330,27 @@ suite and in `scripts/differential-pgp.sh`.
   boundaries and fuzzes arbitrary key bytes plus `at_time`), the internal SQL
   2.4 V6 key-status path (`key_status_v6` over generated v6 fixtures, backing
   the unified SQL 2.4 wrapper), symmetric and public-key
-  decryption
-  (`sym_decrypt` and `pub_decrypt`, covering S2K, compression, MDC, RSA,
-  ElGamal, ECDH and the option parser), and ASCII armor (`armor`), backed by
-  feature-gated entry points in `pgcrypto::fuzz`. Stable CI compiles the
-  targets on PostgreSQL 19; `.github/workflows/fuzz.yml` restores the
-  previous per-target corpus from the Actions cache, seeds it additively from
-  the committed fixtures with `scripts/fuzz-seeds.sh`, runs each target nightly
-  (or on manual dispatch) for 600 seconds by default, saves the evolved corpus
-  and uploads crash artifacts. The deterministic soak tests additionally cover
-  large repeated keyrings, malformed prefixes and byte mutations, and
-  integer/timestamp boundaries around the lifecycle fixtures. Fuzzing is a
-  defect-finding aid, not a proof of safety.
+  decryption (`sym_decrypt` and `pub_decrypt`, covering S2K, compression, MDC,
+  RSA, ElGamal, ECDH and the option parser), unified SQL 2.4 symmetric/public
+  key V6 encryption/decryption (`sym_decrypt_v6`, `pub_decrypt_v6` and
+  `pub_encrypt_v6`, covering SKESK v6/SEIPDv2 EAX/OCB/GCM, v4 Argon2 SKESK,
+  PKESK v6/SEIPDv2 and option parsing; 11 targets total), and ASCII armor
+  (`armor`), backed by feature-gated entry points in `pgcrypto::fuzz`. Stable
+  CI compiles the targets on PostgreSQL 19; `.github/workflows/fuzz.yml`
+  restores the previous per-target corpus from the Actions cache, seeds it
+  additively from the committed fixtures with `scripts/fuzz-seeds.sh`, runs
+  each target nightly (or on manual dispatch) for 600 seconds by default,
+  saves the evolved corpus and uploads crash artifacts. The deterministic
+  soak tests additionally cover large repeated keyrings, malformed prefixes
+  and byte mutations, integer/timestamp boundaries around the lifecycle
+  fixtures, and repeated V6 encryption/decryption round trips plus every
+  truncation and single-byte mutation of V6 public-key and symmetric
+  messages. Fuzzing is a defect-finding aid, not a proof of safety.
 - Brainpool curves stay unsupported until rPGP accepts them, rather than
   pulling in a second cryptography stack. RFC 9580 v6 key inspection,
-  verification and signing (including protected V6 secret-key handling for
-  signing) are Stages 1–3 of the plan in
+  verification, signing (including protected V6 secret-key handling for
+  signing) and V6 encryption/decryption are Stages 1–4 of the plan in
   [docs/rfc9580-v6.md](docs/rfc9580-v6.md), consolidated into the unified SQL
-  2.4 API; v6 encryption and the remaining protected-key
-  hardening/zeroization work remain deferred Stages 4–6 and will also stay
-  within SQL 2.4, and post-quantum algorithms are out of scope.
+  2.4 API; the remaining protected-key hardening/zeroization and release
+  hardening work remain deferred Stages 5–6 and will also stay within SQL 2.4,
+  and post-quantum algorithms are out of scope.

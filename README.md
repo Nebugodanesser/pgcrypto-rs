@@ -20,15 +20,18 @@ including modern hash names and elliptic curves.
 > revocation and caller-supplied trust policy. Release **1.3.0** adds SQL
 > version **2.3**: the additive `pgp_key_status` key-status/introspection
 > helper. SQL version **2.4** keeps the 62-function catalogue and upgrades
-> key inspection, signature verification and signing in place for unified
-> V4/V6 RFC 9580 support: `pgp_key_id` and `pgp_key_status` detect V4 or V6
-> key blocks automatically (including 64-hex V6 fingerprints and matching
-> 64-hex trust anchors), the four lifecycle-aware `pgp_verify*` overloads
-> verify V4 and V6 signed messages and detached signatures (including salted V6
-> signatures; no lifecycle-blind V6 API), and the four lifecycle-aware
+> key inspection, signature verification, signing and encryption/decryption in
+> place for unified V4/V6 RFC 9580 support: `pgp_key_id` and `pgp_key_status`
+> detect V4 or V6 key blocks automatically (including 64-hex V6 fingerprints
+> and matching 64-hex trust anchors), the four lifecycle-aware `pgp_verify*`
+> overloads verify V4 and V6 signed messages and detached signatures (including
+> salted V6 signatures; no lifecycle-blind V6 API), the four lifecycle-aware
 > `pgp_sign*` / `pgp_sign_detached*` overloads sign with V4 and V6 keys
 > (including protected V6 secret keys, direct-key-only keys and signing
-> subkeys; no lifecycle-blind V6 API). These functions do not exist in contrib
+> subkeys; no lifecycle-blind V6 API), and the unified `pgp_pub_encrypt*`/
+> `pgp_pub_decrypt*` and `pgp_sym_decrypt*` overloads write/read V6 PKESK v6 +
+> SEIPDv2 (AEAD/HKDF), V6 SKESK v6 and v4 Argon2 SKESK messages while frozen
+> V4 symmetric encryption remains byte-compatible. These functions do not exist in contrib
 > `pgcrypto`. A database that uses them cannot be downgraded or restored
 > against contrib. The existing `2.0` surface stays frozen and
 > contrib-compatible (37 functions), and frozen SQL `2.0`–`2.3` keep strict V4
@@ -46,13 +49,16 @@ this tree is **2.4** (the contrib-compatible `2.0` surface, the frozen 2.1
 OpenPGP signing API, the frozen 2.2 lifecycle-aware overloads with explicit
 time and trust anchors, the frozen 2.3 key-status introspection helper, and
 the unified SQL 2.4 `pgp_key_id`/`pgp_key_status` key inspection,
-lifecycle-aware `pgp_verify*` V4/V6 signature verification and
-`pgp_sign*`/`pgp_sign_detached*` V4/V6 signing, 62 functions in total). SQL
-`2.4` adds no functions over `2.3`; it rebinds ten existing functions in
-place: two key-inspection functions, four lifecycle-aware verification
-overloads and four lifecycle-aware signing overloads. Frozen SQL `2.0`–`2.3`
-keep strict V4 behaviour with 40-hex anchors and V4-only key inspection,
-verification and signing. Database `2.0` remains frozen at the 37-function
+lifecycle-aware `pgp_verify*` V4/V6 signature verification,
+`pgp_sign*`/`pgp_sign_detached*` V4/V6 signing and unified V4/V6
+public-key/symmetric decryption, 62 functions in total). SQL `2.4` adds no
+functions over `2.3`; it rebinds 24 existing functions in place: two
+key-inspection functions, four lifecycle-aware verification overloads, four
+lifecycle-aware signing overloads, four `pgp_sym_decrypt*` overloads, four
+`pgp_pub_encrypt*` overloads and six `pgp_pub_decrypt*` overloads. Frozen SQL
+`2.0`–`2.3` keep strict V4 behaviour with 40-hex anchors and V4-only key
+inspection, verification, signing and encryption/decryption. Database `2.0`
+remains frozen at the 37-function
 contrib 1.4 catalogue, `2.1` remains frozen at 53 lifecycle-blind functions,
 `2.2` at 61 functions and `2.3` at 62 functions; all are still installable
 with `CREATE EXTENSION pgcrypto VERSION '2.0'` / `'2.1'` / `'2.2'` / `'2.3'`,
@@ -203,9 +209,9 @@ over NIST P-256/P-384/P-521, with SHA-256/SHA-384/SHA-512 subject to the curve
 minimums. DSA keys and SHA-1 signatures are accepted on **verification only**
 for legacy OpenPGP data; signing rejects them. Brainpool curves and post-quantum
 algorithms are out of scope for 1.x. RFC 9580 v6 keys get unified inspection,
-lifecycle-aware signature verification and lifecycle-aware signing in SQL 2.4
-below; v6 encryption and the remaining protected-key
-hardening/zeroization work remain deferred within SQL 2.4.
+lifecycle-aware signature verification, lifecycle-aware signing and unified
+public-key/symmetric decryption in SQL 2.4 below; remaining protected-key
+hardening/zeroization and release hardening remain deferred within SQL 2.4.
 
 Signing key selection prefers a signing-capable primary key and otherwise uses
 the single signing subkey; public-only keys, keys with no signing capability,
@@ -369,10 +375,12 @@ is used and secret material is not returned.
 SQL `2.3` itself is frozen and remains strict V4 with 40-hex anchors. SQL
 `2.4` rebinds `pgp_key_id` and `pgp_key_status` to unified V4/V6 wrappers,
 rebinds the four lifecycle-aware `pgp_verify*` overloads to unified V4/V6
-verification wrappers, and rebinds the four lifecycle-aware signing overloads
-to unified V4/V6 signing wrappers without adding any SQL functions. Frozen
-SQL `2.2`/`2.3` key inspection, verification and signing stay V4-only; the
-lifecycle-blind SQL 2.1 functions stay V4-only too.
+verification wrappers, rebinds the four lifecycle-aware signing overloads to
+unified V4/V6 signing wrappers, and rebinds the 14 symmetric-decryption and
+public-key encryption/decryption overloads to unified V4/V6 wrappers without
+adding any SQL functions. Frozen SQL `2.2`/`2.3` key inspection, verification,
+signing and encryption/decryption stay V4-only; the lifecycle-blind SQL 2.1
+functions stay V4-only too.
 
 The complete column, status and error contract is in
 [docs/signing.md](docs/signing.md); the
@@ -396,7 +404,8 @@ pgp_key_status(key bytea, at_time timestamptz, trust_anchors text[])
 `pgp_key_id` returns the upper-case 16-hex key ID of the single encryption
 subkey: the V6 key ID is the high 64 bits of the 32-byte V6 fingerprint. V4
 and non-key inputs keep the frozen V4 path (including PKESK/SKESK message
-inspection), so V6 PKESK/SKESK inspection is not part of SQL 2.4. V5 keys are
+inspection), so V6 PKESK/SKESK message inspection remains outside SQL 2.4.
+V5 keys are
 rejected with `Only V4 and V6 key packets are supported` (`39000`), and mixed
 V4/V6 keyrings with `Cannot mix V4 and V6 keys in one keyring` (`39000`).
 
@@ -431,7 +440,7 @@ SQL 2.4 adds no functions and keeps the 62-function catalogue. It rebinds
 `pgp_verify_detached_bytea` (the lifecycle-aware overloads introduced in SQL
 2.2) to unified wrappers that detect V4 or V6 key packets and dispatch to the
 matching parser, trust-anchor width and signature rules, as part of the
-ten-rebind `2.3--2.4` upgrade script:
+24-rebind `2.3--2.4` upgrade script:
 
 - V4/unknown input keeps the frozen V4 path with strict 40-hex anchors;
   V6 input uses strict 64-hex V6 primary fingerprints. Anchor syntax, NULL
@@ -453,12 +462,12 @@ ten-rebind `2.3--2.4` upgrade script:
   stay V4-only; there is no lifecycle-blind V6 API. V6 signature bytes are
   non-deterministic (random salts), so tests verify fixed vectors and
   signatures rather than comparing fresh raw signature bytes. SQL 2.4 also
-  provides unified V6 signing (including protected V6 secret-key handling for
-  signing); V6 encryption and the remaining protected-key
-  hardening/zeroization work remain deferred Stages 4–6 within SQL 2.4.
-  Deterministic fixtures add 14 detached V6 signatures and 7 inline-signed
-  messages under `tests/v6/generated/`, alongside the RFC 9580 Appendix A.7
-  vector; see [tests/v6/README.md](tests/v6/README.md).
+  provides unified V6 signing and encryption/decryption; the remaining
+  protected-key hardening/zeroization and release hardening work remain
+  deferred Stages 5–6 within SQL 2.4. Deterministic fixtures add 14 detached
+  V6 signatures, 7 inline-signed messages and 6 encrypted V6 messages under
+  `tests/v6/generated/`, alongside the RFC 9580 Appendix A.7–A.12 vectors;
+  see [tests/v6/README.md](tests/v6/README.md).
 
 ### RFC 9580 v6 signing (SQL 2.4, extension-only)
 
@@ -467,7 +476,7 @@ SQL 2.4 adds no functions and keeps the 62-function catalogue. It rebinds
 `pgp_sign_detached_bytea` (the lifecycle-aware overloads introduced in SQL
 2.2) to unified wrappers that detect V4 or V6 key packets and dispatch to the
 matching parser, signing-key selection and lifecycle rules, as part of the
-ten-rebind `2.3--2.4` upgrade script:
+24-rebind `2.3--2.4` upgrade script:
 
 - V4 and unknown/framing-error input keep the frozen V4 path; V6 key blocks
   use the V6 parser and lifecycle/binding rules at `at_time`, including
@@ -506,6 +515,51 @@ ten-rebind `2.3--2.4` upgrade script:
   precedence and frozen SQL 2.1–2.3 V4-only signing rejection. See
   [tests/v6/README.md](tests/v6/README.md).
 
+### RFC 9580 v6 encryption and decryption (SQL 2.4, extension-only)
+
+SQL 2.4 adds no functions and keeps the 62-function catalogue. It rebinds the
+four `pgp_sym_decrypt*` overloads, the four `pgp_pub_encrypt*` overloads and
+the six `pgp_pub_decrypt*` overloads to unified V4/V6 wrappers as part of the
+24-rebind `2.3--2.4` upgrade script. `pgp_sym_encrypt*` stays on the frozen V4
+wrappers so symmetric V4/contrib-compatible output is byte-for-byte unchanged.
+
+- **Version dispatch.** V4 and unknown input keeps the frozen V4 path and
+  bytes; V6 recipient/decryption keys use V6 PKESK/SEIPDv2 handling. V5 keys
+  fail with `Only V4 and V6 key packets are supported` and mixed V4/V6
+  keyrings with `Cannot mix V4 and V6 keys in one keyring` (`39000`). Options
+  are parsed before key/packet validation to preserve V4 error precedence.
+- **V6 public-key encryption.** `pgp_pub_encrypt*` validates the V6 recipient
+  key block (single block, bindings/lifecycle flags, single encryption subkey,
+  public key only), selects V6 RSA/ECDH/X25519/X448 encryption keys and writes
+  **PKESK v6** + **SEIPDv2** with AES-128/192/256 and OCB (default 4 KiB
+  chunks, AEAD/HKDF). Text/unicode/CRLF and compression options are supported.
+- **V6 public-key decryption.** `pgp_pub_decrypt*` accepts PKESK v6 +
+  SEIPDv2 with AES-128/192/256 and EAX, OCB or GCM, including anonymous PKESK,
+  validates recipient/key algorithm compatibility and session-key length, and
+  rejects PKESK v3, SEIPDv1, SKESK v5, duplicate/misordered packets and mixed
+  framing. Protected V6 keys distinguish missing/empty passwords (`Need
+  password for secret key`) from wrong passwords (`Wrong password for secret
+  key`); a wrong recipient or key raises `Wrong key`.
+- **V6 SKESK and Argon2 symmetric decryption.** `pgp_sym_decrypt*` accepts V6
+  SKESK + SEIPDv2 (AES-128/192/256, EAX/OCB/GCM, RFC 9580 HKDF, strict
+  count/S2K/nonce/encrypted-key validation, SHA-2/SHA-3 S2K hashes,
+  Simple/Salted/IteratedAndSalted/Argon2 with bounded parameters up to 2 GiB,
+  padding packets and `expect-*` metadata), and additively decodes v4 SKESK
+  with Argon2 S2K (type 4) plus optional ESK with v1 SEIPD or legacy SED.
+  Frozen SQL `2.0`–`2.3` and frozen V4 `parse_skesk`/S2K behavior are
+  untouched.
+- **Fixtures and coverage.** RFC 9580 Appendix A.8 (X25519 OCB `Hello,
+  world!` with A.4), A.9–A.11 (SKESK v6 + SEIPDv2 EAX/OCB/GCM, passphrase
+  `password`) and A.12.1–A.12.3 (v4 Argon2 SKESK) are tested with binary
+  literal handling (`text_mode=false` for the binary vectors; text mode raises
+  `Not text data`). Six deterministic generated fixtures
+  (`encrypted-*.msg`) cover AES-128/192/256, protected keys, Ed448/X448 and
+  text literals. Unit soak tests cover repeated round trips, every truncation
+  and single-byte mutation, and malformed packet rejection; three V6 fuzz
+  targets (`sym_decrypt_v6`, `pub_decrypt_v6`, `pub_encrypt_v6`) bring the
+  total to 11; see [tests/v6/README.md](tests/v6/README.md) and
+  [fuzz/README.md](fuzz/README.md).
+
 Milestone M7 is complete — install and upgrade scripts:
 
 - `pgcrypto--1.3.sql` and `pgcrypto--1.4.sql` install the same catalogue at the
@@ -525,13 +579,16 @@ Milestone M7 is complete — install and upgrade scripts:
   `pgcrypto--2.2--2.3.sql` adds the single `pgp_key_status` introspection
   helper (62 functions in total) without touching 2.0, 2.1 or 2.2
 - `sql/pgcrypto--2.3.sql` is the frozen 2.3 base script, and
-  `pgcrypto--2.3--2.4.sql` rebinds ten existing functions in place:
+  `pgcrypto--2.3--2.4.sql` rebinds 24 existing functions in place:
   `pgp_key_id` and `pgp_key_status` to the unified V4/V6 key-inspection
   wrappers, the four lifecycle-aware `pgp_verify*` overloads to the unified
-  V4/V6 verification wrappers, and the four lifecycle-aware
+  V4/V6 verification wrappers, the four lifecycle-aware
   `pgp_sign*`/`pgp_sign_detached*` overloads to the unified V4/V6 signing
+  wrappers, and the 14 `pgp_sym_decrypt*`/`pgp_pub_encrypt*`/
+  `pgp_pub_decrypt*` overloads to the unified V4/V6 encryption/decryption
   wrappers, without adding functions (62 functions in total) and without
-  touching 2.0, 2.1, 2.2 or 2.3
+  touching 2.0, 2.1, 2.2 or 2.3 (symmetric `pgp_sym_encrypt*` stays frozen
+  V4)
 - the default `2.4` base script is generated by pgrx; no frozen `2.4` base
   script is shipped
 - the legacy scripts and upgrade scripts are generated from the catalogue and
@@ -810,16 +867,18 @@ supported target.
   keys and NIST/Ed25519 curves. SQL 2.4 upgrades `pgp_key_id` and
   `pgp_key_status` in place for unified V6 key inspection, upgrades the
   lifecycle-aware `pgp_verify*` overloads to verify V4/V6 signed messages and
-  detached signatures, and upgrades the lifecycle-aware `pgp_sign*` /
+  detached signatures, upgrades the lifecycle-aware `pgp_sign*` /
   `pgp_sign_detached*` overloads to sign with V4/V6 keys (including protected
-  V6 secret keys, direct-key-only keys and signing subkeys) as Stages 1–3 of
-  the additive, extension-only plan in
-  [docs/rfc9580-v6.md](docs/rfc9580-v6.md) without changing any frozen SQL
-  contract. Stages 4–6 (v6 encryption, remaining protected-key
-  hardening/zeroization and release hardening) remain deferred within SQL 2.4;
-  deterministic fixtures and RFC 9580 Appendix A vectors live in
+  V6 secret keys, direct-key-only keys and signing subkeys), and upgrades the
+  encryption/decryption overloads for V4/V6 public-key PKESK v6 + SEIPDv2 and
+  symmetric SKESK v6/v4-Argon2 decryption while keeping V4 symmetric
+  encryption byte-compatible, as Stages 1–4 of the additive, extension-only
+  plan in [docs/rfc9580-v6.md](docs/rfc9580-v6.md) without changing any frozen
+  SQL contract. Stages 5–6 (remaining protected-key hardening/zeroization and
+  release hardening) remain deferred within SQL 2.4; deterministic fixtures
+  and RFC 9580 Appendix A vectors live in
   [tests/v6/](tests/v6/README.md). GnuPG follows LibrePGP v5 rather than RFC
-  9580 v6, so v6 interop is limited to Sequoia/rPGP/OpenPGP.js.
+  9580 v6, so v6 interop is limited to rPGP/OpenPGP.js and optional third-party implementations.
 - **FIPS mode**: impossible by design without OpenSSL. `fips_mode()` returns
   `false` and the `fips` GUC setting behaves like `on`; this is documented
   behaviour rather than a bug.
@@ -972,10 +1031,13 @@ extension-only signed-message and detached-signature overloads); 2.2 is frozen
 at 61 functions (adding eight lifecycle-aware signing/verification overloads);
 2.3 is frozen at 62 functions (adding the key-status introspection helper and
 keeping strict V4 behaviour); 2.4 keeps the 62-function catalogue and rebinds
-ten existing functions in place: `pgp_key_id`/`pgp_key_status` for unified
+24 existing functions in place: `pgp_key_id`/`pgp_key_status` for unified
 V4/V6 key inspection, the four lifecycle-aware verification overloads for
-unified V4/V6 verification, and the four lifecycle-aware signing overloads for
-unified V4/V6 signing (including protected V6 secret keys). The legacy scripts
+unified V4/V6 verification, the four lifecycle-aware signing overloads for
+unified V4/V6 signing (including protected V6 secret keys), and the 14
+`pgp_sym_decrypt*`/`pgp_pub_encrypt*`/`pgp_pub_decrypt*` overloads for unified
+V4/V6 decryption and V6 public-key encryption (`pgp_sym_encrypt*` stays frozen
+V4). The legacy scripts
 let a database pin the old version and upgrade in place:
 
 ```sh
@@ -993,11 +1055,13 @@ and key formats are picked at run time. `sql/pgcrypto--2.0--2.1.sql` creates
 the sixteen extension-only signed-message and detached-signature functions;
 `sql/pgcrypto--2.1--2.2.sql` adds the eight lifecycle-aware, explicit-time and
 explicit-trust-anchor overloads; `sql/pgcrypto--2.2--2.3.sql` adds
-`pgp_key_status`; `sql/pgcrypto--2.3--2.4.sql` contains ten
+`pgp_key_status`; `sql/pgcrypto--2.3--2.4.sql` contains 24
 `CREATE OR REPLACE FUNCTION` statements that rebind the two key-inspection
-functions, the four lifecycle-aware `pgp_verify*` overloads and the four
-lifecycle-aware `pgp_sign*` / `pgp_sign_detached*` overloads to the unified
-V4/V6 wrappers without adding functions.
+functions, the four lifecycle-aware `pgp_verify*` overloads, the four
+lifecycle-aware `pgp_sign*` / `pgp_sign_detached*` overloads, the four
+`pgp_sym_decrypt*` overloads, the four `pgp_pub_encrypt*` overloads and the
+six `pgp_pub_decrypt*` overloads to the unified V4/V6 wrappers without adding
+functions.
 `sql/pgcrypto--1.3--1.4.sql` adds `fips_mode()` exactly
 like contrib's script. `sql/pgcrypto--2.0.sql`, `sql/pgcrypto--2.1.sql`,
 `sql/pgcrypto--2.2.sql` and `sql/pgcrypto--2.3.sql` are the frozen base
@@ -1008,16 +1072,18 @@ base is generated by pgrx and no frozen `2.4` base script is shipped).
 `scripts/gen-legacy-sql.py` derives the 1.3 and 1.4 install scripts and the
 upgrade scripts from the `contrib_catalog_parity`, `signing_api`,
 `lifecycle_api`, `key_status_api`, `key_inspection_api_24`,
-`key_verification_api_24` and `key_signing_api_24` blocks, and the
+`key_verification_api_24`, `key_signing_api_24` and
+`key_encryption_api_24` blocks, and the
 `sql_scripts_match_the_catalog_parity_block` test fails when a checked-in
 script and the Rust definitions drift apart. `scripts/test-upgrade.sh` creates
 a database at 1.3 and upgrades it through 1.4, 2.0, 2.1, 2.2, 2.3 to 2.4,
 checks the direct 1.4 -> 2.4, `2.0 -> ... -> 2.4`, `2.1 -> ... -> 2.4`,
 `2.2 -> ... -> 2.4` and `2.3 -> 2.4` paths, verifies frozen versions still
-bind the V4-only wrappers and reject V6 keys, verification/signing and 64-hex
-anchors, verifies 2.0 at 37, 2.1 at 53, 2.2 at 61 and 2.3/2.4 at 62
-functions, checks unified V6 inspection/verification/signing succeeds at 2.4,
-and compares every catalogue with a fresh 2.4 install (62 functions):
+bind the V4-only wrappers and reject V6 keys, verification/signing/encryption
+and 64-hex anchors, verifies 2.0 at 37, 2.1 at 53, 2.2 at 61 and 2.3/2.4 at
+62 functions, checks unified V6 inspection/verification/signing and
+encryption/decryption succeeds at 2.4, and compares every catalogue with a
+fresh 2.4 install (62 functions):
 
 ```sh
 PGHOST=/tmp/pglegacy/sock PGPORT=5498 PGUSER=user scripts/test-upgrade.sh
@@ -1200,11 +1266,14 @@ and RFC 9580 vectors instead because GnuPG follows LibrePGP v5 rather than RFC
 9580 v6. The deterministic soak tests also exercise
 `pgp_key_status` over repeated multi-block keyrings, every truncated prefix and
 sampled byte mutations of the lifecycle fixtures, and timestamp boundaries
-from `i64::MIN` to `i64::MAX`. `.github/workflows/fuzz.yml` runs eight
-`fuzz/` libFuzzer targets nightly (or on manual dispatch) — V4/V6 unified
-signature/message verification, V4/V6 key status, symmetric/public-key
-decryption and ASCII armor — restoring and saving each target's evolved corpus
-between runs; see [fuzz/README.md](fuzz/README.md).
+from `i64::MIN` to `i64::MAX`. Deterministic soak tests also cover repeated V6
+encryption/decryption round trips, every truncation and single-byte mutation
+of V6 public-key and symmetric messages, and malformed V6 SKESK/S2K/PKESK/
+SEIPDv2 framing. `.github/workflows/fuzz.yml` runs eleven `fuzz/` libFuzzer
+targets nightly (or on manual dispatch) — V4/V6 unified signature/message
+verification, V4/V6 key status, symmetric/public-key V4 and V6
+encryption/decryption and ASCII armor — restoring and saving each target's
+evolved corpus between runs; see [fuzz/README.md](fuzz/README.md).
 
 The full matrix covers all raw cipher and mode combinations, all OpenPGP
 symmetric ciphers, RSA and ElGamal in both directions against contrib, and every
@@ -1222,9 +1291,10 @@ checked-in legacy and upgrade scripts in sync with the Rust definitions and
 checks that the frozen 2.0 script contains exactly the 37 contrib functions,
 the 2.1 script stays lifecycle-blind, the 2.2 script is clean/frozen without
 the helper, the 2.3 script is clean/frozen at 62 functions with the V4-only
-wrappers, and the 2.3--2.4 upgrade contains only the ten unified in-place
-rebinds (two key inspection, four lifecycle-aware verification and four
-lifecycle-aware signing), with no new functions and no `_v6` SQL names. At the package level,
+wrappers, and the 2.3--2.4 upgrade contains only the 24 unified in-place
+rebinds (two key inspection, four lifecycle-aware verification, four
+lifecycle-aware signing and 14 encryption/decryption), with no new functions
+and no `_v6` SQL names. At the package level,
 `scripts/test-package-upgrade.sh` runs in the release workflow against the real
 `.deb` and `.rpm`; the runnable lifecycle/trust examples in
 [docs/lifecycle-cookbook.md](docs/lifecycle-cookbook.md) are kept aligned with

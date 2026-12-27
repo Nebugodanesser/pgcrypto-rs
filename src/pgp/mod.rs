@@ -12,7 +12,9 @@ mod elgamal;
 mod key;
 mod packet;
 mod pubkey;
+mod pubkey_v6;
 mod sign;
+mod sym_v6;
 
 pub(crate) use key::{key_id, key_id_unified};
 pub(crate) use pubkey::{decrypt as pub_decrypt, encrypt as pub_encrypt};
@@ -26,6 +28,9 @@ pub(crate) use sign::{
 pub(crate) use sign::{
     fuzz_key_status, fuzz_key_status_v6, fuzz_parse_detached_signature, fuzz_parse_key_block,
 };
+#[cfg(feature = "fuzzing")]
+pub(crate) use sym_v6::fuzz_sym_decrypt_unified;
+pub(crate) use sym_v6::sym_decrypt_unified;
 mod s2k;
 #[cfg(test)]
 mod vectors;
@@ -47,6 +52,7 @@ pub(crate) const TAG_COMPRESSED: u8 = 8;
 pub(crate) const TAG_SED: u8 = 9;
 pub(crate) const TAG_MARKER: u8 = 10;
 pub(crate) const TAG_LITERAL: u8 = 11;
+pub(crate) const TAG_PADDING: u8 = 21;
 pub(crate) const TAG_SEIPD: u8 = 18;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -98,6 +104,8 @@ pub(crate) enum Error {
     CorruptKey,
     /// `PXE_PGP_NEED_SECRET_PSW`.
     NeedSecretPassword,
+    /// Unified SQL 2.4 V6 protected-key wrong password.
+    WrongPassword,
     /// `PXE_PGP_KEY_TOO_BIG`.
     PgpKeyTooBig,
 }
@@ -555,13 +563,16 @@ fn hash_bytes(hash: Hash, parts: &[&[u8]]) -> Zeroizing<Vec<u8>> {
     Zeroizing::new(digest)
 }
 
-/// Build the encrypted data packet (tag 18 or, with `disable-mdc`, tag 9).
-fn encrypt_data(
+/// Build the literal-data packet (tag 11) and optional compressed-data
+/// wrapper (tag 8) that form the plaintext payload of an encrypted message.
+///
+/// Both the frozen V4 encryption path and the V6 SEIPDv2 path use this
+/// builder so text/unicode/CRLF/compression options behave identically.
+fn build_inner_data(
     data: &[u8],
-    session_key: &[u8],
     options: &Options,
     text_mode: bool,
-) -> Result<(u8, Vec<u8>), Error> {
+) -> Result<Zeroizing<Vec<u8>>, Error> {
     let literal_type = if !text_mode {
         b'b'
     } else if options.unicode_mode {
@@ -601,6 +612,17 @@ fn encrypt_data(
     } else {
         packet::write_packet(&mut inner, TAG_LITERAL, &literal);
     }
+    Ok(inner)
+}
+
+/// Build the encrypted data packet (tag 18 or, with `disable-mdc`, tag 9).
+fn encrypt_data(
+    data: &[u8],
+    session_key: &[u8],
+    options: &Options,
+    text_mode: bool,
+) -> Result<(u8, Vec<u8>), Error> {
+    let inner = build_inner_data(data, options, text_mode)?;
 
     let block_size = options.cipher.block_size();
     let mut prefix = random::strong_random(block_size);
@@ -626,6 +648,50 @@ fn encrypt_data(
     }
 
     Ok((tag, encrypted))
+}
+
+/// Unified SQL 2.4 `pgp_pub_encrypt*()`: V6 recipient keys use PKESK v6 and
+/// SEIPDv2, V4/unknown input keeps the frozen V4 path, and V5/mixed keyrings
+/// are rejected explicitly.
+pub(crate) fn pub_encrypt_unified(
+    data: &[u8],
+    key: &[u8],
+    options_text: Option<&[u8]>,
+    text_mode: bool,
+) -> Result<Vec<u8>, Error> {
+    let _ = parse_options(options_text)?;
+    match key::key_version_profile(key) {
+        key::KeyVersionProfile::V6 => pubkey_v6::encrypt(data, key, options_text, text_mode),
+        key::KeyVersionProfile::V5 => Err(Error::UnsupportedKeyVersion),
+        key::KeyVersionProfile::MixedV4V6 => Err(Error::MixedKeyVersions),
+        key::KeyVersionProfile::V4 | key::KeyVersionProfile::Unknown => {
+            pubkey::encrypt(data, key, options_text, text_mode)
+        }
+    }
+}
+
+/// Unified SQL 2.4 `pgp_pub_decrypt*()`: dispatches V6 key blocks to the V6
+/// PKESK v6/SEIPDv2 decryptor and keeps the frozen V4 path for V4/unknown
+/// input, rejecting V5 and mixed keyrings explicitly.
+pub(crate) fn pub_decrypt_unified(
+    data: &[u8],
+    key: &[u8],
+    password: Option<&[u8]>,
+    options_text: Option<&[u8]>,
+    text_mode: bool,
+    notice: &mut dyn FnMut(&str),
+) -> Result<Decrypted, Error> {
+    let _ = parse_options(options_text)?;
+    match key::key_version_profile(key) {
+        key::KeyVersionProfile::V6 => {
+            pubkey_v6::decrypt(data, key, password, options_text, text_mode, notice)
+        }
+        key::KeyVersionProfile::V5 => Err(Error::UnsupportedKeyVersion),
+        key::KeyVersionProfile::MixedV4V6 => Err(Error::MixedKeyVersions),
+        key::KeyVersionProfile::V4 | key::KeyVersionProfile::Unknown => {
+            pubkey::decrypt(data, key, password, options_text, text_mode, notice)
+        }
+    }
 }
 
 /// `pgp_sym_encrypt*()`.
@@ -798,6 +864,7 @@ fn process_inner(
     text_mode: bool,
     convert_crlf: bool,
     allow_compression: bool,
+    allow_padding: bool,
     debug_enabled: bool,
     notice: &mut dyn FnMut(&str),
 ) -> Result<Inner, Error> {
@@ -830,6 +897,7 @@ fn process_inner(
                             text_mode,
                             convert_crlf,
                             false,
+                            allow_padding,
                             debug_enabled,
                             notice,
                         )?;
@@ -845,6 +913,7 @@ fn process_inner(
                             text_mode,
                             convert_crlf,
                             false,
+                            allow_padding,
                             debug_enabled,
                             notice,
                         )?;
@@ -862,6 +931,9 @@ fn process_inner(
                     }
                 }
             }
+            // RFC 9580 padding packets are ignored in V6 encrypted data. The
+            // frozen V4 path keeps rejecting them to preserve contrib behavior.
+            TAG_PADDING if allow_padding => {}
             // The MDC packet of a tag 18 message is verified together with the
             // trailing 22 bytes in `decrypt_data`; one inside the inner stream
             // is always an error, as in contrib's process_data_packets.
@@ -923,6 +995,7 @@ fn decrypt_data(
         text_mode,
         convert_crlf,
         true,
+        false,
         debug_enabled,
         notice,
     )?;

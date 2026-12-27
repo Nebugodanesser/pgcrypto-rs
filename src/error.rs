@@ -22,6 +22,7 @@ pub(crate) fn invalid_random_length() -> ! {
 }
 
 /// `px_THROW_ERROR(PXE_NO_RANDOM)` reports `ERRCODE_INTERNAL_ERROR`.
+#[cfg(not(any(test, feature = "fuzzing")))]
 pub(crate) fn random_failure() -> ! {
     ereport!(
         ERROR,
@@ -161,6 +162,7 @@ pub(crate) fn pgp(err: crate::pgp::Error) -> ! {
         Error::ExpectSecretKey => "Cannot decrypt with public key",
         Error::CorruptKey => "Corrupt key packet",
         Error::NeedSecretPassword => "Need password for secret key",
+        Error::WrongPassword => "Wrong password for secret key",
         Error::PgpKeyTooBig => "Session key too big",
     };
     ereport!(
@@ -406,6 +408,7 @@ pub(crate) fn gen_salt_bad_rounds() -> ! {
     );
 }
 
+#[cfg(not(any(test, feature = "fuzzing")))]
 pub(crate) fn gen_salt_random_failure() -> ! {
     ereport!(
         ERROR,

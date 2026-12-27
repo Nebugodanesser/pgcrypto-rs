@@ -58,16 +58,20 @@ calls so that the test binary still links against the server symbols.
 
 The `fuzz/` crate contains libFuzzer targets for signing/verification
 (`verify_message` and `detached_signature` exercise both V4 APIs and unified
-SQL 2.4 V4/V6 verification), symmetric/public-key decryption, ASCII armor,
-`key_status` and the internal `key_status_v6` V6 key-status parser target. SQL
-2.4 exposes unified `pgp_key_id`/`pgp_key_status` key inspection,
-lifecycle-aware V4/V6 verification and lifecycle-aware V4/V6 signing
-(including protected V6 secret-key handling for signing); future v6 work stays
-within SQL 2.4 and uses unified names rather than a `_v6` SQL family. Check that they still compile
-with `cargo check --locked --manifest-path fuzz/Cargo.toml --bins`; for a local run,
+SQL 2.4 V4/V6 verification), V4 symmetric/public-key decryption (including
+V6 encryption/decryption through `sym_decrypt_v6`, `pub_decrypt_v6` and
+`pub_encrypt_v6`), ASCII armor, `key_status` and the internal `key_status_v6`
+V6 key-status parser target. SQL 2.4 exposes unified `pgp_key_id`/
+`pgp_key_status` key inspection, lifecycle-aware V4/V6 verification and
+signing (including protected V6 secret-key handling) and unified V4/V6
+encryption/decryption (`pgp_pub_encrypt*`/`pgp_pub_decrypt*` and
+`pgp_sym_decrypt*`; `pgp_sym_encrypt*` stays frozen V4); future v6 work stays
+within SQL 2.4 and uses unified names rather than a `_v6` SQL family. Check
+that they still compile with
+`cargo check --locked --manifest-path fuzz/Cargo.toml --bins`; for a local run,
 seed the ignored corpus with `scripts/fuzz-seeds.sh` and use nightly and
 `cargo fuzz` as described in `fuzz/README.md`. The nightly workflow runs all
-eight targets, restores/saves each evolved corpus and uploads crash artifacts.
+eleven targets, restores/saves each evolved corpus and uploads crash artifacts.
 Keep new fixtures in the relevant `tests/` directory so the seed script picks
 them up.
 

@@ -97,12 +97,43 @@ pub mod fuzz {
         let _ = crate::pgp::pub_decrypt(data, key, password, options, text_mode, &mut notice);
     }
 
+    pub fn sym_decrypt_unified(
+        data: &[u8],
+        passphrase: &[u8],
+        options: Option<&[u8]>,
+        text_mode: bool,
+    ) {
+        let mut notice = |_message: &str| {};
+        let _ =
+            crate::pgp::fuzz_sym_decrypt_unified(data, passphrase, options, text_mode, &mut notice);
+    }
+
+    pub fn pub_encrypt_unified(data: &[u8], key: &[u8], options: Option<&[u8]>, text_mode: bool) {
+        let _ = crate::pgp::pub_encrypt_unified(data, key, options, text_mode);
+    }
+
+    pub fn pub_decrypt_unified(
+        data: &[u8],
+        key: &[u8],
+        password: Option<&[u8]>,
+        options: Option<&[u8]>,
+        text_mode: bool,
+    ) {
+        let mut notice = |_message: &str| {};
+        let _ =
+            crate::pgp::pub_decrypt_unified(data, key, password, options, text_mode, &mut notice);
+    }
+
     pub fn armor(data: &[u8]) {
         let encoded = crate::armor::encode(data, &[]);
         let _ = crate::armor::decode(encoded.as_bytes());
         let _ = crate::armor::extract_headers(encoded.as_bytes());
         let _ = crate::armor::decode(data);
         let _ = crate::armor::extract_headers(data);
+    }
+
+    pub fn armor_decode(data: &[u8]) -> Option<Vec<u8>> {
+        crate::armor::decode(data)
     }
 }
 
@@ -304,24 +335,118 @@ fn pgp_sym_encrypt_bytea_options(data: &[u8], passphrase: &[u8], options: &[u8])
     pgp_sym_encrypt_inner(data, passphrase, Some(options), false)
 }
 
-#[pg_extern(immutable, strict, parallel_safe)]
+#[pg_extern(sql = false, immutable, strict, parallel_safe)]
 fn pgp_sym_decrypt(data: &[u8], passphrase: &[u8]) -> Vec<u8> {
     text_result(pgp_sym_decrypt_inner(data, passphrase, None, true))
 }
 
-#[pg_extern(name = "pgp_sym_decrypt", immutable, strict, parallel_safe)]
+#[pg_extern(
+    name = "pgp_sym_decrypt",
+    sql = false,
+    immutable,
+    strict,
+    parallel_safe
+)]
 fn pgp_sym_decrypt_options(data: &[u8], passphrase: &[u8], options: &[u8]) -> Vec<u8> {
     text_result(pgp_sym_decrypt_inner(data, passphrase, Some(options), true))
 }
 
-#[pg_extern(immutable, strict, parallel_safe)]
+#[pg_extern(sql = false, immutable, strict, parallel_safe)]
 fn pgp_sym_decrypt_bytea(data: &[u8], passphrase: &[u8]) -> Vec<u8> {
     pgp_sym_decrypt_inner(data, passphrase, None, false)
 }
 
-#[pg_extern(name = "pgp_sym_decrypt_bytea", immutable, strict, parallel_safe)]
+#[pg_extern(
+    name = "pgp_sym_decrypt_bytea",
+    sql = false,
+    immutable,
+    strict,
+    parallel_safe
+)]
 fn pgp_sym_decrypt_bytea_options(data: &[u8], passphrase: &[u8], options: &[u8]) -> Vec<u8> {
     pgp_sym_decrypt_inner(data, passphrase, Some(options), false)
+}
+
+/// Unified SQL 2.4 symmetric decryption path: frozen V4 shapes keep their
+/// original behavior, while v6 SKESK/SEIPDv2 and v4 Argon2 SKESK are handled
+/// by the additive strict decoders.
+fn pgp_sym_decrypt_unified_inner(
+    data: &[u8],
+    passphrase: &[u8],
+    options: Option<&[u8]>,
+    text: bool,
+) -> Vec<u8> {
+    let mut notice = |message: &str| {
+        ereport!(
+            NOTICE,
+            PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
+            message.to_string()
+        );
+    };
+    let mut decrypted = pgp::sym_decrypt_unified(data, passphrase, options, text, &mut notice)
+        .unwrap_or_else(|err| error::pgp(err));
+    if text && decrypted.unicode {
+        let converted = convert_charset(&decrypted.data, PG_UTF8, unsafe {
+            pgrx::pg_sys::GetDatabaseEncoding()
+        });
+        decrypted.data.zeroize();
+        converted
+    } else {
+        decrypted.data
+    }
+}
+
+#[pg_extern(
+    name = "pgp_sym_decrypt",
+    sql = false,
+    immutable,
+    strict,
+    parallel_safe
+)]
+fn pgp_sym_decrypt_unified(data: &[u8], passphrase: &[u8]) -> Vec<u8> {
+    text_result(pgp_sym_decrypt_unified_inner(data, passphrase, None, true))
+}
+
+#[pg_extern(
+    name = "pgp_sym_decrypt",
+    sql = false,
+    immutable,
+    strict,
+    parallel_safe
+)]
+fn pgp_sym_decrypt_options_unified(data: &[u8], passphrase: &[u8], options: &[u8]) -> Vec<u8> {
+    text_result(pgp_sym_decrypt_unified_inner(
+        data,
+        passphrase,
+        Some(options),
+        true,
+    ))
+}
+
+#[pg_extern(
+    name = "pgp_sym_decrypt_bytea",
+    sql = false,
+    immutable,
+    strict,
+    parallel_safe
+)]
+fn pgp_sym_decrypt_bytea_unified(data: &[u8], passphrase: &[u8]) -> Vec<u8> {
+    pgp_sym_decrypt_unified_inner(data, passphrase, None, false)
+}
+
+#[pg_extern(
+    name = "pgp_sym_decrypt_bytea",
+    sql = false,
+    immutable,
+    strict,
+    parallel_safe
+)]
+fn pgp_sym_decrypt_bytea_options_unified(
+    data: &[u8],
+    passphrase: &[u8],
+    options: &[u8],
+) -> Vec<u8> {
+    pgp_sym_decrypt_unified_inner(data, passphrase, Some(options), false)
 }
 
 // Frozen SQL 1.3-2.3 bind `pgp_key_id` to this V4-only wrapper. Its SQL is
@@ -390,52 +515,82 @@ fn pgp_pub_decrypt_inner(
     text_result(data)
 }
 
-#[pg_extern(volatile, strict, parallel_safe)]
+#[pg_extern(sql = false, volatile, strict, parallel_safe)]
 fn pgp_pub_encrypt(data: &[u8], key: &[u8]) -> Vec<u8> {
     pgp_pub_encrypt_inner(data, key, None, true)
 }
 
-#[pg_extern(name = "pgp_pub_encrypt", volatile, strict, parallel_safe)]
+#[pg_extern(name = "pgp_pub_encrypt", sql = false, volatile, strict, parallel_safe)]
 fn pgp_pub_encrypt_options(data: &[u8], key: &[u8], options: &[u8]) -> Vec<u8> {
     pgp_pub_encrypt_inner(data, key, Some(options), true)
 }
 
-#[pg_extern(volatile, strict, parallel_safe)]
+#[pg_extern(sql = false, volatile, strict, parallel_safe)]
 fn pgp_pub_encrypt_bytea(data: &[u8], key: &[u8]) -> Vec<u8> {
     pgp_pub_encrypt_inner(data, key, None, false)
 }
 
-#[pg_extern(name = "pgp_pub_encrypt_bytea", volatile, strict, parallel_safe)]
+#[pg_extern(
+    name = "pgp_pub_encrypt_bytea",
+    sql = false,
+    volatile,
+    strict,
+    parallel_safe
+)]
 fn pgp_pub_encrypt_bytea_options(data: &[u8], key: &[u8], options: &[u8]) -> Vec<u8> {
     pgp_pub_encrypt_inner(data, key, Some(options), false)
 }
 
-#[pg_extern(immutable, strict, parallel_safe)]
+#[pg_extern(sql = false, immutable, strict, parallel_safe)]
 fn pgp_pub_decrypt(data: &[u8], key: &[u8]) -> Vec<u8> {
     pgp_pub_decrypt_inner(data, key, None, None, true)
 }
 
-#[pg_extern(name = "pgp_pub_decrypt", immutable, strict, parallel_safe)]
+#[pg_extern(
+    name = "pgp_pub_decrypt",
+    sql = false,
+    immutable,
+    strict,
+    parallel_safe
+)]
 fn pgp_pub_decrypt_password(data: &[u8], key: &[u8], password: &[u8]) -> Vec<u8> {
     pgp_pub_decrypt_inner(data, key, Some(password), None, true)
 }
 
-#[pg_extern(name = "pgp_pub_decrypt", immutable, strict, parallel_safe)]
+#[pg_extern(
+    name = "pgp_pub_decrypt",
+    sql = false,
+    immutable,
+    strict,
+    parallel_safe
+)]
 fn pgp_pub_decrypt_options(data: &[u8], key: &[u8], password: &[u8], options: &[u8]) -> Vec<u8> {
     pgp_pub_decrypt_inner(data, key, Some(password), Some(options), true)
 }
 
-#[pg_extern(immutable, strict, parallel_safe)]
+#[pg_extern(sql = false, immutable, strict, parallel_safe)]
 fn pgp_pub_decrypt_bytea(data: &[u8], key: &[u8]) -> Vec<u8> {
     pgp_pub_decrypt_inner(data, key, None, None, false)
 }
 
-#[pg_extern(name = "pgp_pub_decrypt_bytea", immutable, strict, parallel_safe)]
+#[pg_extern(
+    name = "pgp_pub_decrypt_bytea",
+    sql = false,
+    immutable,
+    strict,
+    parallel_safe
+)]
 fn pgp_pub_decrypt_bytea_password(data: &[u8], key: &[u8], password: &[u8]) -> Vec<u8> {
     pgp_pub_decrypt_inner(data, key, Some(password), None, false)
 }
 
-#[pg_extern(name = "pgp_pub_decrypt_bytea", immutable, strict, parallel_safe)]
+#[pg_extern(
+    name = "pgp_pub_decrypt_bytea",
+    sql = false,
+    immutable,
+    strict,
+    parallel_safe
+)]
 fn pgp_pub_decrypt_bytea_options(
     data: &[u8],
     key: &[u8],
@@ -443,6 +598,172 @@ fn pgp_pub_decrypt_bytea_options(
     options: &[u8],
 ) -> Vec<u8> {
     pgp_pub_decrypt_inner(data, key, Some(password), Some(options), false)
+}
+
+/// Unified SQL 2.4 `pgp_pub_encrypt*()`: V4 bytes remain unchanged while V6
+/// recipient keys produce PKESK v6 + SEIPDv2 packets.
+fn pgp_pub_encrypt_unified_inner(
+    data: &[u8],
+    key: &[u8],
+    options: Option<&[u8]>,
+    text: bool,
+) -> Vec<u8> {
+    let unicode = if text {
+        pgp::unicode_mode(options).unwrap_or_else(|err| error::pgp(err))
+    } else {
+        false
+    };
+    let data = Zeroizing::new(if unicode {
+        convert_charset(
+            data,
+            unsafe { pgrx::pg_sys::GetDatabaseEncoding() },
+            PG_UTF8,
+        )
+    } else {
+        data.to_vec()
+    });
+    pgp::pub_encrypt_unified(&data, key, options, text).unwrap_or_else(|err| error::pgp(err))
+}
+
+/// Unified SQL 2.4 `pgp_pub_decrypt*()`: dispatches V4/V6 key blocks with the
+/// same charset, NOTICE and text-result handling as the frozen V4 wrappers.
+fn pgp_pub_decrypt_unified_inner(
+    data: &[u8],
+    key: &[u8],
+    password: Option<&[u8]>,
+    options: Option<&[u8]>,
+    text: bool,
+) -> Vec<u8> {
+    let mut notice = |message: &str| {
+        ereport!(
+            NOTICE,
+            PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
+            message.to_owned()
+        );
+    };
+    let mut decrypted = pgp::pub_decrypt_unified(data, key, password, options, text, &mut notice)
+        .unwrap_or_else(|err| error::pgp(err));
+    if !text {
+        return decrypted.data;
+    }
+    let data = if decrypted.unicode {
+        let converted = convert_charset(&decrypted.data, PG_UTF8, unsafe {
+            pgrx::pg_sys::GetDatabaseEncoding()
+        });
+        decrypted.data.zeroize();
+        converted
+    } else {
+        decrypted.data
+    };
+    text_result(data)
+}
+
+#[pg_extern(name = "pgp_pub_encrypt", sql = false, volatile, strict, parallel_safe)]
+fn pgp_pub_encrypt_unified(data: &[u8], key: &[u8]) -> Vec<u8> {
+    pgp_pub_encrypt_unified_inner(data, key, None, true)
+}
+
+#[pg_extern(name = "pgp_pub_encrypt", sql = false, volatile, strict, parallel_safe)]
+fn pgp_pub_encrypt_options_unified(data: &[u8], key: &[u8], options: &[u8]) -> Vec<u8> {
+    pgp_pub_encrypt_unified_inner(data, key, Some(options), true)
+}
+
+#[pg_extern(
+    name = "pgp_pub_encrypt_bytea",
+    sql = false,
+    volatile,
+    strict,
+    parallel_safe
+)]
+fn pgp_pub_encrypt_bytea_unified(data: &[u8], key: &[u8]) -> Vec<u8> {
+    pgp_pub_encrypt_unified_inner(data, key, None, false)
+}
+
+#[pg_extern(
+    name = "pgp_pub_encrypt_bytea",
+    sql = false,
+    volatile,
+    strict,
+    parallel_safe
+)]
+fn pgp_pub_encrypt_bytea_options_unified(data: &[u8], key: &[u8], options: &[u8]) -> Vec<u8> {
+    pgp_pub_encrypt_unified_inner(data, key, Some(options), false)
+}
+
+#[pg_extern(
+    name = "pgp_pub_decrypt",
+    sql = false,
+    immutable,
+    strict,
+    parallel_safe
+)]
+fn pgp_pub_decrypt_unified(data: &[u8], key: &[u8]) -> Vec<u8> {
+    pgp_pub_decrypt_unified_inner(data, key, None, None, true)
+}
+
+#[pg_extern(
+    name = "pgp_pub_decrypt",
+    sql = false,
+    immutable,
+    strict,
+    parallel_safe
+)]
+fn pgp_pub_decrypt_password_unified(data: &[u8], key: &[u8], password: &[u8]) -> Vec<u8> {
+    pgp_pub_decrypt_unified_inner(data, key, Some(password), None, true)
+}
+
+#[pg_extern(
+    name = "pgp_pub_decrypt",
+    sql = false,
+    immutable,
+    strict,
+    parallel_safe
+)]
+fn pgp_pub_decrypt_options_unified(
+    data: &[u8],
+    key: &[u8],
+    password: &[u8],
+    options: &[u8],
+) -> Vec<u8> {
+    pgp_pub_decrypt_unified_inner(data, key, Some(password), Some(options), true)
+}
+
+#[pg_extern(
+    name = "pgp_pub_decrypt_bytea",
+    sql = false,
+    immutable,
+    strict,
+    parallel_safe
+)]
+fn pgp_pub_decrypt_bytea_unified(data: &[u8], key: &[u8]) -> Vec<u8> {
+    pgp_pub_decrypt_unified_inner(data, key, None, None, false)
+}
+
+#[pg_extern(
+    name = "pgp_pub_decrypt_bytea",
+    sql = false,
+    immutable,
+    strict,
+    parallel_safe
+)]
+fn pgp_pub_decrypt_bytea_password_unified(data: &[u8], key: &[u8], password: &[u8]) -> Vec<u8> {
+    pgp_pub_decrypt_unified_inner(data, key, Some(password), None, false)
+}
+
+#[pg_extern(
+    name = "pgp_pub_decrypt_bytea",
+    sql = false,
+    immutable,
+    strict,
+    parallel_safe
+)]
+fn pgp_pub_decrypt_bytea_options_unified(
+    data: &[u8],
+    key: &[u8],
+    password: &[u8],
+    options: &[u8],
+) -> Vec<u8> {
+    pgp_pub_decrypt_unified_inner(data, key, Some(password), Some(options), false)
 }
 
 // -- PGP signing and verification (extension-only SQL 2.1) ------------------
@@ -1110,24 +1431,20 @@ CREATE FUNCTION pgp_sym_encrypt_bytea(bytea, text, text) RETURNS bytea
 AS 'MODULE_PATHNAME', 'pgp_sym_encrypt_bytea_options_wrapper'
 LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
 
-DROP FUNCTION pgp_sym_decrypt(bytea, bytea);
-CREATE FUNCTION pgp_sym_decrypt(bytea, text) RETURNS text
-AS 'MODULE_PATHNAME', 'pgp_sym_decrypt_wrapper'
+CREATE OR REPLACE FUNCTION pgp_sym_decrypt(bytea, text) RETURNS text
+AS 'MODULE_PATHNAME', 'pgp_sym_decrypt_unified_wrapper'
 LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
 
-DROP FUNCTION pgp_sym_decrypt(bytea, bytea, bytea);
-CREATE FUNCTION pgp_sym_decrypt(bytea, text, text) RETURNS text
-AS 'MODULE_PATHNAME', 'pgp_sym_decrypt_options_wrapper'
+CREATE OR REPLACE FUNCTION pgp_sym_decrypt(bytea, text, text) RETURNS text
+AS 'MODULE_PATHNAME', 'pgp_sym_decrypt_options_unified_wrapper'
 LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
 
-DROP FUNCTION pgp_sym_decrypt_bytea(bytea, bytea);
-CREATE FUNCTION pgp_sym_decrypt_bytea(bytea, text) RETURNS bytea
-AS 'MODULE_PATHNAME', 'pgp_sym_decrypt_bytea_wrapper'
+CREATE OR REPLACE FUNCTION pgp_sym_decrypt_bytea(bytea, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sym_decrypt_bytea_unified_wrapper'
 LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
 
-DROP FUNCTION pgp_sym_decrypt_bytea(bytea, bytea, bytea);
-CREATE FUNCTION pgp_sym_decrypt_bytea(bytea, text, text) RETURNS bytea
-AS 'MODULE_PATHNAME', 'pgp_sym_decrypt_bytea_options_wrapper'
+CREATE OR REPLACE FUNCTION pgp_sym_decrypt_bytea(bytea, text, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sym_decrypt_bytea_options_unified_wrapper'
 LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
 
 DROP FUNCTION armor(bytea);
@@ -1158,54 +1475,44 @@ CREATE FUNCTION pgp_key_id(bytea) RETURNS text
 AS 'MODULE_PATHNAME', 'pgp_key_id_unified_wrapper'
 LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
 
-DROP FUNCTION pgp_pub_encrypt(bytea, bytea);
-CREATE FUNCTION pgp_pub_encrypt(text, bytea) RETURNS bytea
-AS 'MODULE_PATHNAME', 'pgp_pub_encrypt_wrapper'
+CREATE OR REPLACE FUNCTION pgp_pub_encrypt(text, bytea) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_pub_encrypt_unified_wrapper'
 LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
 
-DROP FUNCTION pgp_pub_encrypt(bytea, bytea, bytea);
-CREATE FUNCTION pgp_pub_encrypt(text, bytea, text) RETURNS bytea
-AS 'MODULE_PATHNAME', 'pgp_pub_encrypt_options_wrapper'
+CREATE OR REPLACE FUNCTION pgp_pub_encrypt(text, bytea, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_pub_encrypt_options_unified_wrapper'
 LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
 
-DROP FUNCTION pgp_pub_encrypt_bytea(bytea, bytea);
-CREATE FUNCTION pgp_pub_encrypt_bytea(bytea, bytea) RETURNS bytea
-AS 'MODULE_PATHNAME', 'pgp_pub_encrypt_bytea_wrapper'
+CREATE OR REPLACE FUNCTION pgp_pub_encrypt_bytea(bytea, bytea) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_pub_encrypt_bytea_unified_wrapper'
 LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
 
-DROP FUNCTION pgp_pub_encrypt_bytea(bytea, bytea, bytea);
-CREATE FUNCTION pgp_pub_encrypt_bytea(bytea, bytea, text) RETURNS bytea
-AS 'MODULE_PATHNAME', 'pgp_pub_encrypt_bytea_options_wrapper'
+CREATE OR REPLACE FUNCTION pgp_pub_encrypt_bytea(bytea, bytea, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_pub_encrypt_bytea_options_unified_wrapper'
 LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
 
-DROP FUNCTION pgp_pub_decrypt(bytea, bytea);
-CREATE FUNCTION pgp_pub_decrypt(bytea, bytea) RETURNS text
-AS 'MODULE_PATHNAME', 'pgp_pub_decrypt_wrapper'
+CREATE OR REPLACE FUNCTION pgp_pub_decrypt(bytea, bytea) RETURNS text
+AS 'MODULE_PATHNAME', 'pgp_pub_decrypt_unified_wrapper'
 LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
 
-DROP FUNCTION pgp_pub_decrypt(bytea, bytea, bytea);
-CREATE FUNCTION pgp_pub_decrypt(bytea, bytea, text) RETURNS text
-AS 'MODULE_PATHNAME', 'pgp_pub_decrypt_password_wrapper'
+CREATE OR REPLACE FUNCTION pgp_pub_decrypt(bytea, bytea, text) RETURNS text
+AS 'MODULE_PATHNAME', 'pgp_pub_decrypt_password_unified_wrapper'
 LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
 
-DROP FUNCTION pgp_pub_decrypt(bytea, bytea, bytea, bytea);
-CREATE FUNCTION pgp_pub_decrypt(bytea, bytea, text, text) RETURNS text
-AS 'MODULE_PATHNAME', 'pgp_pub_decrypt_options_wrapper'
+CREATE OR REPLACE FUNCTION pgp_pub_decrypt(bytea, bytea, text, text) RETURNS text
+AS 'MODULE_PATHNAME', 'pgp_pub_decrypt_options_unified_wrapper'
 LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
 
-DROP FUNCTION pgp_pub_decrypt_bytea(bytea, bytea);
-CREATE FUNCTION pgp_pub_decrypt_bytea(bytea, bytea) RETURNS bytea
-AS 'MODULE_PATHNAME', 'pgp_pub_decrypt_bytea_wrapper'
+CREATE OR REPLACE FUNCTION pgp_pub_decrypt_bytea(bytea, bytea) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_pub_decrypt_bytea_unified_wrapper'
 LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
 
-DROP FUNCTION pgp_pub_decrypt_bytea(bytea, bytea, bytea);
-CREATE FUNCTION pgp_pub_decrypt_bytea(bytea, bytea, text) RETURNS bytea
-AS 'MODULE_PATHNAME', 'pgp_pub_decrypt_bytea_password_wrapper'
+CREATE OR REPLACE FUNCTION pgp_pub_decrypt_bytea(bytea, bytea, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_pub_decrypt_bytea_password_unified_wrapper'
 LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
 
-DROP FUNCTION pgp_pub_decrypt_bytea(bytea, bytea, bytea, bytea);
-CREATE FUNCTION pgp_pub_decrypt_bytea(bytea, bytea, text, text) RETURNS bytea
-AS 'MODULE_PATHNAME', 'pgp_pub_decrypt_bytea_options_wrapper'
+CREATE OR REPLACE FUNCTION pgp_pub_decrypt_bytea(bytea, bytea, text, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_pub_decrypt_bytea_options_unified_wrapper'
 LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
 
 DROP FUNCTION gen_random_bytes(integer);
@@ -1525,6 +1832,76 @@ LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
     requires = ["lifecycle_api"]
 );
 
+// Extension-only SQL 2.4 unified public-key and symmetric encryption /
+// decryption API.
+//
+// The fourteen existing encryption/decryption overloads are rebound in place
+// to V4/V6 unified wrappers via CREATE OR REPLACE. The 62-function catalogue
+// stays unchanged, and frozen 2.0-2.3 scripts keep binding to the V4-only
+// wrappers. Symmetric encryption stays frozen V4; symmetric decryption adds
+// v6 SKESK/SEIPDv2 and Argon2 v4 SKESK handling.
+::pgrx::extension_sql!(
+    r#"
+CREATE OR REPLACE FUNCTION pgp_sym_decrypt(bytea, text) RETURNS text
+AS 'MODULE_PATHNAME', 'pgp_sym_decrypt_unified_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION pgp_sym_decrypt(bytea, text, text) RETURNS text
+AS 'MODULE_PATHNAME', 'pgp_sym_decrypt_options_unified_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION pgp_sym_decrypt_bytea(bytea, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sym_decrypt_bytea_unified_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION pgp_sym_decrypt_bytea(bytea, text, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sym_decrypt_bytea_options_unified_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION pgp_pub_encrypt(text, bytea) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_pub_encrypt_unified_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION pgp_pub_encrypt(text, bytea, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_pub_encrypt_options_unified_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION pgp_pub_encrypt_bytea(bytea, bytea) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_pub_encrypt_bytea_unified_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION pgp_pub_encrypt_bytea(bytea, bytea, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_pub_encrypt_bytea_options_unified_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION pgp_pub_decrypt(bytea, bytea) RETURNS text
+AS 'MODULE_PATHNAME', 'pgp_pub_decrypt_unified_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION pgp_pub_decrypt(bytea, bytea, text) RETURNS text
+AS 'MODULE_PATHNAME', 'pgp_pub_decrypt_password_unified_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION pgp_pub_decrypt(bytea, bytea, text, text) RETURNS text
+AS 'MODULE_PATHNAME', 'pgp_pub_decrypt_options_unified_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION pgp_pub_decrypt_bytea(bytea, bytea) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_pub_decrypt_bytea_unified_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION pgp_pub_decrypt_bytea(bytea, bytea, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_pub_decrypt_bytea_password_unified_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION pgp_pub_decrypt_bytea(bytea, bytea, text, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_pub_decrypt_bytea_options_unified_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+"#,
+    name = "key_encryption_api_24",
+    requires = ["contrib_catalog_parity"]
+);
+
 #[cfg(any(test, feature = "pg_test"))]
 #[pg_schema]
 mod tests {
@@ -1582,12 +1959,82 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
             statements(&lib_rs[start..end])
         };
         let block = source_block("contrib_catalog_parity");
-        // Frozen 1.3/1.4 are strict V4 and bind pgp_key_id to the old wrapper;
-        // only SQL 2.4 uses the unified V4/V6 wrapper.
+        // Frozen 1.3/1.4 are strict V4 and bind all fifteen existing
+        // encryption/decryption/key-inspection functions to the old wrappers;
+        // only SQL 2.4 uses the unified V4/V6 wrappers.
+        let unified_to_legacy = [
+            ("'pgp_key_id_unified_wrapper'", "'pgp_key_id_wrapper'"),
+            (
+                "'pgp_sym_decrypt_unified_wrapper'",
+                "'pgp_sym_decrypt_wrapper'",
+            ),
+            (
+                "'pgp_sym_decrypt_options_unified_wrapper'",
+                "'pgp_sym_decrypt_options_wrapper'",
+            ),
+            (
+                "'pgp_sym_decrypt_bytea_unified_wrapper'",
+                "'pgp_sym_decrypt_bytea_wrapper'",
+            ),
+            (
+                "'pgp_sym_decrypt_bytea_options_unified_wrapper'",
+                "'pgp_sym_decrypt_bytea_options_wrapper'",
+            ),
+            (
+                "'pgp_pub_encrypt_unified_wrapper'",
+                "'pgp_pub_encrypt_wrapper'",
+            ),
+            (
+                "'pgp_pub_encrypt_options_unified_wrapper'",
+                "'pgp_pub_encrypt_options_wrapper'",
+            ),
+            (
+                "'pgp_pub_encrypt_bytea_unified_wrapper'",
+                "'pgp_pub_encrypt_bytea_wrapper'",
+            ),
+            (
+                "'pgp_pub_encrypt_bytea_options_unified_wrapper'",
+                "'pgp_pub_encrypt_bytea_options_wrapper'",
+            ),
+            (
+                "'pgp_pub_decrypt_unified_wrapper'",
+                "'pgp_pub_decrypt_wrapper'",
+            ),
+            (
+                "'pgp_pub_decrypt_password_unified_wrapper'",
+                "'pgp_pub_decrypt_password_wrapper'",
+            ),
+            (
+                "'pgp_pub_decrypt_options_unified_wrapper'",
+                "'pgp_pub_decrypt_options_wrapper'",
+            ),
+            (
+                "'pgp_pub_decrypt_bytea_unified_wrapper'",
+                "'pgp_pub_decrypt_bytea_wrapper'",
+            ),
+            (
+                "'pgp_pub_decrypt_bytea_password_unified_wrapper'",
+                "'pgp_pub_decrypt_bytea_password_wrapper'",
+            ),
+            (
+                "'pgp_pub_decrypt_bytea_options_unified_wrapper'",
+                "'pgp_pub_decrypt_bytea_options_wrapper'",
+            ),
+        ];
         let frozen_block = block
             .iter()
-            .map(|stmt| stmt.replace("'pgp_key_id_unified_wrapper'", "'pgp_key_id_wrapper'"))
+            .map(|stmt| {
+                unified_to_legacy
+                    .iter()
+                    .fold(stmt.clone(), |acc, (from, to)| acc.replace(from, to))
+            })
             .collect::<Vec<_>>();
+        assert!(
+            frozen_block
+                .iter()
+                .all(|stmt| !stmt.contains("_unified_wrapper")),
+            "frozen 1.3/1.4 scripts must bind only the V4-only wrappers"
+        );
         let signing = source_block("signing_api");
 
         let script = |name: &str| {
@@ -1760,9 +2207,83 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
                 && key_signing_24[3].contains("'pgp_sign_detached_bytea_unified_at_wrapper'"),
             "SQL 2.4 signing functions must bind the unified V4/V6 wrappers"
         );
+        let key_encryption_24 = source_block("key_encryption_api_24");
+        assert_eq!(
+            key_encryption_24.len(),
+            14,
+            "SQL 2.4 rebinds the four symmetric-decryption and ten public-key encryption/decryption overloads"
+        );
+        for (idx, (prefix, wrapper)) in [
+            (
+                "CREATE FUNCTION pgp_sym_decrypt(bytea, text) RETURNS text",
+                "'pgp_sym_decrypt_unified_wrapper'",
+            ),
+            (
+                "CREATE FUNCTION pgp_sym_decrypt(bytea, text, text) RETURNS text",
+                "'pgp_sym_decrypt_options_unified_wrapper'",
+            ),
+            (
+                "CREATE FUNCTION pgp_sym_decrypt_bytea(bytea, text) RETURNS bytea",
+                "'pgp_sym_decrypt_bytea_unified_wrapper'",
+            ),
+            (
+                "CREATE FUNCTION pgp_sym_decrypt_bytea(bytea, text, text) RETURNS bytea",
+                "'pgp_sym_decrypt_bytea_options_unified_wrapper'",
+            ),
+            (
+                "CREATE FUNCTION pgp_pub_encrypt(text, bytea) RETURNS bytea",
+                "'pgp_pub_encrypt_unified_wrapper'",
+            ),
+            (
+                "CREATE FUNCTION pgp_pub_encrypt(text, bytea, text) RETURNS bytea",
+                "'pgp_pub_encrypt_options_unified_wrapper'",
+            ),
+            (
+                "CREATE FUNCTION pgp_pub_encrypt_bytea(bytea, bytea) RETURNS bytea",
+                "'pgp_pub_encrypt_bytea_unified_wrapper'",
+            ),
+            (
+                "CREATE FUNCTION pgp_pub_encrypt_bytea(bytea, bytea, text) RETURNS bytea",
+                "'pgp_pub_encrypt_bytea_options_unified_wrapper'",
+            ),
+            (
+                "CREATE FUNCTION pgp_pub_decrypt(bytea, bytea) RETURNS text",
+                "'pgp_pub_decrypt_unified_wrapper'",
+            ),
+            (
+                "CREATE FUNCTION pgp_pub_decrypt(bytea, bytea, text) RETURNS text",
+                "'pgp_pub_decrypt_password_unified_wrapper'",
+            ),
+            (
+                "CREATE FUNCTION pgp_pub_decrypt(bytea, bytea, text, text) RETURNS text",
+                "'pgp_pub_decrypt_options_unified_wrapper'",
+            ),
+            (
+                "CREATE FUNCTION pgp_pub_decrypt_bytea(bytea, bytea) RETURNS bytea",
+                "'pgp_pub_decrypt_bytea_unified_wrapper'",
+            ),
+            (
+                "CREATE FUNCTION pgp_pub_decrypt_bytea(bytea, bytea, text) RETURNS bytea",
+                "'pgp_pub_decrypt_bytea_password_unified_wrapper'",
+            ),
+            (
+                "CREATE FUNCTION pgp_pub_decrypt_bytea(bytea, bytea, text, text) RETURNS bytea",
+                "'pgp_pub_decrypt_bytea_options_unified_wrapper'",
+            ),
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(
+                key_encryption_24[idx].starts_with(prefix)
+                    && key_encryption_24[idx].contains(wrapper),
+                "SQL 2.4 encryption/decryption overload {idx} must bind {wrapper}"
+            );
+        }
         let mut unified_24 = key_inspection_24.clone();
         unified_24.extend(key_verification_24);
         unified_24.extend(key_signing_24);
+        unified_24.extend(key_encryption_24);
         assert_eq!(
             script("pgcrypto--2.3--2.4.sql"),
             unified_24,
@@ -1770,15 +2291,15 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
         );
         assert_eq!(
             unified_24.len(),
-            10,
-            "SQL 2.4 rebinds the two key-inspection, four verification and four signing functions"
+            24,
+            "SQL 2.4 rebinds the two key-inspection, four verification, four signing and fourteen encryption/decryption functions"
         );
         let v24_upgrade = std::fs::read_to_string(format!("{manifest}/sql/pgcrypto--2.3--2.4.sql"))
             .expect("2.3--2.4 upgrade script");
         assert_eq!(
             v24_upgrade.matches("CREATE OR REPLACE FUNCTION").count(),
-            10,
-            "2.3--2.4 must rebind all ten functions in place"
+            24,
+            "2.3--2.4 must rebind all twenty-four functions in place"
         );
         assert!(
             v24_upgrade.contains("CREATE OR REPLACE FUNCTION pgp_key_id(bytea)")
@@ -1797,10 +2318,31 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
                 && v24_upgrade.contains(
                     "CREATE OR REPLACE FUNCTION pgp_sign_detached_bytea(bytea, bytea, text, text, timestamptz)"
                 )
+                && v24_upgrade.contains(
+                    "CREATE OR REPLACE FUNCTION pgp_sym_decrypt(bytea, text)"
+                )
+                && v24_upgrade.contains(
+                    "CREATE OR REPLACE FUNCTION pgp_sym_decrypt_bytea(bytea, text, text)"
+                )
+                && v24_upgrade.contains(
+                    "CREATE OR REPLACE FUNCTION pgp_pub_encrypt(text, bytea)"
+                )
+                && v24_upgrade.contains(
+                    "CREATE OR REPLACE FUNCTION pgp_pub_encrypt_bytea(bytea, bytea, text)"
+                )
+                && v24_upgrade.contains(
+                    "CREATE OR REPLACE FUNCTION pgp_pub_decrypt(bytea, bytea, text, text)"
+                )
+                && v24_upgrade.contains(
+                    "CREATE OR REPLACE FUNCTION pgp_pub_decrypt_bytea(bytea, bytea, text)"
+                )
                 && !v24_upgrade.contains("_v6")
                 && !v24_upgrade.contains("'pgp_verify_at_wrapper'")
-                && !v24_upgrade.contains("'pgp_sign_at_wrapper'"),
-            "2.3--2.4 must only rebind the unified key-inspection, verification and signing functions"
+                && !v24_upgrade.contains("'pgp_sign_at_wrapper'")
+                && !v24_upgrade.contains("'pgp_pub_encrypt_wrapper'")
+                && !v24_upgrade.contains("'pgp_pub_decrypt_wrapper'")
+                && !v24_upgrade.contains("'pgp_sym_decrypt_wrapper'"),
+            "2.3--2.4 must only rebind the unified key-inspection, verification, signing and encryption/decryption functions"
         );
         assert_eq!(
             v23_final_functions, 62,
@@ -4257,6 +4799,25 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
     const V6_RFC_A7: &str = include_str!("../tests/v6/rfc9580/rfc9580-a7-inline-signed.asc");
     const V6_RFC_A7_PAYLOAD: &[u8] =
         b"What we need from the grocery store:\n\n- tofu\n- vegetables\n- noodles\n";
+    const V6_RFC_A8: &str = include_str!("../tests/v6/rfc9580/rfc9580-a8-x25519-ocb.asc");
+    const V6_RFC_A9: &str = include_str!("../tests/v6/rfc9580/rfc9580-a9-eax.asc");
+    const V6_RFC_A10: &str = include_str!("../tests/v6/rfc9580/rfc9580-a10-ocb.asc");
+    const V6_RFC_A11: &str = include_str!("../tests/v6/rfc9580/rfc9580-a11-gcm.asc");
+    const V6_RFC_A12_1: &str = include_str!("../tests/v6/rfc9580/rfc9580-a12-argon2-aes128.asc");
+    const V6_RFC_A12_2: &str = include_str!("../tests/v6/rfc9580/rfc9580-a12-argon2-aes192.asc");
+    const V6_RFC_A12_3: &str = include_str!("../tests/v6/rfc9580/rfc9580-a12-argon2-aes256.asc");
+    const V6_ENCRYPTED_ED25519: &[u8] =
+        include_bytes!("../tests/v6/generated/encrypted-ed25519-x25519-v6.msg");
+    const V6_ENCRYPTED_ED25519_AES128: &[u8] =
+        include_bytes!("../tests/v6/generated/encrypted-ed25519-x25519-v6-aes128.msg");
+    const V6_ENCRYPTED_ED25519_AES192: &[u8] =
+        include_bytes!("../tests/v6/generated/encrypted-ed25519-x25519-v6-aes192.msg");
+    const V6_ENCRYPTED_PROTECTED: &[u8] =
+        include_bytes!("../tests/v6/generated/encrypted-ed25519-x25519-v6-protected.msg");
+    const V6_ENCRYPTED_ED448: &[u8] =
+        include_bytes!("../tests/v6/generated/encrypted-ed448-x448-v6.msg");
+    const V6_ENCRYPTED_TEXT: &[u8] =
+        include_bytes!("../tests/v6/generated/encrypted-ed25519-x25519-v6-text.msg");
 
     const V6_PAYLOAD: &[u8] = include_bytes!("../tests/v6/generated/message.txt");
     const V6_DETACHED_ED25519: &[u8] =
@@ -8652,6 +9213,634 @@ ww0EBAMC8wIKbtvzJtxi0jABUleCwFJWGCkYKcsNdABqdtXaU2VjcmV0LtMUlnPH3A2QBmZrcucm
             Spi::run(&key_error)
                 .unwrap_or_else(|err| panic!("key error has SQLSTATE 39000: {err}"));
         }
+    }
+
+    // -- pgp_*encrypt/decrypt() unified V4/V6 overloads (SQL 2.4) ----------
+
+    #[pg_test]
+    fn pgp_encryption_unified_catalog_bindings() {
+        for (proname, arguments, expected) in [
+            (
+                "pgp_sym_decrypt",
+                "bytea, text",
+                "pgp_sym_decrypt_unified_wrapper",
+            ),
+            (
+                "pgp_sym_decrypt",
+                "bytea, text, text",
+                "pgp_sym_decrypt_options_unified_wrapper",
+            ),
+            (
+                "pgp_sym_decrypt_bytea",
+                "bytea, text",
+                "pgp_sym_decrypt_bytea_unified_wrapper",
+            ),
+            (
+                "pgp_sym_decrypt_bytea",
+                "bytea, text, text",
+                "pgp_sym_decrypt_bytea_options_unified_wrapper",
+            ),
+            (
+                "pgp_pub_encrypt",
+                "text, bytea",
+                "pgp_pub_encrypt_unified_wrapper",
+            ),
+            (
+                "pgp_pub_encrypt",
+                "text, bytea, text",
+                "pgp_pub_encrypt_options_unified_wrapper",
+            ),
+            (
+                "pgp_pub_encrypt_bytea",
+                "bytea, bytea",
+                "pgp_pub_encrypt_bytea_unified_wrapper",
+            ),
+            (
+                "pgp_pub_encrypt_bytea",
+                "bytea, bytea, text",
+                "pgp_pub_encrypt_bytea_options_unified_wrapper",
+            ),
+            (
+                "pgp_pub_decrypt",
+                "bytea, bytea",
+                "pgp_pub_decrypt_unified_wrapper",
+            ),
+            (
+                "pgp_pub_decrypt",
+                "bytea, bytea, text",
+                "pgp_pub_decrypt_password_unified_wrapper",
+            ),
+            (
+                "pgp_pub_decrypt",
+                "bytea, bytea, text, text",
+                "pgp_pub_decrypt_options_unified_wrapper",
+            ),
+            (
+                "pgp_pub_decrypt_bytea",
+                "bytea, bytea",
+                "pgp_pub_decrypt_bytea_unified_wrapper",
+            ),
+            (
+                "pgp_pub_decrypt_bytea",
+                "bytea, bytea, text",
+                "pgp_pub_decrypt_bytea_password_unified_wrapper",
+            ),
+            (
+                "pgp_pub_decrypt_bytea",
+                "bytea, bytea, text, text",
+                "pgp_pub_decrypt_bytea_options_unified_wrapper",
+            ),
+        ] {
+            assert_eq!(
+                query_text(&format!(
+                    "SELECT prosrc FROM pg_proc \
+                     WHERE pronamespace = 'public'::regnamespace \
+                       AND proname = '{proname}' \
+                       AND pg_get_function_identity_arguments(oid) = '{arguments}'"
+                )),
+                expected,
+                "{proname}({arguments}) must bind the unified V4/V6 wrapper"
+            );
+        }
+
+        // Symmetric encryption stays on the frozen V4 wrappers; only
+        // decryption gained V6/Argon2 parsing in SQL 2.4.
+        for (proname, arguments, expected) in [
+            ("pgp_sym_encrypt", "text, text", "pgp_sym_encrypt_wrapper"),
+            (
+                "pgp_sym_encrypt",
+                "text, text, text",
+                "pgp_sym_encrypt_options_wrapper",
+            ),
+            (
+                "pgp_sym_encrypt_bytea",
+                "bytea, text",
+                "pgp_sym_encrypt_bytea_wrapper",
+            ),
+            (
+                "pgp_sym_encrypt_bytea",
+                "bytea, text, text",
+                "pgp_sym_encrypt_bytea_options_wrapper",
+            ),
+        ] {
+            assert_eq!(
+                query_text(&format!(
+                    "SELECT prosrc FROM pg_proc \
+                     WHERE pronamespace = 'public'::regnamespace \
+                       AND proname = '{proname}' \
+                       AND pg_get_function_identity_arguments(oid) = '{arguments}'"
+                )),
+                expected,
+                "{proname}({arguments}) must stay V4-only"
+            );
+        }
+
+        assert!(query_bool(
+            "SELECT count(*) = 14 FROM pg_proc \
+             WHERE pronamespace = 'public'::regnamespace \
+               AND proname IN ('pgp_sym_decrypt', 'pgp_sym_decrypt_bytea', \
+                               'pgp_pub_encrypt', 'pgp_pub_encrypt_bytea', \
+                               'pgp_pub_decrypt', 'pgp_pub_decrypt_bytea') \
+               AND prosrc LIKE '%unified%'"
+        ));
+        assert!(query_bool(
+            "SELECT count(*) = 24 FROM pg_proc \
+             WHERE pronamespace = 'public'::regnamespace \
+               AND prosrc LIKE '%unified%'"
+        ));
+        assert!(query_bool(
+            "SELECT count(*) = 0 FROM pg_proc \
+             WHERE pronamespace = 'public'::regnamespace \
+               AND proname LIKE 'pgp\\_%v6%'"
+        ));
+        assert!(query_bool(
+            "SELECT bool_and(proargnames IS NULL) FROM pg_proc \
+             WHERE pronamespace = 'public'::regnamespace \
+               AND proname IN ('pgp_sym_decrypt', 'pgp_sym_decrypt_bytea', \
+                               'pgp_pub_encrypt', 'pgp_pub_encrypt_bytea', \
+                               'pgp_pub_decrypt', 'pgp_pub_decrypt_bytea') \
+               AND prosrc LIKE '%unified%'"
+        ));
+        assert!(query_bool(
+            "SELECT bool_and(provolatile = 'i' AND proisstrict AND proparallel = 's') \
+             FROM pg_proc \
+             WHERE pronamespace = 'public'::regnamespace \
+               AND proname IN ('pgp_sym_decrypt', 'pgp_sym_decrypt_bytea', \
+                               'pgp_pub_decrypt', 'pgp_pub_decrypt_bytea') \
+               AND prosrc LIKE '%unified%'"
+        ));
+        assert!(query_bool(
+            "SELECT bool_and(provolatile = 'v' AND proisstrict AND proparallel = 's') \
+             FROM pg_proc \
+             WHERE pronamespace = 'public'::regnamespace \
+               AND proname IN ('pgp_pub_encrypt', 'pgp_pub_encrypt_bytea') \
+               AND prosrc LIKE '%unified%'"
+        ));
+    }
+
+    #[pg_test]
+    fn pgp_encryption_unified_rfc9580_vectors() {
+        let hello = hex(b"Hello, world!");
+        let a4 = hex(&v6_dearmor(V6_RFC_A4));
+        let a5 = hex(&v6_dearmor(V6_RFC_A5));
+        let a8 = hex(&v6_dearmor(V6_RFC_A8));
+
+        // RFC 9580 A.8: hidden-recipient X25519 + SEIPDv2 AES-128-OCB.
+        assert_eq!(
+            query_text(&format!(
+                "SELECT encode(pgp_pub_decrypt_bytea(decode('{a8}', 'hex'), \
+                 decode('{a4}', 'hex')), 'hex')"
+            )),
+            hello
+        );
+        assert_eq!(
+            query_text(&format!(
+                "SELECT encode(pgp_pub_decrypt_bytea(decode('{a8}', 'hex'), \
+                 decode('{a4}', 'hex'), '', ''), 'hex')"
+            )),
+            hello
+        );
+        // A.5 is the same key locked with Argon2 + AEAD.
+        assert_eq!(
+            query_text(&format!(
+                "SELECT encode(pgp_pub_decrypt_bytea(decode('{a8}', 'hex'), \
+                 decode('{a5}', 'hex'), 'correct horse battery staple'), 'hex')"
+            )),
+            hello
+        );
+        for (call, message) in [
+            (
+                format!(
+                    "SELECT pgp_pub_decrypt_bytea(decode('{a8}', 'hex'), decode('{a5}', 'hex'))"
+                ),
+                "Need password for secret key",
+            ),
+            (
+                format!(
+                    "SELECT pgp_pub_decrypt_bytea(decode('{a8}', 'hex'), \
+                     decode('{a5}', 'hex'), '')"
+                ),
+                "Need password for secret key",
+            ),
+            (
+                format!(
+                    "SELECT pgp_pub_decrypt_bytea(decode('{a8}', 'hex'), \
+                     decode('{a5}', 'hex'), 'wrong')"
+                ),
+                "Wrong password for secret key",
+            ),
+        ] {
+            expect_sql_error(&call, "39000", message);
+        }
+        expect_sql_error(
+            &format!("SELECT pgp_pub_decrypt(decode('{a8}', 'hex'), decode('{a4}', 'hex'))"),
+            "39000",
+            "Not text data",
+        );
+        expect_sql_error(
+            &format!(
+                "SELECT pgp_pub_decrypt_bytea(decode('{a8}', 'hex'), decode('{}', 'hex'))",
+                hex(V6_ED25519_SEC)
+            ),
+            "39000",
+            "Wrong key",
+        );
+
+        // RFC 9580 A.9-A.11: v6 SKESK + SEIPDv2 with EAX, OCB and GCM.
+        for (name, armor, cipher) in [
+            ("A.9", V6_RFC_A9, "aes128"),
+            ("A.10", V6_RFC_A10, "aes128"),
+            ("A.11", V6_RFC_A11, "aes128"),
+        ] {
+            let message = hex(&v6_dearmor(armor));
+            assert_eq!(
+                query_text(&format!(
+                    "SELECT encode(pgp_sym_decrypt_bytea(decode('{message}', 'hex'), \
+                     'password'), 'hex')"
+                )),
+                hello,
+                "{name}"
+            );
+            // expect-* is diagnostic only: matching and mismatching sets both
+            // return the plaintext.
+            for options in [
+                format!(
+                    "expect-cipher-algo={cipher},expect-s2k-mode=3,\
+                     expect-s2k-digest-algo=sha256,expect-sess-key=1,\
+                     expect-s2k-cipher-algo={cipher},expect-disable-mdc=0"
+                ),
+                "expect-cipher-algo=aes256,expect-s2k-mode=1".to_owned(),
+            ] {
+                assert_eq!(
+                    query_text(&format!(
+                        "SELECT encode(pgp_sym_decrypt_bytea(decode('{message}', 'hex'), \
+                         'password', '{options}'), 'hex')"
+                    )),
+                    hello,
+                    "{name}: {options}"
+                );
+            }
+            expect_sql_error(
+                &format!("SELECT pgp_sym_decrypt_bytea(decode('{message}', 'hex'), 'wrong')"),
+                "39000",
+                "Wrong key or corrupt data",
+            );
+            expect_sql_error(
+                &format!("SELECT pgp_sym_decrypt_bytea(decode('{message}', 'hex'), '')"),
+                "39000",
+                "Illegal argument to function",
+            );
+            expect_sql_error(
+                &format!("SELECT pgp_sym_decrypt(decode('{message}', 'hex'), 'password')"),
+                "39000",
+                "Not text data",
+            );
+        }
+
+        // RFC 9580 A.12.1-A.12.3: v4 SKESK with Argon2 + v1 SEIPD.
+        for (name, armor, cipher) in [
+            ("A.12.1", V6_RFC_A12_1, "aes128"),
+            ("A.12.2", V6_RFC_A12_2, "aes192"),
+            ("A.12.3", V6_RFC_A12_3, "aes256"),
+        ] {
+            let message = hex(&v6_dearmor(armor));
+            assert_eq!(
+                query_text(&format!(
+                    "SELECT encode(pgp_sym_decrypt_bytea(decode('{message}', 'hex'), \
+                     'password'), 'hex')"
+                )),
+                hello,
+                "{name}"
+            );
+            let options = format!(
+                "expect-cipher-algo={cipher},expect-s2k-mode=4,expect-s2k-count=0,\
+                 expect-sess-key=1,expect-s2k-cipher-algo={cipher},expect-disable-mdc=0"
+            );
+            assert_eq!(
+                query_text(&format!(
+                    "SELECT encode(pgp_sym_decrypt_bytea(decode('{message}', 'hex'), \
+                     'password', '{options}'), 'hex')"
+                )),
+                hello,
+                "{name}: {options}"
+            );
+            expect_sql_error(
+                &format!("SELECT pgp_sym_decrypt_bytea(decode('{message}', 'hex'), 'wrong')"),
+                "39000",
+                "Wrong key or corrupt data",
+            );
+            expect_sql_error(
+                &format!("SELECT pgp_sym_decrypt(decode('{message}', 'hex'), 'password')"),
+                "39000",
+                "Not text data",
+            );
+            expect_sql_error(
+                &format!("SELECT pgp_sym_decrypt_bytea(decode('{message}', 'hex'), '')"),
+                "39000",
+                "Illegal argument to function",
+            );
+        }
+    }
+
+    #[pg_test]
+    #[allow(clippy::type_complexity)]
+    fn pgp_encryption_unified_v6_pub_fixtures_and_round_trips() {
+        let binary_cases: &[(&[u8], &[u8], &str, &[u8], &str)] = &[
+            (
+                V6_ENCRYPTED_ED25519,
+                V6_ED25519_SEC,
+                "",
+                b"pgcrypto RFC 9580 v6 encrypted fixture\n",
+                "ed25519-aes256",
+            ),
+            (
+                V6_ENCRYPTED_ED25519_AES128,
+                V6_ED25519_SEC,
+                "",
+                b"pgcrypto RFC 9580 v6 AES-128 fixture\n",
+                "ed25519-aes128",
+            ),
+            (
+                V6_ENCRYPTED_ED25519_AES192,
+                V6_ED25519_SEC,
+                "",
+                b"pgcrypto RFC 9580 v6 AES-192 fixture\n",
+                "ed25519-aes192",
+            ),
+            (
+                V6_ENCRYPTED_PROTECTED,
+                V6_PROTECTED_SEC,
+                "secret",
+                b"pgcrypto RFC 9580 v6 protected-key fixture\n",
+                "ed25519-protected",
+            ),
+            (
+                V6_ENCRYPTED_ED448,
+                V6_ED448_SEC,
+                "",
+                b"pgcrypto RFC 9580 v6 Ed448+X448 fixture\n",
+                "ed448-x448",
+            ),
+        ];
+        for (message, key, password, expected, label) in binary_cases {
+            let message = hex(message);
+            let key = hex(key);
+            let expected = hex(expected);
+            let short = if password.is_empty() {
+                format!("pgp_pub_decrypt_bytea(decode('{message}', 'hex'), decode('{key}', 'hex'))")
+            } else {
+                format!(
+                    "pgp_pub_decrypt_bytea(decode('{message}', 'hex'), decode('{key}', 'hex'), \
+                     '{password}')"
+                )
+            };
+            assert_eq!(
+                query_text(&format!("SELECT encode({short}, 'hex')")),
+                expected,
+                "{label} 2/3-arg"
+            );
+            let full = format!(
+                "pgp_pub_decrypt_bytea(decode('{message}', 'hex'), decode('{key}', 'hex'), \
+                 '{password}', '')"
+            );
+            assert_eq!(
+                query_text(&format!("SELECT encode({full}, 'hex')")),
+                expected,
+                "{label} 4-arg"
+            );
+        }
+
+        // Text literal fixture decrypts through the text overload.
+        let text_message = hex(V6_ENCRYPTED_TEXT);
+        let text_key = hex(V6_ED25519_SEC);
+        assert_eq!(
+            query_text(&format!(
+                "SELECT pgp_pub_decrypt(decode('{text_message}', 'hex'), \
+                 decode('{text_key}', 'hex'))"
+            )),
+            "Hello, world!\n"
+        );
+
+        // Encrypt/decrypt round trips across key shapes, ciphers and
+        // compression, including protected-key passwords.
+        let payload = b"v6 round trip payload\x00binary";
+        let payload_hex = hex(payload);
+        let key_cases: &[(&[u8], &[u8], &str, &str)] = &[
+            (V6_ED25519_PUB, V6_ED25519_SEC, "", "ed25519"),
+            (V6_ED448_PUB, V6_ED448_SEC, "", "ed448"),
+            (V6_DIRECT_PUB, V6_DIRECT_SEC, "", "direct"),
+            (V6_SIGNSUB_PUB, V6_SIGNSUB_SEC, "", "signsub"),
+            (V6_PROTECTED_PUB, V6_PROTECTED_SEC, "secret", "protected"),
+        ];
+        for (public, secret, password, label) in key_cases {
+            let public = hex(public);
+            let secret = hex(secret);
+            let decrypt = if password.is_empty() {
+                format!(
+                    "pgp_pub_decrypt_bytea(pgp_pub_encrypt_bytea(\
+                     decode('{payload_hex}', 'hex'), decode('{public}', 'hex'), '{{options}}'), \
+                     decode('{secret}', 'hex'))"
+                )
+            } else {
+                format!(
+                    "pgp_pub_decrypt_bytea(pgp_pub_encrypt_bytea(\
+                     decode('{payload_hex}', 'hex'), decode('{public}', 'hex'), '{{options}}'), \
+                     decode('{secret}', 'hex'), '{password}')"
+                )
+            };
+            for options in [
+                "",
+                "cipher-algo=aes128",
+                "cipher-algo=aes192",
+                "cipher-algo=aes256",
+                "compress-algo=1",
+                "compress-algo=2,compress-level=9",
+            ] {
+                let call = decrypt.replace("{options}", options);
+                assert!(
+                    query_bool(&format!("SELECT {call} = decode('{payload_hex}', 'hex')")),
+                    "{label} options {options}"
+                );
+            }
+        }
+
+        // Text mode, Unicode and CRLF conversion on the V6 path.
+        let public = hex(V6_ED25519_PUB);
+        let secret = hex(V6_ED25519_SEC);
+        assert!(query_bool(&format!(
+            "SELECT pgp_pub_decrypt(pgp_pub_encrypt('hello'::text, \
+             decode('{public}', 'hex'), ''), decode('{secret}', 'hex')) = 'hello'::text"
+        )));
+        assert!(query_bool(&format!(
+            "SELECT pgp_pub_decrypt(pgp_pub_encrypt('привет, мир'::text, \
+             decode('{public}', 'hex'), 'unicode-mode=1'), \
+             decode('{secret}', 'hex')) = 'привет, мир'::text"
+        )));
+        assert!(query_bool(&format!(
+            "SELECT pgp_pub_decrypt(pgp_pub_encrypt(E'line1\\nline2'::text, \
+             decode('{public}', 'hex'), 'convert-crlf=1'), decode('{secret}', 'hex'), \
+             '', 'convert-crlf=1') = E'line1\\nline2'::text"
+        )));
+
+        // Protected-key password failures and wrong key/public-key errors.
+        let protected_message = hex(V6_ENCRYPTED_PROTECTED);
+        let protected_key = hex(V6_PROTECTED_SEC);
+        expect_sql_error(
+            &format!(
+                "SELECT pgp_pub_decrypt_bytea(decode('{protected_message}', 'hex'), \
+                 decode('{protected_key}', 'hex'))"
+            ),
+            "39000",
+            "Need password for secret key",
+        );
+        expect_sql_error(
+            &format!(
+                "SELECT pgp_pub_decrypt_bytea(decode('{protected_message}', 'hex'), \
+                 decode('{protected_key}', 'hex'), 'wrong')"
+            ),
+            "39000",
+            "Wrong password for secret key",
+        );
+        expect_sql_error(
+            &format!(
+                "SELECT pgp_pub_decrypt_bytea(decode('{protected_message}', 'hex'), \
+                 decode('{}', 'hex'))",
+                hex(V6_ED25519_SEC)
+            ),
+            "39000",
+            "Wrong key",
+        );
+        expect_sql_error(
+            &format!(
+                "SELECT pgp_pub_decrypt_bytea(decode('{}', 'hex'), decode('{}', 'hex'))",
+                hex(V6_ENCRYPTED_ED25519),
+                hex(V6_ED448_SEC)
+            ),
+            "39000",
+            "Wrong key",
+        );
+        expect_sql_error(
+            &format!(
+                "SELECT pgp_pub_decrypt_bytea(decode('{protected_message}', 'hex'), \
+                 decode('{}', 'hex'))",
+                hex(V6_PROTECTED_PUB)
+            ),
+            "39000",
+            "Cannot decrypt with public key",
+        );
+        expect_sql_error(
+            &format!(
+                "SELECT pgp_pub_encrypt_bytea(decode('41', 'hex'), decode('{}', 'hex'))",
+                hex(V6_ED25519_SEC)
+            ),
+            "39000",
+            "Refusing to encrypt with secret key",
+        );
+
+        // Tampered V6 ciphertext is authenticated and rejected.
+        let mut tampered = V6_ENCRYPTED_ED25519.to_vec();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        expect_sql_error(
+            &format!(
+                "SELECT pgp_pub_decrypt_bytea(decode('{}', 'hex'), decode('{}', 'hex'))",
+                hex(&tampered),
+                hex(V6_ED25519_SEC)
+            ),
+            "39000",
+            "Wrong key or corrupt data",
+        );
+    }
+
+    #[pg_test]
+    fn pgp_encryption_unified_v5_mixed_and_bad_options() {
+        let v5 = hex(&minimal_v6_key(5, 27, &[0u8; 32]));
+        let v6_message = hex(V6_ENCRYPTED_ED25519);
+        let v6_public = hex(V6_ED25519_PUB);
+        let v6_secret = hex(V6_ED25519_SEC);
+
+        for statement in [
+            format!("SELECT pgp_pub_encrypt_bytea(decode('41', 'hex'), decode('{v5}', 'hex'))"),
+            format!("SELECT pgp_pub_encrypt('x'::text, decode('{v5}', 'hex'))"),
+            format!(
+                "SELECT pgp_pub_decrypt_bytea(decode('{v6_message}', 'hex'), \
+                 decode('{v5}', 'hex'))"
+            ),
+            format!("SELECT pgp_pub_decrypt(decode('{v6_message}', 'hex'), decode('{v5}', 'hex'))"),
+        ] {
+            expect_sql_error(
+                &statement,
+                "39000",
+                "Only V4 and V6 key packets are supported",
+            );
+        }
+
+        let mut mixed_public = RSA_PUB.to_vec();
+        mixed_public.extend_from_slice(V6_ED25519_PUB);
+        let mut mixed_secret = RSA_SEC.to_vec();
+        mixed_secret.extend_from_slice(V6_ED25519_SEC);
+        for statement in [
+            format!(
+                "SELECT pgp_pub_encrypt_bytea(decode('41', 'hex'), decode('{}', 'hex'))",
+                hex(&mixed_public)
+            ),
+            format!(
+                "SELECT pgp_pub_decrypt_bytea(decode('{v6_message}', 'hex'), \
+                 decode('{}', 'hex'))",
+                hex(&mixed_secret)
+            ),
+        ] {
+            expect_sql_error(
+                &statement,
+                "39000",
+                "Cannot mix V4 and V6 keys in one keyring",
+            );
+        }
+
+        // V6 encryption is AES-only and rejects invalid option strings.
+        for (options, message) in [
+            ("cipher-algo=3des", "Unsupported cipher algorithm"),
+            ("cipher-algo=cast5", "Unsupported cipher algorithm"),
+            ("cipher-algo=twofish", "Unsupported cipher algorithm"),
+            ("bogus=1", "Illegal argument to function"),
+        ] {
+            expect_sql_error(
+                &format!(
+                    "SELECT pgp_pub_encrypt_bytea(decode('41', 'hex'), \
+                     decode('{v6_public}', 'hex'), '{options}')"
+                ),
+                "39000",
+                message,
+            );
+        }
+        expect_sql_error(
+            &format!(
+                "SELECT pgp_pub_decrypt_bytea(decode('{v6_message}', 'hex'), \
+                 decode('{v6_secret}', 'hex'), '', 'bogus=1')"
+            ),
+            "39000",
+            "Illegal argument to function",
+        );
+
+        let a9 = hex(&v6_dearmor(V6_RFC_A9));
+        expect_sql_error(
+            &format!("SELECT pgp_sym_decrypt_bytea(decode('{a9}', 'hex'), 'password', 'bogus=1')"),
+            "39000",
+            "Illegal argument to function",
+        );
+
+        // A v5 SKESK packet is rejected explicitly instead of falling back to
+        // the frozen V4 parser.
+        let mut v5_skesk = v6_dearmor(V6_RFC_A9);
+        v5_skesk[2] = 5;
+        expect_sql_error(
+            &format!(
+                "SELECT pgp_sym_decrypt_bytea(decode('{}', 'hex'), 'password')",
+                hex(&v5_skesk)
+            ),
+            "39000",
+            "Only V4 and V6 key packets are supported",
+        );
     }
 }
 

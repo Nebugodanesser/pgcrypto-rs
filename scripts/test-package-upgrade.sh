@@ -255,12 +255,23 @@ for fixture in \
     ed25519-x25519-v6.sec.gpg \
     ed25519-x25519-v6-protected.pub.gpg \
     ed25519-x25519-v6-protected.sec.gpg \
+    ed448-x448-v6.pub.gpg \
+    ed448-x448-v6.sec.gpg \
     signed-ed25519-v6.msg \
     detached-ed25519-v6.sig \
+    encrypted-ed25519-x25519-v6.msg \
+    encrypted-ed25519-x25519-v6-protected.msg \
+    encrypted-ed25519-x25519-v6-text.msg \
+    encrypted-ed448-x448-v6.msg \
     message.txt; do
     [[ -f $root/tests/v6/generated/$fixture ]] ||
         fail "missing test fixture $root/tests/v6/generated/$fixture"
     cp "$root/tests/v6/generated/$fixture" "$fixtures/$fixture"
+done
+for fixture in rfc9580-a9-eax.asc; do
+    [[ -f $root/tests/v6/rfc9580/$fixture ]] ||
+        fail "missing test fixture $root/tests/v6/rfc9580/$fixture"
+    cp "$root/tests/v6/rfc9580/$fixture" "$fixtures/$fixture"
 done
 if [[ $EUID -eq 0 ]]; then
     chown -R postgres:postgres "$tmp"
@@ -661,6 +672,8 @@ DECLARE
     can_sign boolean;
     signed bytea;
     v6_detached boolean;
+    ct bytea;
+    hello bytea := convert_to('Hello, world!', 'UTF8');
 BEGIN
     SELECT extversion INTO version FROM pg_extension WHERE extname = 'pgcrypto';
     IF version <> '2.4' THEN
@@ -770,6 +783,67 @@ BEGIN
         RAISE EXCEPTION 'packaged unified protected V6 detached signing failed';
     END IF;
 
+    IF pgp_pub_decrypt_bytea(
+        pg_read_binary_file(current_setting('app.fixture_root') ||
+            '/encrypted-ed25519-x25519-v6.msg'),
+        pg_read_binary_file(current_setting('app.fixture_root') ||
+            '/ed25519-x25519-v6.sec.gpg'))
+        <> convert_to(E'pgcrypto RFC 9580 v6 encrypted fixture\n', 'UTF8') THEN
+        RAISE EXCEPTION 'packaged unified V6 fixture decrypt failed';
+    END IF;
+    IF pgp_pub_decrypt_bytea(
+        pg_read_binary_file(current_setting('app.fixture_root') ||
+            '/encrypted-ed25519-x25519-v6-protected.msg'),
+        pg_read_binary_file(current_setting('app.fixture_root') ||
+            '/ed25519-x25519-v6-protected.sec.gpg'),
+        'secret')
+        <> convert_to(E'pgcrypto RFC 9580 v6 protected-key fixture\n', 'UTF8') THEN
+        RAISE EXCEPTION 'packaged unified protected V6 fixture decrypt failed';
+    END IF;
+    IF pgp_pub_decrypt_bytea(
+        pg_read_binary_file(current_setting('app.fixture_root') ||
+            '/encrypted-ed448-x448-v6.msg'),
+        pg_read_binary_file(current_setting('app.fixture_root') ||
+            '/ed448-x448-v6.sec.gpg'))
+        <> convert_to(E'pgcrypto RFC 9580 v6 Ed448+X448 fixture\n', 'UTF8') THEN
+        RAISE EXCEPTION 'packaged unified Ed448/X448 V6 fixture decrypt failed';
+    END IF;
+    IF pgp_pub_decrypt(
+        pg_read_binary_file(current_setting('app.fixture_root') ||
+            '/encrypted-ed25519-x25519-v6-text.msg'),
+        pg_read_binary_file(current_setting('app.fixture_root') ||
+            '/ed25519-x25519-v6.sec.gpg')) <> E'Hello, world!\n' THEN
+        RAISE EXCEPTION 'packaged unified V6 text literal decrypt failed';
+    END IF;
+    ct := pgp_pub_encrypt_bytea(
+        'package v6 encrypted'::bytea,
+        pg_read_binary_file(current_setting('app.fixture_root') ||
+            '/ed25519-x25519-v6.pub.gpg'));
+    IF get_byte(ct, 2) <> 6 OR pgp_pub_decrypt_bytea(
+        ct,
+        pg_read_binary_file(current_setting('app.fixture_root') ||
+            '/ed25519-x25519-v6.sec.gpg')) <> 'package v6 encrypted'::bytea THEN
+        RAISE EXCEPTION 'packaged unified V6 public-key encryption round-trip failed';
+    END IF;
+    IF pgp_sym_decrypt_bytea(
+        dearmor(convert_from(pg_read_binary_file(current_setting('app.fixture_root') ||
+            '/rfc9580-a9-eax.asc'), 'UTF8')), 'password') <> hello THEN
+        RAISE EXCEPTION 'packaged unified RFC 9580 A.9 symmetric decrypt failed';
+    END IF;
+    ct := pgp_sym_encrypt_bytea(payload, 'package-v4-pw');
+    IF pgp_sym_decrypt_bytea(ct, 'package-v4-pw') <> payload THEN
+        RAISE EXCEPTION 'packaged V4 symmetric round-trip failed';
+    END IF;
+    ct := pgp_pub_encrypt_bytea(
+        payload,
+        pg_read_binary_file(current_setting('app.fixture_root') || '/rsa2048.pub.gpg'));
+    IF pgp_pub_decrypt_bytea(
+        ct,
+        pg_read_binary_file(current_setting('app.fixture_root') || '/rsa2048.sec.gpg'))
+        <> payload THEN
+        RAISE EXCEPTION 'packaged V4 public-key round-trip failed';
+    END IF;
+
     signed := pgp_sign_bytea(
         'package smoke'::bytea,
         pg_read_binary_file(current_setting('app.fixture_root') || '/rsa2048.sec.gpg'),
@@ -813,6 +887,20 @@ BEGIN
         GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT, state = RETURNED_SQLSTATE;
         IF state <> '39000' OR msg <> 'Key is not trusted' THEN
             RAISE EXCEPTION 'unexpected untrusted-key error %: %', state, msg;
+        END IF;
+    END;
+    BEGIN
+        PERFORM pgp_pub_decrypt_bytea(
+            pg_read_binary_file(current_setting('app.fixture_root') ||
+                '/encrypted-ed25519-x25519-v6-protected.msg'),
+            pg_read_binary_file(current_setting('app.fixture_root') ||
+                '/ed25519-x25519-v6-protected.sec.gpg'),
+            'wrong');
+        RAISE EXCEPTION 'expected protected V6 wrong-password error';
+    EXCEPTION WHEN OTHERS THEN
+        GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT, state = RETURNED_SQLSTATE;
+        IF state <> '39000' OR msg <> 'Wrong password for secret key' THEN
+            RAISE EXCEPTION 'unexpected protected V6 wrong-password error %: %', state, msg;
         END IF;
     END;
 END
@@ -865,6 +953,11 @@ DECLARE
     status_src text;
     verify_src text;
     sign_src text;
+    pub_encrypt_src text;
+    pub_decrypt_src text;
+    sym_decrypt_src text;
+    sym_encrypt_src text;
+    unified_functions integer;
     expected_id text := CASE WHEN expect_unified
         THEN 'pgp_key_id_unified_wrapper' ELSE 'pgp_key_id_wrapper' END;
     expected_status text := CASE WHEN expect_unified
@@ -875,9 +968,20 @@ DECLARE
     expected_sign text := CASE WHEN expected_unified
         THEN 'pgp_sign_bytea_unified_at_wrapper'
         ELSE 'pgp_sign_bytea_at_wrapper' END;
+    expected_pub_encrypt text := CASE WHEN expect_unified
+        THEN 'pgp_pub_encrypt_bytea_unified_wrapper'
+        ELSE 'pgp_pub_encrypt_bytea_wrapper' END;
+    expected_pub_decrypt text := CASE WHEN expect_unified
+        THEN 'pgp_pub_decrypt_bytea_options_unified_wrapper'
+        ELSE 'pgp_pub_decrypt_bytea_options_wrapper' END;
+    expected_sym_decrypt text := CASE WHEN expect_unified
+        THEN 'pgp_sym_decrypt_bytea_options_unified_wrapper'
+        ELSE 'pgp_sym_decrypt_bytea_options_wrapper' END;
     verified bytea;
     signed bytea;
     detached boolean;
+    ct bytea;
+    hello bytea := convert_to('Hello, world!', 'UTF8');
     msg text;
     state text;
 BEGIN
@@ -921,7 +1025,10 @@ BEGIN
                         'pgp_verify_v6', 'pgp_verify_bytea_v6',
                         'pgp_verify_detached_v6', 'pgp_verify_detached_bytea_v6',
                         'pgp_sign_v6', 'pgp_sign_bytea_v6',
-                        'pgp_sign_detached_v6', 'pgp_sign_detached_bytea_v6');
+                        'pgp_sign_detached_v6', 'pgp_sign_detached_bytea_v6',
+                        'pgp_sym_decrypt_v6', 'pgp_sym_decrypt_bytea_v6',
+                        'pgp_pub_encrypt_v6', 'pgp_pub_encrypt_bytea_v6',
+                        'pgp_pub_decrypt_v6', 'pgp_pub_decrypt_bytea_v6');
     IF v6_functions <> 0 THEN
         RAISE EXCEPTION 'SQL % has % unexpected _v6 functions',
             expected_version, v6_functions;
@@ -938,6 +1045,77 @@ BEGIN
     IF id_src IS DISTINCT FROM expected_id THEN
         RAISE EXCEPTION 'SQL % pgp_key_id is bound to %, expected %',
             expected_version, id_src, expected_id;
+    END IF;
+
+    SELECT p.prosrc INTO pub_encrypt_src
+    FROM pg_proc p
+    JOIN pg_depend d ON d.objid = p.oid AND d.classid = 'pg_proc'::regclass
+    WHERE d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pgcrypto')
+      AND d.refclassid = 'pg_extension'::regclass
+      AND d.deptype = 'e'
+      AND p.pronamespace = (SELECT extnamespace FROM pg_extension WHERE extname = 'pgcrypto')
+      AND p.proname = 'pgp_pub_encrypt_bytea'
+      AND pg_get_function_identity_arguments(p.oid) = 'bytea, bytea';
+    IF pub_encrypt_src IS DISTINCT FROM expected_pub_encrypt THEN
+        RAISE EXCEPTION 'SQL % pgp_pub_encrypt_bytea is bound to %, expected %',
+            expected_version, pub_encrypt_src, expected_pub_encrypt;
+    END IF;
+
+    SELECT p.prosrc INTO pub_decrypt_src
+    FROM pg_proc p
+    JOIN pg_depend d ON d.objid = p.oid AND d.classid = 'pg_proc'::regclass
+    WHERE d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pgcrypto')
+      AND d.refclassid = 'pg_extension'::regclass
+      AND d.deptype = 'e'
+      AND p.pronamespace = (SELECT extnamespace FROM pg_extension WHERE extname = 'pgcrypto')
+      AND p.proname = 'pgp_pub_decrypt_bytea'
+      AND pg_get_function_identity_arguments(p.oid) =
+            'bytea, bytea, text, text';
+    IF pub_decrypt_src IS DISTINCT FROM expected_pub_decrypt THEN
+        RAISE EXCEPTION 'SQL % pgp_pub_decrypt_bytea(options) is bound to %, expected %',
+            expected_version, pub_decrypt_src, expected_pub_decrypt;
+    END IF;
+
+    SELECT p.prosrc INTO sym_decrypt_src
+    FROM pg_proc p
+    JOIN pg_depend d ON d.objid = p.oid AND d.classid = 'pg_proc'::regclass
+    WHERE d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pgcrypto')
+      AND d.refclassid = 'pg_extension'::regclass
+      AND d.deptype = 'e'
+      AND p.pronamespace = (SELECT extnamespace FROM pg_extension WHERE extname = 'pgcrypto')
+      AND p.proname = 'pgp_sym_decrypt_bytea'
+      AND pg_get_function_identity_arguments(p.oid) = 'bytea, text, text';
+    IF sym_decrypt_src IS DISTINCT FROM expected_sym_decrypt THEN
+        RAISE EXCEPTION 'SQL % pgp_sym_decrypt_bytea(options) is bound to %, expected %',
+            expected_version, sym_decrypt_src, expected_sym_decrypt;
+    END IF;
+
+    SELECT p.prosrc INTO sym_encrypt_src
+    FROM pg_proc p
+    JOIN pg_depend d ON d.objid = p.oid AND d.classid = 'pg_proc'::regclass
+    WHERE d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pgcrypto')
+      AND d.refclassid = 'pg_extension'::regclass
+      AND d.deptype = 'e'
+      AND p.pronamespace = (SELECT extnamespace FROM pg_extension WHERE extname = 'pgcrypto')
+      AND p.proname = 'pgp_sym_encrypt_bytea'
+      AND pg_get_function_identity_arguments(p.oid) = 'bytea, text';
+    IF sym_encrypt_src IS DISTINCT FROM 'pgp_sym_encrypt_bytea_wrapper' THEN
+        RAISE EXCEPTION 'SQL % pgp_sym_encrypt_bytea is bound to %, expected legacy wrapper',
+            expected_version, sym_encrypt_src;
+    END IF;
+
+    SELECT count(*) INTO unified_functions
+    FROM pg_proc p
+    JOIN pg_depend d ON d.objid = p.oid AND d.classid = 'pg_proc'::regclass
+    WHERE d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pgcrypto')
+      AND d.refclassid = 'pg_extension'::regclass
+      AND d.deptype = 'e'
+      AND p.pronamespace = (SELECT extnamespace FROM pg_extension WHERE extname = 'pgcrypto')
+      AND p.prosrc LIKE '%unified%';
+    IF unified_functions <> CASE WHEN expect_unified THEN 24 ELSE 0 END THEN
+        RAISE EXCEPTION 'SQL % has % unified bindings, expected %',
+            expected_version, unified_functions,
+            CASE WHEN expect_unified THEN 24 ELSE 0 END;
     END IF;
 
     IF expected_key_status THEN
@@ -1148,6 +1326,138 @@ BEGIN
             GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT, state = RETURNED_SQLSTATE;
             IF state <> '39000' OR msg <> 'Corrupt key packet' THEN
                 RAISE EXCEPTION 'unexpected frozen lifecycle V6 signing error at SQL %: % %',
+                    expected_version, state, msg;
+            END IF;
+        END;
+    END IF;
+
+    -- V4 symmetric and public-key encryption/decryption stay byte-compatible
+    -- in every SQL version.
+    ct := pgp_sym_encrypt_bytea(convert_to('package v4 encryption', 'UTF8'), 'package-v4-pw');
+    IF pgp_sym_decrypt_bytea(ct, 'package-v4-pw') <>
+        convert_to('package v4 encryption', 'UTF8') THEN
+        RAISE EXCEPTION 'SQL % V4 symmetric round-trip failed', expected_version;
+    END IF;
+    ct := pgp_pub_encrypt_bytea(
+        convert_to('package v4 encryption', 'UTF8'),
+        pg_read_binary_file(current_setting('app.fixture_root') || '/rsa2048.pub.gpg'));
+    IF pgp_pub_decrypt_bytea(
+        ct,
+        pg_read_binary_file(current_setting('app.fixture_root') || '/rsa2048.sec.gpg')) <>
+        convert_to('package v4 encryption', 'UTF8') THEN
+        RAISE EXCEPTION 'SQL % V4 public-key round-trip failed', expected_version;
+    END IF;
+
+    -- Frozen SQL versions stay strict V4 for encryption/decryption; SQL 2.4
+    -- switches the decryption and public-key encryption overloads to unified
+    -- V4/V6 dispatch.
+    IF NOT expect_unified THEN
+        BEGIN
+            PERFORM pgp_pub_encrypt_bytea(
+                'frozen'::bytea,
+                pg_read_binary_file(current_setting('app.fixture_root') ||
+                    '/ed25519-x25519-v6.pub.gpg'));
+            RAISE EXCEPTION 'frozen pgp_pub_encrypt_bytea accepted a V6 key';
+        EXCEPTION WHEN OTHERS THEN
+            GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT, state = RETURNED_SQLSTATE;
+            IF state <> '39000' OR msg <> 'Only V4 key packets are supported' THEN
+                RAISE EXCEPTION 'unexpected frozen V6 public encryption error at SQL %: % %',
+                    expected_version, state, msg;
+            END IF;
+        END;
+        BEGIN
+            PERFORM pgp_pub_decrypt_bytea(
+                pg_read_binary_file(current_setting('app.fixture_root') ||
+                    '/encrypted-ed25519-x25519-v6.msg'),
+                pg_read_binary_file(current_setting('app.fixture_root') ||
+                    '/ed25519-x25519-v6.sec.gpg'));
+            RAISE EXCEPTION 'frozen pgp_pub_decrypt_bytea accepted a V6 key';
+        EXCEPTION WHEN OTHERS THEN
+            GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT, state = RETURNED_SQLSTATE;
+            IF state <> '39000' OR msg <> 'Only V4 key packets are supported' THEN
+                RAISE EXCEPTION 'unexpected frozen V6 public decryption error at SQL %: % %',
+                    expected_version, state, msg;
+            END IF;
+        END;
+        BEGIN
+            PERFORM pgp_sym_decrypt_bytea(
+                dearmor(convert_from(pg_read_binary_file(
+                    current_setting('app.fixture_root') || '/rfc9580-a9-eax.asc'),
+                    'UTF8')),
+                'password');
+            RAISE EXCEPTION 'frozen pgp_sym_decrypt_bytea accepted a V6 SKESK message';
+        EXCEPTION WHEN OTHERS THEN
+            GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT, state = RETURNED_SQLSTATE;
+            IF state <> '39000' OR msg <> 'Wrong key or corrupt data' THEN
+                RAISE EXCEPTION 'unexpected frozen V6 symmetric decryption error at SQL %: % %',
+                    expected_version, state, msg;
+            END IF;
+        END;
+    ELSE
+        IF pgp_pub_decrypt_bytea(
+            pg_read_binary_file(current_setting('app.fixture_root') ||
+                '/encrypted-ed25519-x25519-v6.msg'),
+            pg_read_binary_file(current_setting('app.fixture_root') ||
+                '/ed25519-x25519-v6.sec.gpg')) <>
+            convert_to(E'pgcrypto RFC 9580 v6 encrypted fixture\n', 'UTF8') THEN
+            RAISE EXCEPTION 'unified V6 fixture decrypt failed';
+        END IF;
+        IF pgp_pub_decrypt_bytea(
+            pg_read_binary_file(current_setting('app.fixture_root') ||
+                '/encrypted-ed25519-x25519-v6-protected.msg'),
+            pg_read_binary_file(current_setting('app.fixture_root') ||
+                '/ed25519-x25519-v6-protected.sec.gpg'),
+            'secret') <>
+            convert_to(E'pgcrypto RFC 9580 v6 protected-key fixture\n', 'UTF8') THEN
+            RAISE EXCEPTION 'unified protected V6 fixture decrypt failed';
+        END IF;
+        IF pgp_pub_decrypt(
+            pg_read_binary_file(current_setting('app.fixture_root') ||
+                '/encrypted-ed25519-x25519-v6-text.msg'),
+            pg_read_binary_file(current_setting('app.fixture_root') ||
+                '/ed25519-x25519-v6.sec.gpg')) <> E'Hello, world!\n' THEN
+            RAISE EXCEPTION 'unified V6 text literal decrypt failed';
+        END IF;
+        ct := pgp_pub_encrypt_bytea(
+            'unified v6 encryption'::bytea,
+            pg_read_binary_file(current_setting('app.fixture_root') ||
+                '/ed25519-x25519-v6.pub.gpg'));
+        IF get_byte(ct, 2) <> 6 OR pgp_pub_decrypt_bytea(
+            ct,
+            pg_read_binary_file(current_setting('app.fixture_root') ||
+                '/ed25519-x25519-v6.sec.gpg')) <> 'unified v6 encryption'::bytea THEN
+            RAISE EXCEPTION 'unified V6 public-key encryption round-trip failed';
+        END IF;
+        IF pgp_sym_decrypt_bytea(
+            dearmor(convert_from(pg_read_binary_file(current_setting('app.fixture_root') ||
+                '/rfc9580-a9-eax.asc'), 'UTF8')), 'password') <> hello THEN
+            RAISE EXCEPTION 'unified RFC 9580 A.9 symmetric decrypt failed';
+        END IF;
+        BEGIN
+            PERFORM pgp_pub_decrypt_bytea(
+                pg_read_binary_file(current_setting('app.fixture_root') ||
+                    '/encrypted-ed25519-x25519-v6-protected.msg'),
+                pg_read_binary_file(current_setting('app.fixture_root') ||
+                    '/ed25519-x25519-v6-protected.sec.gpg'),
+                'wrong');
+            RAISE EXCEPTION 'unified protected V6 decrypt accepted a wrong password';
+        EXCEPTION WHEN OTHERS THEN
+            GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT, state = RETURNED_SQLSTATE;
+            IF state <> '39000' OR msg <> 'Wrong password for secret key' THEN
+                RAISE EXCEPTION 'unexpected unified protected V6 error at SQL %: % %',
+                    expected_version, state, msg;
+            END IF;
+        END;
+        BEGIN
+            PERFORM pgp_pub_encrypt_bytea(
+                'v5 key'::bytea,
+                set_byte(pg_read_binary_file(current_setting('app.fixture_root') ||
+                    '/ed25519-x25519-v6.pub.gpg'), 2, 5));
+            RAISE EXCEPTION 'unified V6 encryption accepted a V5 key';
+        EXCEPTION WHEN OTHERS THEN
+            GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT, state = RETURNED_SQLSTATE;
+            IF state <> '39000' OR msg <> 'Only V4 and V6 key packets are supported' THEN
+                RAISE EXCEPTION 'unexpected unified V5 key error at SQL %: % %',
                     expected_version, state, msg;
             END IF;
         END;

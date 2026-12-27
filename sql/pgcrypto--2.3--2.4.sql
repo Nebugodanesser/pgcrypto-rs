@@ -3,11 +3,11 @@
 -- complain if script is sourced in psql, rather than via ALTER EXTENSION
 \echo Use "ALTER EXTENSION pgcrypto UPDATE TO '2.4'" to load this file. \quit
 
--- Version 2.4 rebinds pgp_key_id() and pgp_key_status() to the unified
--- V4/V6 key-inspection wrappers and rebinds the four lifecycle-aware
--- verification and four lifecycle-aware signing overloads to the unified
--- V4/V6 wrappers. Frozen 2.0-2.3 bindings remain V4-only when installed
--- directly; 2.4 keeps the same 62-function catalogue.
+-- Version 2.4 rebinds pgp_key_id() and pgp_key_status(), the four
+-- lifecycle-aware verification and four lifecycle-aware signing overloads,
+-- and the four symmetric-decryption and ten public-key encryption/decryption
+-- overloads to the unified V4/V6 wrappers. Frozen 2.0-2.3 bindings remain
+-- V4-only when installed directly; 2.4 keeps the same 62-function catalogue.
 
 CREATE OR REPLACE FUNCTION pgp_key_id(bytea) RETURNS text
 AS 'MODULE_PATHNAME', 'pgp_key_id_unified_wrapper'
@@ -65,3 +65,59 @@ LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
 CREATE OR REPLACE FUNCTION pgp_sign_detached_bytea(bytea, bytea, text, text, timestamptz) RETURNS bytea
 AS 'MODULE_PATHNAME', 'pgp_sign_detached_bytea_unified_at_wrapper'
 LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION pgp_sym_decrypt(bytea, text) RETURNS text
+AS 'MODULE_PATHNAME', 'pgp_sym_decrypt_unified_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION pgp_sym_decrypt(bytea, text, text) RETURNS text
+AS 'MODULE_PATHNAME', 'pgp_sym_decrypt_options_unified_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION pgp_sym_decrypt_bytea(bytea, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sym_decrypt_bytea_unified_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION pgp_sym_decrypt_bytea(bytea, text, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_sym_decrypt_bytea_options_unified_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION pgp_pub_encrypt(text, bytea) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_pub_encrypt_unified_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION pgp_pub_encrypt(text, bytea, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_pub_encrypt_options_unified_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION pgp_pub_encrypt_bytea(bytea, bytea) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_pub_encrypt_bytea_unified_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION pgp_pub_encrypt_bytea(bytea, bytea, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_pub_encrypt_bytea_options_unified_wrapper'
+LANGUAGE c VOLATILE STRICT PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION pgp_pub_decrypt(bytea, bytea) RETURNS text
+AS 'MODULE_PATHNAME', 'pgp_pub_decrypt_unified_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION pgp_pub_decrypt(bytea, bytea, text) RETURNS text
+AS 'MODULE_PATHNAME', 'pgp_pub_decrypt_password_unified_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION pgp_pub_decrypt(bytea, bytea, text, text) RETURNS text
+AS 'MODULE_PATHNAME', 'pgp_pub_decrypt_options_unified_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION pgp_pub_decrypt_bytea(bytea, bytea) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_pub_decrypt_bytea_unified_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION pgp_pub_decrypt_bytea(bytea, bytea, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_pub_decrypt_bytea_password_unified_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION pgp_pub_decrypt_bytea(bytea, bytea, text, text) RETURNS bytea
+AS 'MODULE_PATHNAME', 'pgp_pub_decrypt_bytea_options_unified_wrapper'
+LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE;

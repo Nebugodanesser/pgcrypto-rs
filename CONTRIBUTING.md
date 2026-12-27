@@ -53,6 +53,14 @@ behavior or fixtures, keep `docs/signing.md`, `tests/keys/README.md` and the
 runnable examples in `docs/lifecycle-cookbook.md` aligned; for RFC 9580 v6
 fixtures also update `tests/v6/README.md` and `docs/rfc9580-v6.md`.
 
+Optional third-party RFC 9580 v6 interoperability uses Node.js (>= 18) and the
+pinned OpenPGP.js `6.3.3` package from `tests/v6/interop/`. Do not commit
+`node_modules/`; install it with `npm ci --prefix tests/v6/interop` and run
+`scripts/interop-v6-openpgp.sh` against a server with the SQL 2.4 extension
+installed (CI runs it on PostgreSQL 19). `package-lock.json` must be updated
+deliberately when changing the pinned OpenPGP.js version; the check is
+test-only and never part of extension builds or packages.
+
 Pure Rust unit tests live in `#[test]` functions; keep them free of PostgreSQL
 calls so that the test binary still links against the server symbols.
 
@@ -65,8 +73,8 @@ V6 key-status parser target. SQL 2.4 exposes unified `pgp_key_id`/
 `pgp_key_status` key inspection, lifecycle-aware V4/V6 verification and
 signing (including protected V6 secret-key handling) and unified V4/V6
 encryption/decryption (`pgp_pub_encrypt*`/`pgp_pub_decrypt*` and
-`pgp_sym_decrypt*`; `pgp_sym_encrypt*` stays frozen V4); future v6 work stays
-within SQL 2.4 and uses unified names rather than a `_v6` SQL family. Check
+`pgp_sym_decrypt*`; `pgp_sym_encrypt*` stays frozen V4); v6 uses unified
+names within SQL 2.4 rather than a `_v6` SQL family. Check
 that they still compile with
 `cargo check --locked --manifest-path fuzz/Cargo.toml --bins`; for a local run,
 seed the ignored corpus with `scripts/fuzz-seeds.sh` and use nightly and
@@ -104,6 +112,10 @@ lifecycle fixture's fingerprint, timestamp or payload changes, also update
   contract
 - `scripts/test-package-upgrade.sh` — real `.deb`/`.rpm` takeover, direct
   upgrade, packaged API and clean-removal test used by the release workflow
+- `tests/v6/interop/` and `scripts/interop-v6-openpgp.sh` — optional
+  third-party RFC 9580 v6 interoperability checks using pinned OpenPGP.js
+  `6.3.3` (test-only dependency, installed with `npm ci`, not vendored or
+  packaged), run in CI on PostgreSQL 19
 
 ## Commits and pull requests
 

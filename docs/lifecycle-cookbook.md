@@ -610,10 +610,11 @@ key`), unsupported ciphers (`Unsupported cipher algorithm`) and malformed
 protection headers (`Corrupt key packet`). V6 signatures carry fresh random
 salts, so signing the same payload twice produces different bytes; verify them
 rather than comparing raw signature bytes. Stage 5 protected-key
-hardening/zeroization is complete, and Stage 6 release hardening remains
-deferred within SQL 2.4; Stage 4 unified V6 encryption/decryption is available
+hardening/zeroization and Stage 6 release hardening are complete in release
+1.4.0; unified V6 encryption/decryption is available
 through the existing `pgp_pub_encrypt*`/`pgp_pub_decrypt*` and
-`pgp_sym_decrypt*` functions.
+`pgp_sym_decrypt*` functions, with optional OpenPGP.js 6.3.3 third-party
+interop in `scripts/interop-v6-openpgp.sh`.
 
 ## 6. Safe authorization checks
 

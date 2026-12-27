@@ -6,7 +6,7 @@ by **1.1.1** without changing that SQL contract, the lifecycle-aware,
 explicit-time overloads added by SQL version **2.2** in release **1.2.0**,
 the additive key-status introspection helper added by SQL version **2.3** in
 release **1.3.0**, and the unified RFC 9580 v6 behavior added by SQL version
-**2.4**: read-only V6 key inspection, lifecycle-aware V4/V6 signature
+**2.4** in release **1.4.0**: read-only V6 key inspection, lifecycle-aware V4/V6 signature
 verification, lifecycle-aware V4/V6 inline and detached signing (including
 protected V6 secret-key handling for signing), and unified V4/V6
 encryption/decryption (PKESK v6 + SEIPDv2, SKESK v6 and v4 Argon2 SKESK
@@ -456,8 +456,8 @@ selected from the key packet version:
 Frozen SQL `2.3` and earlier keep their V4-only wrappers and strict 40-hex
 anchors even after a shared-library upgrade. SQL 2.4 itself also provides
 unified V4/V6 verification, signing and encryption/decryption as described
-below. The full v6 plan, fixtures and status (Stage 6 release hardening
-remains deferred within SQL 2.4) are in
+below. The full v6 plan, fixtures and status (all stages complete in release
+1.4.0, including optional OpenPGP.js 6.3.3 interop) are in
 [rfc9580-v6.md](rfc9580-v6.md) and
 [tests/v6/README.md](../tests/v6/README.md).
 
@@ -507,13 +507,16 @@ Behavior:
   verification functions and reject V6 signatures/keys and 64-hex anchors even
   after the shared library is upgraded. SQL 2.4 itself includes unified V6
   signing and encryption/decryption plus Stage 5 protected-key
-  hardening/zeroization; Stage 6 release hardening remains deferred within SQL
-  2.4. V6 signature bytes are non-deterministic, so tests verify signatures and
-  fixed RFC/fixture vectors rather than comparing fresh raw signature bytes.
+  hardening/zeroization; Stage 6 release hardening is complete in release
+  1.4.0. V6 signature bytes are non-deterministic, so tests verify signatures
+  and fixed RFC/fixture vectors rather than comparing fresh raw signature
+  bytes.
 
 The committed deterministic V6 verification fixtures and RFC 9580 Appendix A.7
 vector are documented in [tests/v6/README.md](../tests/v6/README.md);
-optional third-party interop cross-checks remain a follow-up.
+optional third-party OpenPGP.js 6.3.3 interop cross-checks are run by
+`scripts/interop-v6-openpgp.sh` after `npm ci --prefix tests/v6/interop` (and
+in CI on PostgreSQL 19).
 
 ### Unified RFC 9580 v6 signing (2.4)
 
@@ -584,8 +587,9 @@ Behavior:
 The deterministic V6 signing fixtures (`ed448-x448-v6-protected` and
 `ed25519-x25519-v6-signsub-protected`, plus the existing protected,
 direct-key-only and signing-subkey keys) are documented in
-[tests/v6/README.md](../tests/v6/README.md); optional third-party
-interop cross-checks remain a follow-up.
+[tests/v6/README.md](../tests/v6/README.md); optional third-party OpenPGP.js
+6.3.3 interop cross-checks are run by `scripts/interop-v6-openpgp.sh` after
+`npm ci --prefix tests/v6/interop` (and in CI on PostgreSQL 19).
 
 ### Unified RFC 9580 v6 encryption and decryption (2.4)
 
@@ -705,12 +709,13 @@ for decryption). SQL 2.4 provides **unified V6 key inspection**, **unified
 V4/V6 lifecycle-aware signature verification**, **unified V4/V6 lifecycle-aware
 signing** (including protected V6 secret-key handling for signing) and
 **unified V4/V6 encryption/decryption** as Stages 1–4 of the extension-only v6
-plan, with Stage 5 protected-key hardening/zeroization complete, consolidated
-into one release surface; see
-[rfc9580-v6.md](rfc9580-v6.md) for the plan and
+plan, with Stage 5 protected-key hardening/zeroization and Stage 6 release
+hardening complete in release 1.4.0, consolidated into one release surface;
+see [rfc9580-v6.md](rfc9580-v6.md) for the plan and
 [tests/v6/README.md](../tests/v6/README.md) for the committed fixtures and RFC
-9580 Appendix A vectors. Future v6 work stays within SQL 2.4 and uses unified
-SQL names with no `_v6` suffix. Stage 6 release hardening remains deferred.
+9580 Appendix A vectors. Optional third-party OpenPGP.js 6.3.3 interop is run
+by `scripts/interop-v6-openpgp.sh`. V6 uses unified SQL names with no `_v6`
+suffix. Only post-quantum algorithms and PostgreSQL 20 remain on the roadmap.
 SHA-1 signatures are accepted **on verification only**
 for old V4 messages; signing with SHA-1 is rejected as an unsupported digest
 (`22023`).
@@ -1268,6 +1273,12 @@ Both directions are exercised:
   GnuPG, and `pgp_key_status` rows for the lifecycle fixtures. The script runs
   in CI on PostgreSQL 15–19.
 
+For RFC 9580 v6 interoperability, `scripts/interop-v6-openpgp.sh` drives the
+pinned OpenPGP.js 6.3.3 package from `tests/v6/interop/` in both directions
+(commit and RFC vectors, SQL 2.4 verification/signing/encryption/decryption
+and OpenPGP.js-generated protected/unprotected V6 keys on both curves); CI
+runs it on PostgreSQL 19 after `npm ci --prefix tests/v6/interop`.
+
 The keys and the commands used to regenerate the key corpus are documented in
 `tests/keys/README.md`.
 
@@ -1340,7 +1351,7 @@ remain ours, consistent with the existing PGP implementation.
 9. Additive SQL 2.3 key-status introspection (`pgp_key_status`), lifecycle
    hardening fixtures/tests and `key_status` fuzz target without changing
    frozen 2.0/2.1/2.2. **(released as v1.3.0 on 2026-12-20)**
-10. RFC 9580 v6 Stages 1–5 consolidated into unified SQL 2.4 (62 functions;
+10. RFC 9580 v6 Stages 1–6 consolidated into unified SQL 2.4 (62 functions;
     24 in-place rebinds in `pgcrypto--2.3--2.4.sql`; no `_v6` SQL family; no
     lifecycle-blind V6 API): unified V4/V6 `pgp_key_id`/`pgp_key_status` key
     inspection with V6 lifecycle/revocation handling; unified lifecycle-aware
@@ -1354,11 +1365,13 @@ remain ours, consistent with the existing PGP implementation.
     symmetric encryption stays byte-compatible V4; Stage 5 single V6 unlock,
     dropped password objects, zeroizing SQL password copies, shared
     Argon2/AEAD/S2K bounds validation and expanded Ed25519/Ed448
-    tampered-header/password-precedence tests; non-deterministic salted
-    signature tests, deterministic key/verification/signing/encrypted fixtures,
-    RFC 9580 Appendix A vectors, soak tests and unified fuzz coverage without
-    changing frozen SQL 2.0/2.1/2.2/2.3. **(complete; Stage 6 release
-    hardening remains deferred within SQL 2.4)**
+    tampered-header/password-precedence tests; Stage 6 full V4 differentials
+    on PostgreSQL 15–19, pinned optional OpenPGP.js 6.3.3 third-party interop
+    (`tests/v6/interop/`, `scripts/interop-v6-openpgp.sh`), and package
+    takeover/upgrade/removal verification; non-deterministic salted signature
+    tests, deterministic key/verification/signing/encrypted fixtures, RFC 9580
+    Appendix A vectors, soak tests and unified fuzz coverage without changing
+    frozen SQL 2.0/2.1/2.2/2.3. **(complete; released as v1.4.0)**
 
 Each slice updates this document if it changes a decision, and updates the
 checklist in `TODO.md`.

@@ -189,3 +189,24 @@ jobs:
         run: ./scripts/interop-pgp-sign.sh
         env:
           PG_CONFIG: /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
+
+      # Optional third-party RFC 9580 v6 interop with pinned OpenPGP.js 6.3.3.
+      # The SQL 2.4 surface is the same on every major, so one run on PG 19 is
+      # enough; the dependency is installed from package-lock.json.
+      - name: Install Node.js for OpenPGP.js v6 interop
+        if: matrix.pg == 19
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: tests/v6/interop/package-lock.json
+
+      - name: Install pinned OpenPGP.js v6 interop dependencies
+        if: matrix.pg == 19
+        run: npm ci --prefix tests/v6/interop --ignore-scripts --no-audit --no-fund
+
+      - name: Run optional OpenPGP.js v6 interoperability
+        if: matrix.pg == 19
+        run: ./scripts/interop-v6-openpgp.sh
+        env:
+          PG_CONFIG: /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config

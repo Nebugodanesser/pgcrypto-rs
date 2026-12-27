@@ -7,3 +7,4 @@ tests/pg_regress/results
 tests/pg_regress/regression.diffs
 tests/pg_regress/regression.out
 /dist/
+tests/v6/interop/node_modules/

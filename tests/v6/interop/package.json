@@ -1,0 +1,11 @@
+{
+  "name": "pgcrypto-v6-openpgp-interop",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Pinned OpenPGP.js RFC 9580 v6 interoperability checks for pgcrypto SQL 2.4",
+  "license": "MIT",
+  "dependencies": {
+    "openpgp": "6.3.3"
+  }
+}

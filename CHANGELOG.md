@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [1.4.0] - 2026-12-27
 
 ### RFC 9580 v6 unified API (SQL 2.4)
 
@@ -183,10 +183,25 @@
   fixtures. Updated install/upgrade/package/release checks, documentation and
   source maps for SQL `2.4` (preserving frozen `2.0`–`2.3` checks and rejecting
   V6 keys/64-hex anchors/encryption in frozen versions).
-- Stage 5 protected-key hardening/zeroization is included above; Stage 6 of
-  the v6 plan (release hardening) remains deferred and will stay within SQL
-  `2.4`; see `docs/rfc9580-v6.md`. Optional third-party interop cross-checks
-  remain a follow-up.
+- Stage 5 protected-key hardening/zeroization and Stage 6 release hardening
+  are complete in release `1.4.0`; see `docs/rfc9580-v6.md`. Stage 6 runs the
+  full V4 differential suites against contrib on PostgreSQL 15–19, adds the
+  optional pinned **OpenPGP.js `6.3.3`** third-party RFC 9580 v6 interop
+  harness (`tests/v6/interop/package.json`, committed `package-lock.json`,
+  `tests/v6/interop/openpgp-interop.mjs` and
+  `scripts/interop-v6-openpgp.sh`; dependencies are installed only with
+  `npm ci --prefix tests/v6/interop`, never vendored, linked or packaged, and
+  CI runs the check on PostgreSQL 19), and verifies real `.deb`/`.rpm` package
+  takeover, direct upgrades from frozen SQL versions and clean removal. The
+  interop check covers bidirectional key parsing/status, signatures,
+  protected/unprotected Ed25519+X25519 and Ed448+X448 keys, PKESK v6 +
+  SEIPDv2 EAX/OCB/GCM, SKESK v6/v4, frozen-V4 symmetric ciphertexts and RFC
+  9580 Appendix A.3/A.4/A.7/A.8–A.11 vectors. Fixed the `pub_decrypt_v6`
+  fuzz-target regression (run `52093383148`) by dearmoring CRC-less RFC A.4
+  vectors through rPGP in `pgcrypto::fuzz::armor_decode` while keeping frozen
+  contrib-compatible SQL `dearmor()` CRC-less rejection. The project/package
+  version is now `1.4.0`; extension SQL remains `2.4`. Only post-quantum
+  algorithms and PostgreSQL 20 remain on the roadmap.
 
 ### Testing, packages and documentation
 
@@ -221,6 +236,12 @@
   `pgp_key_status()` interpretation, unified v6 key ID inspection, verification
   and signing and safe authorization checks; linked it from `README.md`,
   `docs/signing.md` and `CONTRIBUTING.md`.
+- Added optional third-party RFC 9580 v6 interoperability with pinned
+  OpenPGP.js `6.3.3` (`tests/v6/interop/`, `scripts/interop-v6-openpgp.sh`,
+  Node 22 setup and `npm ci` in CI on PostgreSQL 19); documented it in
+  `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `docs/signing.md`,
+  `docs/rfc9580-v6.md`, `tests/v6/README.md` and `TODO.md`. OpenPGP.js remains
+  a test-only dependency and is not shipped in the extension or packages.
 
 ## [1.3.0] - 2026-12-20
 
@@ -636,6 +657,7 @@ package version / project release is `1.0.0`.
 - No OpenSSL means no FIPS mode; `fips_mode()` always returns `false`.
 - PostgreSQL 20 support waits for pgrx to support that major version.
 
+[1.4.0]: https://github.com/Nebugodanesser/pgcrypto-rs/releases/tag/v1.4.0
 [1.3.0]: https://github.com/Nebugodanesser/pgcrypto-rs/releases/tag/v1.3.0
 [1.2.0]: https://github.com/Nebugodanesser/pgcrypto-rs/releases/tag/v1.2.0
 [1.1.1]: https://github.com/Nebugodanesser/pgcrypto-rs/releases/tag/v1.1.1

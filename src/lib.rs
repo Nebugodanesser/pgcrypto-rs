@@ -132,8 +132,15 @@ pub mod fuzz {
         let _ = crate::armor::extract_headers(data);
     }
 
+    /// Decode a fixture armor block with rPGP's reader. Unlike the frozen
+    /// contrib-compatible `dearmor()` SQL function, this accepts the CRC-less
+    /// blocks in RFC 9580 Appendix A (for example A.4), which fuzz targets
+    /// include only to obtain the raw key bytes.
     pub fn armor_decode(data: &[u8]) -> Option<Vec<u8>> {
-        crate::armor::decode(data)
+        let mut dearmor = ::pgp::armor::Dearmor::new(data);
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut dearmor, &mut bytes).ok()?;
+        Some(bytes)
     }
 }
 

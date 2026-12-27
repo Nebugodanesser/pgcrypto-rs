@@ -1,6 +1,6 @@
 # RFC 9580 v6 test fixtures
 
-Stages 0–5 of the v6 plan (`docs/rfc9580-v6.md`), consolidated into the
+Stages 0–6 of the v6 plan (`docs/rfc9580-v6.md`), consolidated into the
 unified SQL 2.4 API, use two independent fixture sets:
 
 - `generated/` — deterministic keys, detached signatures, inline-signed
@@ -19,8 +19,8 @@ detached signatures, its unified lifecycle-aware `pgp_sign*` /
 `pgp_sign_detached*` overloads sign with V6 protected/unprotected Ed25519 and
 Ed448 keys, direct-key-only keys and signing subkeys, and its unified
 `pgp_pub_encrypt*`/`pgp_pub_decrypt*` overloads encrypt/decrypt V6 PKESK v6 +
-SEIPDv2 messages; unit, `pg_test`, upgrade/package/release and fuzz coverage
-all consume these fixtures. The
+SEIPDv2 messages; unit, `pg_test`, upgrade/package/release, optional
+OpenPGP.js interop and fuzz coverage all consume these fixtures. The
 committed fixture bytes are the test corpus; regeneration is deterministic but
 should be checked with the commands below. Because RFC 9580 V6 signatures are
 salted, signature fixture bytes are reproducible only because the generator
@@ -181,6 +181,17 @@ python3 tools/v6-fixtures/extract_rfc9580.py /path/to/rfc9580.txt tests/v6/rfc95
 
 These fixtures are generated with pinned rPGP `0.22.1` and supplemented by the
 published RFC 9580 vectors (including the Appendix A.7 inline-signed message
-and A.8–A.12 PKESK/SKESK/SEIPDv2/Argon2 vectors). Optional third-party interop
-cross-checks remain a follow-up. GnuPG implements LibrePGP v5 rather than
-RFC 9580 v6 and is not a v6 interop target.
+and A.8–A.12 PKESK/SKESK/SEIPDv2/Argon2 vectors). Optional third-party
+interop is implemented with pinned **OpenPGP.js `6.3.3`** in
+`tests/v6/interop/` (`package.json`, `package-lock.json`,
+`openpgp-interop.mjs`) and run by `scripts/interop-v6-openpgp.sh` after
+`npm ci --prefix tests/v6/interop`. It checks both directions: OpenPGP.js
+parses the committed V6/RFC keys and verifies/decrypts SQL 2.4 signatures and
+ciphertexts, while SQL 2.4 validates/uses OpenPGP.js-generated
+unprotected/protected Ed25519/X25519 and Ed448/X448 AEAD V6 keys, verifies
+OpenPGP.js signatures, decrypts its PKESK v6/SEIPDv2 (EAX/OCB/GCM) and
+SKESK v4/v6 ciphertexts, and cross-checks RFC 9580 Appendix A.3, A.4, A.7 and
+A.8–A.11 vectors. The dependency is installed only for this optional test (and
+in CI on PostgreSQL 19); it is not vendored, linked, or shipped in packages.
+GnuPG implements LibrePGP v5 rather than RFC 9580 v6 and is not a v6 interop
+target.

@@ -179,8 +179,8 @@ a superuser, read the server memory or the WAL can read keys and plaintext.
   same explicit-time lifecycle, trust-anchor and fail-closed
   revoked/designated-revoker/foreign-revocation policy as V4. V6 signing is
   part of the same SQL 2.4 surface; Stage 5 protected-key hardening/zeroization
-  is complete, while Stage 6 release hardening remains deferred within SQL 2.4
-  using unified SQL names with no `_v6` suffix.
+  and Stage 6 release hardening are complete in release 1.4.0 using unified
+  SQL names with no `_v6` suffix.
 - **V6 signing is unified and lifecycle-aware, including protected keys, in SQL
   2.4.** SQL 2.4 rebinds the four lifecycle-aware signing overloads to unified
   V4/V6 wrappers; there is no lifecycle-blind V6 signing API and frozen SQL
@@ -343,6 +343,14 @@ suite and in `scripts/differential-pgp.sh`.
     build used here, but the advisory is ignored only until rPGP can update.
   These residuals are part of the threat model above; do not assume upstream
   constant-time guarantees cover them.
+- Optional third-party RFC 9580 v6 interoperability tests live in
+  `tests/v6/interop/` and use pinned **OpenPGP.js 6.3.3** with its lockfile.
+  They are installed only via `npm ci --prefix tests/v6/interop` when
+  `scripts/interop-v6-openpgp.sh` or CI runs them, are not part of the Cargo
+  dependency graph, are not linked into `pgcrypto.so`, and are not included in
+  the extension or shipped packages. They only exercise both directions
+  against committed/RFC vectors and freshly generated protected/unprotected
+  V6 keys; GnuPG implements LibrePGP v5 rather than RFC 9580 v6.
 - `fuzz/` contains `cargo-fuzz`/libFuzzer targets for the signed-message
   verification parser (`verify_message`), detached-signature parsing and
   verification (`detached_signature`) — both also exercising unified SQL 2.4
@@ -372,7 +380,9 @@ suite and in `scripts/differential-pgp.sh`.
   pulling in a second cryptography stack. RFC 9580 v6 key inspection,
   verification, signing (including protected V6 secret-key handling for
   signing), V6 encryption/decryption and protected-key hardening/zeroization
-  are Stages 1–5 of the plan in
+  are covered by Stages 1–5 of the plan in
   [docs/rfc9580-v6.md](docs/rfc9580-v6.md), consolidated into the unified SQL
-  2.4 API; Stage 6 release hardening remains deferred and will also stay
-  within SQL 2.4, and post-quantum algorithms are out of scope.
+  2.4 API; Stage 6 release hardening (full V4 differentials on PostgreSQL
+  15–19, pinned optional OpenPGP.js 6.3.3 interop and package
+  takeover/upgrade/removal tests) is complete in release 1.4.0. Only
+  post-quantum algorithms and PostgreSQL 20 remain on the roadmap.

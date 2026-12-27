@@ -17,9 +17,10 @@ including modern hash names and elliptic curves.
 > detached signatures. Release **1.1.1** is a security fix that validates key
 > bindings before using any key. Release **1.2.0** adds SQL version **2.2**:
 > explicit-time, explicit-trust-anchor lifecycle overloads for expiration,
-> revocation and caller-supplied trust policy. Release **1.3.0** adds SQL
+> revocation and caller-supplied trust policy. Release **1.3.0** added SQL
 > version **2.3**: the additive `pgp_key_status` key-status/introspection
-> helper. SQL version **2.4** keeps the 62-function catalogue and upgrades
+> helper. Release **1.4.0** ships SQL version **2.4**, which keeps the
+> 62-function catalogue and upgrades
 > key inspection, signature verification, signing and encryption/decryption in
 > place for unified V4/V6 RFC 9580 support: `pgp_key_id` and `pgp_key_status`
 > detect V4 or V6 key blocks automatically (including 64-hex V6 fingerprints
@@ -44,7 +45,7 @@ including modern hash names and elliptic curves.
 
 ## Status
 
-Current package release: **1.3.0**. The default extension SQL version in
+Current package release: **1.4.0**. The default extension SQL version in
 this tree is **2.4** (the contrib-compatible `2.0` surface, the frozen 2.1
 OpenPGP signing API, the frozen 2.2 lifecycle-aware overloads with explicit
 time and trust anchors, the frozen 2.3 key-status introspection helper, and
@@ -208,11 +209,12 @@ Signing supports RSA PKCS#1 v1.5 (2048/3072/4096-bit keys), Ed25519 and ECDSA
 over NIST P-256/P-384/P-521, with SHA-256/SHA-384/SHA-512 subject to the curve
 minimums. DSA keys and SHA-1 signatures are accepted on **verification only**
 for legacy OpenPGP data; signing rejects them. Brainpool curves and post-quantum
-algorithms are out of scope for 1.x. RFC 9580 v6 keys get unified inspection,
-lifecycle-aware signature verification, lifecycle-aware signing and unified
-public-key/symmetric decryption in SQL 2.4 below; Stage 5 protected-key
-hardening/zeroization is complete, and Stage 6 release hardening remains
-deferred within SQL 2.4.
+algorithms are out of scope for 1.x. RFC 9580 v6 keys are supported in SQL 2.4
+below with unified key inspection, lifecycle-aware signature verification,
+lifecycle-aware signing and unified public-key/symmetric decryption; Stage 5
+protected-key hardening/zeroization and Stage 6 release hardening are
+complete in release 1.4.0, including optional third-party OpenPGP.js 6.3.3
+interoperability checks.
 
 Signing key selection prefers a signing-capable primary key and otherwise uses
 the single signing subkey; public-only keys, keys with no signing capability,
@@ -233,8 +235,14 @@ key expiration, revocation and owner trust are not evaluated; the SQL 2.2
 overloads add that policy. GnuPG interoperability in both directions, including
 `gpg --detach-sign` and `gpg --verify sig data`, is covered by
 `scripts/interop-pgp-sign.sh` and the committed fixtures in `tests/signed/`
-and `tests/detached/`; see [SECURITY.md](SECURITY.md) for the zeroization,
-fuzzing and dependency-policy notes.
+and `tests/detached/`. Optional third-party RFC 9580 v6 interoperability with
+pinned OpenPGP.js 6.3.3 is covered by `scripts/interop-v6-openpgp.sh` after
+`npm ci --prefix tests/v6/interop`; it tests bidirectional signatures,
+encryption/decryption, protected/unprotected Ed25519/Ed448 keys, PKESK v6 +
+SEIPDv2 (EAX/OCB/GCM), SKESK v6/v4 and RFC 9580 Appendix A vectors. Node/npm
+and OpenPGP.js are only test-time dependencies, never extension or package
+dependencies. See [SECURITY.md](SECURITY.md) for the zeroization, fuzzing and
+dependency-policy notes.
 
 ### Lifecycle-aware signing and verification (SQL 2.2, extension-only)
 
@@ -464,11 +472,13 @@ matching parser, trust-anchor width and signature rules, as part of the
   non-deterministic (random salts), so tests verify fixed vectors and
   signatures rather than comparing fresh raw signature bytes. SQL 2.4 also
   provides unified V6 signing and encryption/decryption, with Stage 5
-  protected-key hardening/zeroization complete; Stage 6 release hardening
-  remains deferred within SQL 2.4. Deterministic fixtures add 14 detached
+  protected-key hardening/zeroization and Stage 6 release hardening complete
+  in release 1.4.0. Deterministic fixtures add 14 detached
   V6 signatures, 7 inline-signed messages and 6 encrypted V6 messages under
   `tests/v6/generated/`, alongside the RFC 9580 Appendix A.7–A.12 vectors;
-  see [tests/v6/README.md](tests/v6/README.md).
+  optional third-party OpenPGP.js 6.3.3 interop is exercised by
+  `scripts/interop-v6-openpgp.sh`. See
+  [tests/v6/README.md](tests/v6/README.md).
 
 ### RFC 9580 v6 signing (SQL 2.4, extension-only)
 
@@ -789,10 +799,10 @@ differential script.
 ## Compatibility
 
 - PostgreSQL 15, 16, 17, 18 and 19.
-- Extension version `2.4` by default in this tree (`1.3.0` packages shipped
-  `2.3`), with the frozen `2.0`, `2.1`, `2.2` and `2.3` scripts still
-  installable and upgrade paths from the contrib versions `1.3` and `1.4` as
-  well as from `2.0`, `2.1`, `2.2` and `2.3`.
+- Extension version `2.4` by default in this tree (`1.4.0` packages ship
+  `2.4`; `1.3.0` packages shipped `2.3`), with the frozen `2.0`, `2.1`, `2.2`
+  and `2.3` scripts still installable and upgrade paths from the contrib
+  versions `1.3` and `1.4` as well as from `2.0`, `2.1`, `2.2` and `2.3`.
 - Function catalog attributes (volatility, strictness, parallel safety) follow
   contrib unless a difference is documented.
 - `pgcrypto.builtin_crypto_enabled` (`on`/`off`/`fips`, `SUSET`) is present
@@ -868,25 +878,23 @@ supported target.
 - **`bp512` crate** (`elliptic-curves#1914`): no pure-Rust brainpool-512
   provider is used by the stack; tracked together with the rPGP blocker and
   not needed for M1.
-- **RFC 9580 v6 keys** (X25519, X448, Ed25519, Ed448), Brainpool curves and
-  post-quantum algorithms: the frozen SQL 2.1–2.3 signing API operates on V4
-  keys and NIST/Ed25519 curves. SQL 2.4 upgrades `pgp_key_id` and
-  `pgp_key_status` in place for unified V6 key inspection, upgrades the
-  lifecycle-aware `pgp_verify*` overloads to verify V4/V6 signed messages and
-  detached signatures, upgrades the lifecycle-aware `pgp_sign*` /
-  `pgp_sign_detached*` overloads to sign with V4/V6 keys (including protected
-  V6 secret keys, direct-key-only keys and signing subkeys), and upgrades the
-  encryption/decryption overloads for V4/V6 public-key PKESK v6 + SEIPDv2 and
-  symmetric SKESK v6/v4-Argon2 decryption while keeping V4 symmetric
-  encryption byte-compatible, as Stages 1–4 of the additive, extension-only
-  plan in [docs/rfc9580-v6.md](docs/rfc9580-v6.md) without changing any frozen
-  SQL contract. Stage 5 adds protected-key hardening/zeroization (single V6
-  unlock per signing/decryption call, zeroizing SQL password copies and shared
-  Argon2/AEAD/S2K bounds validation); Stage 6 release hardening remains
-  deferred within SQL 2.4. Deterministic fixtures and RFC 9580 Appendix A
-  vectors live in
-  [tests/v6/](tests/v6/README.md). GnuPG follows LibrePGP v5 rather than RFC
-  9580 v6, so v6 interop is limited to rPGP/OpenPGP.js and optional third-party implementations.
+- **RFC 9580 v6 keys** (X25519, X448, Ed25519, Ed448) are supported through
+  the unified SQL 2.4 API in release 1.4.0: `pgp_key_id`/`pgp_key_status` key
+  inspection, lifecycle-aware `pgp_verify*` verification, lifecycle-aware
+  `pgp_sign*`/`pgp_sign_detached*` signing (protected/unprotected keys,
+  direct-key-only keys and signing subkeys), V6 PKESK v6 + SEIPDv2
+  public-key encryption/decryption, and V6 SKESK/v4-Argon2 symmetric
+  decryption while frozen V4 symmetric encryption remains byte-compatible.
+  Protected-key hardening/zeroization (Stage 5) and release hardening
+  (Stage 6: full V4 differentials on PostgreSQL 15–19, pinned optional
+  OpenPGP.js 6.3.3 interop and package takeover/upgrade/removal tests) are
+  complete in 1.4.0 without changing any frozen SQL contract; the plan is in
+  [docs/rfc9580-v6.md](docs/rfc9580-v6.md). Deterministic fixtures and RFC
+  9580 Appendix A vectors live in [tests/v6/](tests/v6/README.md). GnuPG
+  follows LibrePGP v5 rather than RFC 9580 v6, so v6 interop is verified with
+  rPGP/OpenPGP.js and optional third-party implementations. Only
+  post-quantum algorithms (RFC 9980 and related drafts) remain out of scope
+  for 1.x.
 - **FIPS mode**: impossible by design without OpenSSL. `fips_mode()` returns
   `false` and the `fips` GUC setting behaves like `on`; this is documented
   behaviour rather than a bug.
@@ -934,21 +942,22 @@ and a release build with fat LTO:
 
 ```sh
 scripts/package.sh --pg-config /usr/lib/postgresql/19/bin/pg_config
-# dist/postgresql-19-pgcrypto_1.3.0_amd64.deb
-# dist/pgcrypto_19-1.3.0-1.x86_64.rpm
+# dist/postgresql-19-pgcrypto_1.4.0_amd64.deb
+# dist/pgcrypto_19-1.4.0-1.x86_64.rpm
 ```
 
-The `v1.3.0` GitHub release ships a `.deb` and an `.rpm` for **every**
+The `v1.4.0` GitHub release ships a `.deb` and an `.rpm` for **every**
 supported major version (PostgreSQL 15, 16, 17, 18 and 19), built on
 Ubuntu 22.04 x86_64 against the PGDG server headers, plus `SHA256SUMS`.
 Packages built from this tree contain the pgrx-generated PostgreSQL extension
 SQL version `2.4` together with the frozen `2.3`, `2.2`, `2.1`, `2.0`, `1.4`
 and `1.3` scripts and all upgrade scripts through `2.3 -> 2.4`; the published
 `v1.3.0` packages contained SQL version `2.3`. No frozen `2.4` base script is
-shipped. The `v1.2.0` release added the SQL `2.2`
-lifecycle/trust API, `v1.1.1` was a key-binding security fix for SQL `2.1`,
-`v1.1.0` introduced the SQL `2.1` signing API, and `v1.0.1` contains SQL
-version `2.0`. For another
+shipped. The `v1.4.0` release delivers unified V4/V6 RFC 9580 support in SQL
+`2.4` and completes the v6 plan; `v1.3.0` added SQL `2.3` key-status
+introspection, `v1.2.0` added the SQL `2.2` lifecycle/trust API, `v1.1.1`
+was a key-binding security fix for SQL `2.1`, `v1.1.0` introduced the SQL
+`2.1` signing API, and `v1.0.1` contains SQL version `2.0`. For another
 architecture or distribution, rebuild with `scripts/package.sh` on the target
 (or in a matching container), because the binaries are not portable across
 older glibc versions.
@@ -971,8 +980,9 @@ upgrade with lifecycle verification and v6 inspection/verification/signing
 checks (including frozen `2.3` rejecting V6 before `2.4` succeeds), writes
 `dist/SHA256SUMS`, and uploads all ten
 packages and the checksum file to the GitHub release (creating it with
-generated notes if the tag has none yet). The `v1.0.1`, `v1.1.0`, `v1.1.1`, `v1.2.0` and
-`v1.3.0` assets were built and published by this workflow. The
+generated notes if the tag has none yet). The `v1.0.1`, `v1.1.0`, `v1.1.1`,
+`v1.2.0`, `v1.3.0` and `v1.4.0` assets were built and published by this
+workflow. The
 earlier `v1.0.0` assets were produced with `scripts/package.sh` before it
 existed; the workflow itself was first verified end-to-end with a manual
 dispatch (ten packages and checksums).
@@ -984,7 +994,7 @@ installation and a throwaway PostgreSQL cluster):
 ```sh
 PGCRYPTO_CONTRIB_ROOT=/path/to/distro-contrib \
   scripts/test-package-upgrade.sh \
-    --package dist/postgresql-19-pgcrypto_1.3.0_amd64.deb \
+    --package dist/postgresql-19-pgcrypto_1.4.0_amd64.deb \
     --pg-config /usr/lib/postgresql/19/bin/pg_config --remove
 ```
 
@@ -1009,23 +1019,23 @@ in `Cargo.toml`:
   `Replaces: postgresql-<major>` lets the package take over the contrib
   `pgcrypto` files from the server package; other contrib extensions are not
   touched.
-- RPM/PGDG layout: `pgcrypto_<major>-1.3.0-1`, depending on
+- RPM/PGDG layout: `pgcrypto_<major>-1.4.0-1`, depending on
   `postgresql<major>-server`, installing under `/usr/pgsql-<major>/lib` and
   `/usr/pgsql-<major>/share/extension`. If `postgresql<major>-contrib` is
   installed it owns the same `pgcrypto` files; remove it or install with
   `rpm --replacefiles` when switching that one extension.
 
-Release `1.3.0` is the project / package version (no new release has been
-made for SQL `2.4` yet); the extension SQL version in packages built from
-this tree is `2.4`, which upgrades key inspection, the four lifecycle-aware
-`pgp_verify*` overloads and the four lifecycle-aware `pgp_sign*` /
-`pgp_sign_detached*` overloads in place for unified V4/V6 inspection,
-verification and signing (including protected V6 secret-key handling; still 62
-functions) in the extension-only OpenPGP API. Published `1.3.0` packages
-contained SQL `2.3` with strict-V4 `pgp_key_status`; the frozen 2.3, 2.2, 2.1
-and 2.0 APIs remain available via `VERSION '2.3'` / `'2.2'` / `'2.1'` /
-`'2.0'`; 2.2 packages were
-released as 1.2.x, 2.0 packages as 1.0.x and 2.1 packages as 1.1.x. Packages are unsigned
+Release `1.4.0` is the project / package version and delivers the complete
+unified V4/V6 SQL `2.4` surface: 62 functions, 24 in-place rebinds, key
+inspection, lifecycle-aware verification and signing (including protected V6
+secret-key handling), unified V4/V6 encryption/decryption, protected-key
+hardening/zeroization and Stage 6 release hardening (differentials,
+OpenPGP.js 6.3.3 interop, package takeover/upgrade/removal). Published `1.3.0`
+packages contained SQL `2.3` with strict-V4 `pgp_key_status`; the frozen 2.3,
+2.2, 2.1 and 2.0 APIs remain available via `VERSION '2.3'` / `'2.2'` /
+`'2.1'` / `'2.0'`; 2.2 packages were released as 1.2.x, 2.0 packages as 1.0.x
+and 2.1 packages as 1.1.x. Post-quantum algorithms and PostgreSQL 20 remain
+the only future roadmap items. Packages are unsigned
 and are built for the host's architecture and libc, so for a distribution
 release run `scripts/package.sh` on the target distribution (or a matching
 container). The RPM layout follows the PGDG `/usr/pgsql-<major>` convention.

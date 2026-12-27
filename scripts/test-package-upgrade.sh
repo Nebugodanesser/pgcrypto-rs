@@ -130,6 +130,30 @@ fail() {
     exit 1
 }
 
+dearmor_to_file() { # source.asc destination.bin
+    python3 - "$1" "$2" <<'PYARMOR'
+from pathlib import Path
+import base64
+import sys
+
+body = []
+in_payload = False
+for line in Path(sys.argv[1]).read_text().splitlines():
+    if line.startswith("-----BEGIN"):
+        continue
+    if line.startswith("-----END"):
+        break
+    if not in_payload:
+        if not line.strip():
+            in_payload = True
+        continue
+    if line.startswith("="):
+        continue
+    body.append(line.strip())
+Path(sys.argv[2]).write_bytes(base64.b64decode("".join(body)))
+PYARMOR
+}
+
 package_name=
 package_version=
 package_files=()
@@ -268,11 +292,9 @@ for fixture in \
         fail "missing test fixture $root/tests/v6/generated/$fixture"
     cp "$root/tests/v6/generated/$fixture" "$fixtures/$fixture"
 done
-for fixture in rfc9580-a9-eax.asc; do
-    [[ -f $root/tests/v6/rfc9580/$fixture ]] ||
-        fail "missing test fixture $root/tests/v6/rfc9580/$fixture"
-    cp "$root/tests/v6/rfc9580/$fixture" "$fixtures/$fixture"
-done
+rfc9580_a9=$root/tests/v6/rfc9580/rfc9580-a9-eax.asc
+[[ -f $rfc9580_a9 ]] || fail "missing test fixture $rfc9580_a9"
+dearmor_to_file "$rfc9580_a9" "$fixtures/rfc9580-a9-eax.msg"
 if [[ $EUID -eq 0 ]]; then
     chown -R postgres:postgres "$tmp"
 fi
@@ -668,6 +690,7 @@ DECLARE
     verified bytea;
     is_trusted boolean;
     is_valid boolean;
+    all_valid_status boolean;
     status text;
     can_sign boolean;
     signed bytea;
@@ -726,13 +749,13 @@ BEGIN
 
     SELECT count(*), max(CASE WHEN NOT s.is_subkey THEN s.fingerprint END),
            bool_and(s.valid), bool_and(s.status = 'valid'), bool_and(s.trusted)
-      INTO functions, version, is_valid, status, is_trusted
+      INTO functions, version, is_valid, all_valid_status, is_trusted
       FROM pgp_key_status(
           pg_read_binary_file(current_setting('app.fixture_root') || '/ed25519-x25519-v6.pub.gpg'),
           timestamptz '2026-01-01 00:00:00+00',
           ARRAY['D5DE8F51FE9FFD829FFA436F008FE0A8C0B0528E670FECDCB5F1C9B67BE9324D']) s;
     IF functions <> 2 OR version <> 'D5DE8F51FE9FFD829FFA436F008FE0A8C0B0528E670FECDCB5F1C9B67BE9324D'
-        OR NOT is_valid OR status <> 'valid' OR NOT is_trusted THEN
+        OR NOT is_valid OR NOT all_valid_status OR NOT is_trusted THEN
         RAISE EXCEPTION 'packaged pgp_key_status returned unexpected rows';
     END IF;
 
@@ -826,8 +849,8 @@ BEGIN
         RAISE EXCEPTION 'packaged unified V6 public-key encryption round-trip failed';
     END IF;
     IF pgp_sym_decrypt_bytea(
-        dearmor(convert_from(pg_read_binary_file(current_setting('app.fixture_root') ||
-            '/rfc9580-a9-eax.asc'), 'UTF8')), 'password') <> hello THEN
+        pg_read_binary_file(current_setting('app.fixture_root') ||
+            '/rfc9580-a9-eax.msg'), 'password') <> hello THEN
         RAISE EXCEPTION 'packaged unified RFC 9580 A.9 symmetric decrypt failed';
     END IF;
     ct := pgp_sym_encrypt_bytea(payload, 'package-v4-pw');
@@ -958,14 +981,15 @@ DECLARE
     sym_decrypt_src text;
     sym_encrypt_src text;
     unified_functions integer;
+    expected_unified_functions integer := CASE WHEN expect_unified THEN 24 ELSE 0 END;
     expected_id text := CASE WHEN expect_unified
         THEN 'pgp_key_id_unified_wrapper' ELSE 'pgp_key_id_wrapper' END;
     expected_status text := CASE WHEN expect_unified
         THEN 'pgp_key_status_unified_wrapper' ELSE 'pgp_key_status_wrapper' END;
-    expected_verify text := CASE WHEN expected_unified
+    expected_verify text := CASE WHEN expect_unified
         THEN 'pgp_verify_bytea_unified_at_wrapper'
         ELSE 'pgp_verify_bytea_at_wrapper' END;
-    expected_sign text := CASE WHEN expected_unified
+    expected_sign text := CASE WHEN expect_unified
         THEN 'pgp_sign_bytea_unified_at_wrapper'
         ELSE 'pgp_sign_bytea_at_wrapper' END;
     expected_pub_encrypt text := CASE WHEN expect_unified
@@ -1112,10 +1136,9 @@ BEGIN
       AND d.deptype = 'e'
       AND p.pronamespace = (SELECT extnamespace FROM pg_extension WHERE extname = 'pgcrypto')
       AND p.prosrc LIKE '%unified%';
-    IF unified_functions <> CASE WHEN expect_unified THEN 24 ELSE 0 END THEN
+    IF unified_functions <> expected_unified_functions THEN
         RAISE EXCEPTION 'SQL % has % unified bindings, expected %',
-            expected_version, unified_functions,
-            CASE WHEN expect_unified THEN 24 ELSE 0 END;
+            expected_version, unified_functions, expected_unified_functions;
     END IF;
 
     IF expected_key_status THEN
@@ -1133,7 +1156,7 @@ BEGIN
         END IF;
     END IF;
 
-    IF expected_version <> '2.1' THEN
+    IF expected_version IN ('2.2', '2.3', '2.4') THEN
         SELECT p.prosrc INTO verify_src
         FROM pg_proc p
         JOIN pg_depend d ON d.objid = p.oid AND d.classid = 'pg_proc'::regclass
@@ -1217,19 +1240,21 @@ BEGIN
     -- Frozen V4 verification stays in force through SQL 2.3; SQL 2.4
     -- switches the lifecycle-aware overloads to unified V4/V6 verification.
     IF NOT expect_unified THEN
-        BEGIN
-            PERFORM pgp_verify_bytea(
-                pg_read_binary_file(current_setting('app.fixture_root') || '/signed-ed25519-v6.msg'),
-                pg_read_binary_file(current_setting('app.fixture_root') || '/ed25519-x25519-v6.pub.gpg'));
-            RAISE EXCEPTION 'frozen pgp_verify_bytea accepted a V6 key';
-        EXCEPTION WHEN OTHERS THEN
-            GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT, state = RETURNED_SQLSTATE;
-            IF state <> '39000' OR msg <> 'Corrupt key packet' THEN
-                RAISE EXCEPTION 'unexpected frozen V6 verification error at SQL %: % %',
-                    expected_version, state, msg;
-            END IF;
-        END;
-        IF expected_version <> '2.1' THEN
+        IF expected_version IN ('2.1', '2.2', '2.3') THEN
+            BEGIN
+                PERFORM pgp_verify_bytea(
+                    pg_read_binary_file(current_setting('app.fixture_root') || '/signed-ed25519-v6.msg'),
+                    pg_read_binary_file(current_setting('app.fixture_root') || '/ed25519-x25519-v6.pub.gpg'));
+                RAISE EXCEPTION 'frozen pgp_verify_bytea accepted a V6 key';
+            EXCEPTION WHEN OTHERS THEN
+                GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT, state = RETURNED_SQLSTATE;
+                IF state <> '39000' OR msg <> 'Corrupt key packet' THEN
+                    RAISE EXCEPTION 'unexpected frozen V6 verification error at SQL %: % %',
+                        expected_version, state, msg;
+                END IF;
+            END;
+        END IF;
+        IF expected_version IN ('2.2', '2.3') THEN
             BEGIN
                 PERFORM pgp_verify_bytea(
                     pg_read_binary_file(current_setting('app.fixture_root') || '/lifecycle-control.bin'),
@@ -1381,9 +1406,8 @@ BEGIN
         END;
         BEGIN
             PERFORM pgp_sym_decrypt_bytea(
-                dearmor(convert_from(pg_read_binary_file(
-                    current_setting('app.fixture_root') || '/rfc9580-a9-eax.asc'),
-                    'UTF8')),
+                pg_read_binary_file(current_setting('app.fixture_root') ||
+                    '/rfc9580-a9-eax.msg'),
                 'password');
             RAISE EXCEPTION 'frozen pgp_sym_decrypt_bytea accepted a V6 SKESK message';
         EXCEPTION WHEN OTHERS THEN
@@ -1429,8 +1453,8 @@ BEGIN
             RAISE EXCEPTION 'unified V6 public-key encryption round-trip failed';
         END IF;
         IF pgp_sym_decrypt_bytea(
-            dearmor(convert_from(pg_read_binary_file(current_setting('app.fixture_root') ||
-                '/rfc9580-a9-eax.asc'), 'UTF8')), 'password') <> hello THEN
+            pg_read_binary_file(current_setting('app.fixture_root') ||
+                '/rfc9580-a9-eax.msg'), 'password') <> hello THEN
             RAISE EXCEPTION 'unified RFC 9580 A.9 symmetric decrypt failed';
         END IF;
         BEGIN

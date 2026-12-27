@@ -4,7 +4,8 @@ Target: drop-in `pgcrypto` replacement, MIT, pure Rust where possible, pgrx 0.20
 PostgreSQL 15–19, install/upgrade scripts `1.3`, `1.4`, `2.0`, `2.1`, `2.2`,
 `2.3`, `2.4` (frozen scripts through `2.3`; `2.4` is the pgrx-generated
 default and no separate frozen `2.4` base script is shipped).
-Current release: `1.4.0` uses SQL version `2.4` (62 functions), consolidating
+Current release: `1.4.1` is a patch refactoring release on the `1.4.0`
+feature surface, which uses SQL version `2.4` (62 functions), consolidating
 Stages 1–6 of the RFC 9580 v6 plan with release hardening complete:
 `2.3--2.4` rebinds `pgp_key_id` and `pgp_key_status` in place to
 unified V4/V6 wrappers for key inspection, rebinds the four lifecycle-aware
@@ -40,7 +41,8 @@ verification", "1.2.0 — expiration, revocation and trust policy" and
 
 ## Resume after a reboot / power loss (updated 2026-12-27)
 
-`v1.4.0` is the current release line (SQL `2.4`, 62 functions); `v1.3.0` (SQL
+`v1.4.1` is the current patch release on the `v1.4.0` line (SQL `2.4`, 62
+functions); `v1.3.0` (SQL
 `2.3`, 62 functions), `v1.2.0` (SQL `2.2`, 61 functions), `v1.1.1` (SQL `2.1`,
 53 functions) and the `v1.0.x` releases (SQL `2.0`, 37 functions) remain
 available and frozen. Release `1.4.0` completes Stages 1–6 of the RFC 9580 v6

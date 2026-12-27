@@ -45,7 +45,7 @@ including modern hash names and elliptic curves.
 
 ## Status
 
-Current package release: **1.4.0**. The default extension SQL version in
+Current package release: **1.4.1**. The default extension SQL version in
 this tree is **2.4** (the contrib-compatible `2.0` surface, the frozen 2.1
 OpenPGP signing API, the frozen 2.2 lifecycle-aware overloads with explicit
 time and trust anchors, the frozen 2.3 key-status introspection helper, and
@@ -799,7 +799,7 @@ differential script.
 ## Compatibility
 
 - PostgreSQL 15, 16, 17, 18 and 19.
-- Extension version `2.4` by default in this tree (`1.4.0` packages ship
+- Extension version `2.4` by default in this tree (`1.4.x` packages ship
   `2.4`; `1.3.0` packages shipped `2.3`), with the frozen `2.0`, `2.1`, `2.2`
   and `2.3` scripts still installable and upgrade paths from the contrib
   versions `1.3` and `1.4` as well as from `2.0`, `2.1`, `2.2` and `2.3`.
@@ -942,19 +942,19 @@ and a release build with fat LTO:
 
 ```sh
 scripts/package.sh --pg-config /usr/lib/postgresql/19/bin/pg_config
-# dist/postgresql-19-pgcrypto_1.4.0_amd64.deb
-# dist/pgcrypto_19-1.4.0-1.x86_64.rpm
+# dist/postgresql-19-pgcrypto_1.4.1_amd64.deb
+# dist/pgcrypto_19-1.4.1-1.x86_64.rpm
 ```
 
-The `v1.4.0` GitHub release ships a `.deb` and an `.rpm` for **every**
+The `v1.4.1` GitHub release ships a `.deb` and an `.rpm` for **every**
 supported major version (PostgreSQL 15, 16, 17, 18 and 19), built on
 Ubuntu 22.04 x86_64 against the PGDG server headers, plus `SHA256SUMS`.
 Packages built from this tree contain the pgrx-generated PostgreSQL extension
 SQL version `2.4` together with the frozen `2.3`, `2.2`, `2.1`, `2.0`, `1.4`
 and `1.3` scripts and all upgrade scripts through `2.3 -> 2.4`; the published
 `v1.3.0` packages contained SQL version `2.3`. No frozen `2.4` base script is
-shipped. The `v1.4.0` release delivers unified V4/V6 RFC 9580 support in SQL
-`2.4` and completes the v6 plan; `v1.3.0` added SQL `2.3` key-status
+shipped. The `v1.4.1` patch release preserves the unified V4/V6 RFC 9580
+SQL `2.4` surface delivered in `v1.4.0`; `v1.3.0` added SQL `2.3` key-status
 introspection, `v1.2.0` added the SQL `2.2` lifecycle/trust API, `v1.1.1`
 was a key-binding security fix for SQL `2.1`, `v1.1.0` introduced the SQL
 `2.1` signing API, and `v1.0.1` contains SQL version `2.0`. For another
@@ -981,7 +981,7 @@ checks (including frozen `2.3` rejecting V6 before `2.4` succeeds), writes
 `dist/SHA256SUMS`, and uploads all ten
 packages and the checksum file to the GitHub release (creating it with
 generated notes if the tag has none yet). The `v1.0.1`, `v1.1.0`, `v1.1.1`,
-`v1.2.0`, `v1.3.0` and `v1.4.0` assets were built and published by this
+`v1.2.0`, `v1.3.0`, `v1.4.0` and `v1.4.1` assets were built and published by this
 workflow. The
 earlier `v1.0.0` assets were produced with `scripts/package.sh` before it
 existed; the workflow itself was first verified end-to-end with a manual
@@ -994,7 +994,7 @@ installation and a throwaway PostgreSQL cluster):
 ```sh
 PGCRYPTO_CONTRIB_ROOT=/path/to/distro-contrib \
   scripts/test-package-upgrade.sh \
-    --package dist/postgresql-19-pgcrypto_1.4.0_amd64.deb \
+    --package dist/postgresql-19-pgcrypto_1.4.1_amd64.deb \
     --pg-config /usr/lib/postgresql/19/bin/pg_config --remove
 ```
 
@@ -1019,14 +1019,15 @@ in `Cargo.toml`:
   `Replaces: postgresql-<major>` lets the package take over the contrib
   `pgcrypto` files from the server package; other contrib extensions are not
   touched.
-- RPM/PGDG layout: `pgcrypto_<major>-1.4.0-1`, depending on
+- RPM/PGDG layout: `pgcrypto_<major>-1.4.1-1`, depending on
   `postgresql<major>-server`, installing under `/usr/pgsql-<major>/lib` and
   `/usr/pgsql-<major>/share/extension`. If `postgresql<major>-contrib` is
   installed it owns the same `pgcrypto` files; remove it or install with
   `rpm --replacefiles` when switching that one extension.
 
-Release `1.4.0` is the project / package version and delivers the complete
-unified V4/V6 SQL `2.4` surface: 62 functions, 24 in-place rebinds, key
+Release `1.4.1` is a patch refactoring release that preserves the project /
+package `1.4.0` feature surface. Release `1.4.0` delivered the complete
+unified V4/V6 SQL `2.4` API: 62 functions, 24 in-place rebinds, key
 inspection, lifecycle-aware verification and signing (including protected V6
 secret-key handling), unified V4/V6 encryption/decryption, protected-key
 hardening/zeroization and Stage 6 release hardening (differentials,

@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.4.1] - 2026-12-27
+
+### Internal refactoring (no SQL or behavior changes)
+
+- Split `src/pgp/sign.rs` into focused `key_block`, `lifecycle`, `signing`,
+  `verify`, `mod` and test modules; moved `V6EncryptionKey` and
+  `select_v6_encryption_key` into `pubkey_v6`.
+- Moved SQL tests out of `src/lib.rs` into domain files under `src/tests/`
+  and module unit tests into per-module `tests.rs` files, with shared fixtures
+  and helpers in `src/pgp/test_support.rs`.
+- Moved production SQL wrappers into `src/api/*` and the fuzz facade into
+  `src/fuzz.rs`; kept all inline `extension_sql!` blocks in `src/lib.rs`.
+- Centralized packet tags, the current-time helper and common V6 helpers/S2K
+  constants; replaced duplicated `map_secret_error` helpers with
+  `From<SecretError>` implementations; renamed
+  `verify_message_unified`/`verify_detached_unified` to
+  `verify_message_unified_at`/`verify_detached_unified_at`.
+- Added module documentation. The extension SQL version remains `2.4`
+  (62 functions, 24 in-place rebinds) and V4/V6 behavior is unchanged.
+
 ## [1.4.0] - 2026-12-27
 
 ### RFC 9580 v6 unified API (SQL 2.4)
@@ -657,6 +677,7 @@ package version / project release is `1.0.0`.
 - No OpenSSL means no FIPS mode; `fips_mode()` always returns `false`.
 - PostgreSQL 20 support waits for pgrx to support that major version.
 
+[1.4.1]: https://github.com/Nebugodanesser/pgcrypto-rs/releases/tag/v1.4.1
 [1.4.0]: https://github.com/Nebugodanesser/pgcrypto-rs/releases/tag/v1.4.0
 [1.3.0]: https://github.com/Nebugodanesser/pgcrypto-rs/releases/tag/v1.3.0
 [1.2.0]: https://github.com/Nebugodanesser/pgcrypto-rs/releases/tag/v1.2.0
